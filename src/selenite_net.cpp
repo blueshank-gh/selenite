@@ -1790,6 +1790,7 @@ namespace selenite
         {
             std::string method;
             std::string path;
+            std::vector<int> specificity;
             std::vector<int> middleware_refs;
             int ref = LUA_NOREF;
         };
@@ -1803,6 +1804,7 @@ namespace selenite
         struct WsRouteEntry
         {
             std::string path;
+            std::vector<int> specificity;
             int on_handshake_ref = LUA_NOREF;
             long handshake_timeout_ms = k_default_ws_handshake_ms;
             int on_open_ref = LUA_NOREF;
@@ -2564,6 +2566,42 @@ namespace selenite
         bool route_method_match(const std::string& route, const std::string& method)
         {
             return route == "*" || route == method;
+        }
+
+        std::vector<int> route_specificity(const std::string& pattern)
+        {
+            std::vector<int> specificity;
+            for (const std::string& segment : split_path_segments(pattern))
+            {
+                if (segment == "*")
+                {
+                    specificity.push_back(1);
+                }
+                else if (segment.size() > 1 && segment.front() == ':')
+                {
+                    specificity.push_back(2);
+                }
+                else
+                {
+                    specificity.push_back(3);
+                }
+            }
+            return specificity;
+        }
+
+        bool route_more_specific(const std::vector<int>& candidate, const std::vector<int>& current)
+        {
+            const std::size_t count = std::max(candidate.size(), current.size());
+            for (std::size_t index = 0; index < count; ++index)
+            {
+                const int candidate_rank = index < candidate.size() ? candidate[index] : 2;
+                const int current_rank = index < current.size() ? current[index] : 2;
+                if (candidate_rank != current_rank)
+                {
+                    return candidate_rank > current_rank;
+                }
+            }
+            return false;
         }
 
         std::string normalize_http_path_prefix(const std::string& prefix)
@@ -4794,11 +4832,10 @@ namespace selenite
                     continue;
                 }
                 PathParamMatch candidate = match_route_path(entry.path, chain->data->path);
-                if (candidate.matched)
+                if (candidate.matched && (matched == nullptr || route_more_specific(entry.specificity, matched->specificity)))
                 {
                     matched = &entry;
                     match = std::move(candidate);
-                    break;
                 }
             }
             chain->data->path_params = matched != nullptr ? std::move(match.params) : std::vector<std::pair<std::string, std::string>>();
@@ -4880,6 +4917,7 @@ namespace selenite
             RouterEntry entry;
             entry.method = ascii_upper(method);
             entry.path = path;
+            entry.specificity = route_specificity(path);
             for (int index = first_function; index < last; ++index)
             {
                 lua_pushvalue(L, index);
@@ -5231,6 +5269,7 @@ namespace selenite
                         const char* path = luaL_checklstring(L, 2, &path_len);
                         WsRouteEntry entry;
                         entry.path.assign(path, path_len);
+                        entry.specificity = route_specificity(entry.path);
                         if (lua_istable(L, 3))
                         {
                             entry.on_handshake_ref = take_handler(L, 3, "on_handshake");
@@ -5380,12 +5419,11 @@ namespace selenite
                     for (const auto& entry : state->ws_routes)
                     {
                         PathParamMatch match = match_route_path(entry.path, data->path);
-                        if (match.matched)
+                        if (match.matched && (!matched || route_more_specific(entry.specificity, matched_route.specificity)))
                         {
                             matched_route = entry;
                             data->path_params = std::move(match.params);
                             matched = true;
-                            break;
                         }
                     }
                 }

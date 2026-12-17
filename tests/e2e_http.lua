@@ -53,6 +53,16 @@ server:get("/files/*", function(req, res)
     res:send("file:" .. (req.params.rest or ""))
 end)
 
+server:get("/example/*", function(req, res)
+    res:status(200)
+    res:send("wildcard:" .. req.path)
+end)
+
+server:get("/example/test", function(req, res)
+    res:status(200)
+    res:send("exact:" .. req.path)
+end)
+
 server:get("/json", function(req, res)
     res:status(200)
     res:json({ ok = true, name = "lua", items = { 1, 2, 3 } })
@@ -236,6 +246,29 @@ assert(#errors == 0, "http file errors: " .. table.concat(errors, "; "))
 assert(file.status == 200, "http file status: " .. tostring(file.status))
 assert(file.body == "file:a/b.txt", "http file body: " .. tostring(file.body))
 print("http wildcard param ok: " .. file.body)
+
+local exact_route = nil
+local exact_request = selenite.http.get(base .. "/example/test", function(response)
+    exact_route = response
+end, {
+    on_error = record("exact-route"),
+})
+assert(exact_request ~= nil, "selenite.http.get returned nil")
+assert(pump_until(function() return exact_route ~= nil or #errors > 0 end, 5.0), "http exact route timed out")
+assert(exact_route.status == 200 and exact_route.body == "exact:/example/test",
+    "http exact route body: " .. tostring(exact_route.body))
+
+local wildcard_route = nil
+local wildcard_request = selenite.http.get(base .. "/example/other", function(response)
+    wildcard_route = response
+end, {
+    on_error = record("wildcard-route"),
+})
+assert(wildcard_request ~= nil, "selenite.http.get returned nil")
+assert(pump_until(function() return wildcard_route ~= nil or #errors > 0 end, 5.0), "http wildcard route timed out")
+assert(wildcard_route.status == 200 and wildcard_route.body == "wildcard:/example/other",
+    "http wildcard route body: " .. tostring(wildcard_route.body))
+print("http route specificity ok")
 
 local json_response = nil
 local json_request = selenite.http.get(base .. "/json", function(response)
