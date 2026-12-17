@@ -150,6 +150,9 @@ jobs:
     needs: [format, plan]
     runs-on: windows-2022
     timeout-minutes: 45
+    env:
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
+      SCCACHE_CACHE_SIZE: 200M
     strategy:
       fail-fast: false
       matrix:
@@ -211,15 +214,37 @@ jobs:
           path: ${{ github.workspace }}/.vcpkg-cache
           key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('.github/workflows/ci.yml') }}
 
+      - name: Install sccache
+        shell: pwsh
+        run: |
+          choco install sccache --version 0.19.0 -y --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "sccache install failed with exit code $LASTEXITCODE"
+          }
+          sccache --version
+
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.sccache
+          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
+            sccache-${{ runner.os }}-${{ matrix.arch }}-
+
       - name: Configure
         shell: pwsh
         run: |
+          $sccache = (Get-Command sccache -ErrorAction Stop).Source
           $cmakeArgs = @(
             "--preset", "windows-${{ matrix.arch }}",
             "-DSELENITE_ENABLE_TLS=$env:SELENITE_TLS",
             "-DSELENITE_ENABLE_SODIUM=$env:SELENITE_SODIUM",
             "-DSELENITE_ENABLE_RTC=$env:SELENITE_RTC",
-            "-DSELENITE_STATIC_DEPS=ON"
+            "-DSELENITE_STATIC_DEPS=ON",
+            "-DCMAKE_C_COMPILER_LAUNCHER=$sccache",
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=$sccache"
           )
           if ($env:SELENITE_TLS -eq "ON") { $cmakeArgs += "-DSELENITE_REQUIRE_TLS=ON" }
           if ($env:SELENITE_SODIUM -eq "ON") { $cmakeArgs += "-DSELENITE_REQUIRE_SODIUM=ON" }
@@ -237,6 +262,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "cmake build failed with exit code $LASTEXITCODE"
           }
+
+      - name: Stop sccache server
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            sccache --stop-server | Out-Null
+          }
+
+      - name: Save compiler cache
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.sccache
+          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
 
       - name: Test
         shell: pwsh
@@ -284,6 +324,10 @@ jobs:
     timeout-minutes: 45
     env:
       LUAJIT_COMMIT: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 200M
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -325,13 +369,13 @@ jobs:
           if [ "${{ matrix.arch }}" = "x86" ]; then
             sudo dpkg --add-architecture i386
             sudo apt-get update
-            packages="gcc-multilib g++-multilib libc6-dev-i386 autoconf autoconf-archive automake libtool"
+            packages="gcc-multilib g++-multilib libc6-dev-i386 ccache autoconf autoconf-archive automake libtool"
             if [ "$SELENITE_TLS" = "ON" ]; then
               packages="$packages libssl-dev:i386"
             fi
           else
             sudo apt-get update
-            packages="luajit libluajit-5.1-dev autoconf autoconf-archive automake libtool"
+            packages="luajit libluajit-5.1-dev ccache autoconf autoconf-archive automake libtool"
             if [ "$SELENITE_TLS" = "ON" ]; then
               packages="$packages libssl-dev"
             fi
@@ -372,6 +416,16 @@ jobs:
           path: ${{ github.workspace }}/.vcpkg-cache
           key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('.github/workflows/ci.yml') }}
 
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
+            ccache-${{ runner.os }}-${{ matrix.arch }}-
+
       - name: Build 32-bit LuaJIT
         if: matrix.arch == 'x86'
         run: |
@@ -384,7 +438,7 @@ jobs:
 
       - name: Configure
         run: |
-          flags=("-DSELENITE_ENABLE_TLS=$SELENITE_TLS" "-DSELENITE_ENABLE_SODIUM=$SELENITE_SODIUM" "-DSELENITE_ENABLE_RTC=$SELENITE_RTC" "-DSELENITE_STATIC_DEPS=ON" "-DSELENITE_CURL_ROOT=$SELENITE_CURL_ROOT" "-DOPENSSL_ROOT_DIR=$SELENITE_OPENSSL_ROOT")
+          flags=("-DCMAKE_C_COMPILER_LAUNCHER=ccache" "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache" "-DSELENITE_ENABLE_TLS=$SELENITE_TLS" "-DSELENITE_ENABLE_SODIUM=$SELENITE_SODIUM" "-DSELENITE_ENABLE_RTC=$SELENITE_RTC" "-DSELENITE_STATIC_DEPS=ON" "-DSELENITE_CURL_ROOT=$SELENITE_CURL_ROOT" "-DOPENSSL_ROOT_DIR=$SELENITE_OPENSSL_ROOT")
           if [ "$SELENITE_TLS" = "ON" ]; then
             flags+=("-DSELENITE_REQUIRE_TLS=ON")
           fi
@@ -402,6 +456,13 @@ jobs:
       - name: Build
         run: |
           cmake --build --preset "linux-${{ matrix.arch }}-release" --parallel
+
+      - name: Save compiler cache
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
 
       - name: Verify static dependencies
         shell: bash
