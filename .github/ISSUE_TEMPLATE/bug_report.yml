@@ -1,0 +1,76 @@
+name: Bug report
+description: Report a bug in selenite.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Describe the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+    validations:
+      required: false
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: Steps to trigger it, if known. Include a minimal Lua snippet where possible.
+    validations:
+      required: true
+  - type: dropdown
+    id: type
+    attributes:
+      label: Type
+      description: What part of selenite this relates to.
+      multiple: true
+      options:
+        - lua binding
+        - sockets
+        - tls
+        - http
+        - build
+        - packaging
+        - other
+    validations:
+      required: true
+  - type: dropdown
+    id: lua
+    attributes:
+      label: Lua target
+      description: Which Lua build the module was loaded into.
+      multiple: true
+      options:
+        - Lua 5.1
+        - Lua 5.2
+        - Lua 5.3
+        - Lua 5.4
+        - Lua 5.5
+        - LuaJIT
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: OS and architecture (linux x64, windows x86, windows x64).
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: selenite version
+      description: Module version, TLS on or off, and how it was loaded (require or sideload).
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error output
+      description: Relevant output, sanitized. Remove hosts, credentials, and tokens before posting.
+    validations:
+      required: false

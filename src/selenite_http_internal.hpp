@@ -1,0 +1,389 @@
+#pragma once
+
+#include "selenite_http_server.hpp"
+#include "selenite_inline_callback.hpp"
+
+#include <llhttp.h>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace selenite
+{
+    struct RuntimeCpuCancel;
+    struct RuntimeCpuPool;
+
+    namespace http_detail
+    {
+        std::string to_lower(std::string value);
+        std::string trim_ows(const std::string& value);
+        std::vector<std::string> split_tokens(const std::string& value);
+        bool has_token(const std::string& value, const char* wanted);
+        const char* reason_phrase(int status);
+        bool hex_value(char c, int& out);
+        bool decode_path(const std::string& raw, std::string& out);
+        bool valid_host_header(const std::string& value);
+        bool parse_content_length(const std::string& value, std::uint64_t& out);
+        bool header_name_is(const std::string& name, const char* lower);
+        bool decode_request_body(HttpRequest& request, const HttpServerOptions& options, int& reject_status, std::string& reject_body);
+
+        enum class RequestDecodeAction
+        {
+            none,
+            identity,
+            gzip,
+            deflate,
+            reject
+        };
+
+        struct RequestDecodePlan
+        {
+            RequestDecodeAction action = RequestDecodeAction::none;
+            std::string coding;
+        };
+
+        enum class RequestDecodeOutcome
+        {
+            ok,
+            malformed,
+            too_large,
+            cancelled
+        };
+
+        RequestDecodePlan plan_request_decode(const HttpRequest& request, int& reject_status, std::string& reject_body);
+        std::size_t estimate_request_decode_job_bytes(const std::string& body, bool gzip, std::size_t cap);
+
+        struct HttpCompressionState;
+        struct StreamCompressionPipeline;
+        struct HttpServerCore;
+        struct HttpConnection;
+        struct HttpStream;
+
+        using ConnectionAction = InlineCallback<void(HttpConnection&)>;
+
+        struct HttpProtocol
+        {
+            virtual ~HttpProtocol() = default;
+            virtual void start() = 0;
+
+            virtual void begin_shutdown(long timeout_ms)
+            {
+                (void)timeout_ms;
+            }
+
+            virtual void on_request_dispatched()
+            {
+            }
+
+            virtual void on_writes_drained()
+            {
+            }
+
+            virtual void on_connection_closed()
+            {
+            }
+        };
+
+        struct HttpStream : HttpExchange
+        {
+            std::weak_ptr<HttpConnection> connection;
+            HttpRequest request_data;
+            std::atomic<bool> closed{ false };
+            std::atomic<bool> started{ false };
+            std::atomic<bool> finished{ false };
+            std::atomic<bool> upgraded{ false };
+            std::atomic<bool> close_notified{ false };
+            std::atomic<bool> timeout_notified{ false };
+            std::mutex callback_mutex;
+            std::function<void()> close_callback;
+            std::function<void()> timeout_callback;
+            std::function<void()> drain_callback;
+            bool drain_pending = false;
+            asio::io_context* stream_io = nullptr;
+            std::unique_ptr<asio::steady_timer> handler_timer;
+            std::shared_ptr<StreamCompressionPipeline> compression_pipeline;
+            std::mutex cpu_mutex;
+            std::shared_ptr<RuntimeCpuCancel> cpu_cancel;
+
+            HttpStream(std::weak_ptr<HttpConnection> conn, asio::io_context& io, HttpRequest req);
+            ~HttpStream() override;
+
+            const HttpRequest& request() const override;
+            bool send(int status, const HttpHeaderList& headers, const std::string& body) override;
+            bool start_stream(int status, const HttpHeaderList& headers) override;
+            bool write_chunk(const std::string& data) override;
+            bool finish_stream(const std::string& final_chunk) override;
+            bool upgrade_websocket(const std::string& subprotocol, const HttpHeaderList& extra_headers, UpgradeHandler on_upgraded) override;
+            bool is_closed() const override;
+            bool is_started() const override;
+            bool is_finished() const override;
+            std::size_t pending_write_bytes() const override;
+            bool is_drain_ready() const override;
+            virtual bool drain_resume_ready() const;
+            void set_close_callback(std::function<void()> callback) override;
+            void set_timeout_callback(std::function<void()> callback) override;
+            void set_drain_callback(std::function<void()> callback) override;
+            void abort() override;
+
+            void notify_close();
+            void notify_timeout();
+            void notify_drain();
+            void assert_on_io() const;
+            std::shared_ptr<HttpConnection> lock_connection() const;
+            std::shared_ptr<HttpServerCore> lock_server() const;
+            void arm_handler_timer(long ms, std::function<void()> on_timeout);
+            void cancel_handler_timer();
+            void set_cpu_cancel(const std::shared_ptr<RuntimeCpuCancel>& cancel);
+            void clear_cpu_cancel();
+            void cancel_cpu();
+            std::size_t pipeline_pending_bytes() const;
+            bool pipeline_emit_chunk(const std::string& data);
+            void pipeline_emit_finish(const std::string& final_chunk);
+            void pipeline_schedule_flush();
+            void pipeline_flush_on_shard();
+            void pipeline_complete_job(
+                std::uint64_t seq, std::size_t reservation, bool finish, std::unique_ptr<HttpCompressionState> state, std::string output, bool ok);
+            void pipeline_abort_if_error();
+            void notify_drain_callback_only();
+            void complete_send_action(HttpConnection& conn, int status, HttpHeaderList headers, std::string body);
+            virtual void complete_request_decode(RequestDecodeOutcome outcome, std::string& decoded, std::size_t compressed_size) = 0;
+
+        protected:
+            virtual void handle_send_action(HttpConnection& conn, int status, const HttpHeaderList& headers, const std::string& body) = 0;
+            virtual void handle_start_stream_action(HttpConnection& conn, int status, const HttpHeaderList& headers) = 0;
+            virtual void handle_write_chunk_action(HttpConnection& conn, std::string data) = 0;
+            virtual void handle_finish_stream_action(HttpConnection& conn, const std::string& final_chunk) = 0;
+            virtual void handle_upgrade_action(
+                HttpConnection& conn, const std::string& subprotocol, const HttpHeaderList& extra_headers, UpgradeHandler on_upgraded)
+                = 0;
+            virtual void handle_abort_action(HttpConnection& conn);
+            virtual bool queue_write_chunk(const std::string& data);
+        };
+
+        bool submit_request_decode_job(
+            const std::shared_ptr<HttpStream>& stream, HttpRequest& request, bool gzip, std::size_t cap, RuntimeCpuPool& pool);
+
+        struct Http1Stream final : HttpStream
+        {
+            std::string raw_url;
+            std::string header_name;
+            std::string header_value;
+            enum class HeaderPhase
+            {
+                none,
+                name,
+                value
+            };
+            HeaderPhase header_phase = HeaderPhase::none;
+            std::size_t header_bytes = 0;
+            std::size_t header_count = 0;
+            std::size_t host_count = 0;
+            std::string host_value;
+            std::size_t content_length_count = 0;
+            std::uint64_t content_length_value = 0;
+            std::size_t transfer_encoding_count = 0;
+            std::string transfer_encoding_value;
+            bool connection_close = false;
+            bool connection_keep_alive = false;
+            bool has_upgrade = false;
+            bool has_transfer_encoding = false;
+            bool content_length_valid = true;
+            bool body_expected = false;
+            bool waiting_response = false;
+            bool reject_keep_alive = false;
+            int reject_status = 0;
+            std::string reject_body;
+
+            bool response_started = false;
+            bool response_finished = false;
+            bool response_chunked = false;
+            bool response_close_delimited = false;
+            bool suppress_body = false;
+            bool close_after_response = false;
+            bool finish_queued = false;
+            bool upgrade_queued = false;
+            std::size_t upgrade_index = 0;
+            std::string upgrade_protocol;
+            HttpHeaderList upgrade_headers;
+            UpgradeHandler upgrade_handler;
+
+            Http1Stream(std::weak_ptr<HttpConnection> conn, asio::io_context& io, HttpRequest req);
+
+            void on_message_begin();
+            bool on_url(const char* at, std::size_t len);
+            bool on_header_field(const char* at, std::size_t len);
+            bool on_header_value(const char* at, std::size_t len);
+            int on_headers_complete(llhttp_t* parser_ptr);
+            int on_body(const char* at, std::size_t len);
+            int on_message_complete(llhttp_t* parser_ptr);
+
+            void dispatch_request();
+            void dispatch_ready_request(HttpConnection& conn, const std::shared_ptr<HttpServerCore>& core);
+            void complete_request_decode(RequestDecodeOutcome outcome, std::string& decoded, std::size_t compressed_size) override;
+            void exchange_send_internal(HttpConnection& conn, int status, const HttpHeaderList& headers, const std::string& body);
+            void send_simple_error(HttpConnection& conn, int status, const std::string& body);
+            void send_informational(int status);
+            void handle_handler_timeout();
+            void notify_request_dispatched(HttpConnection& conn);
+
+        protected:
+            void handle_send_action(HttpConnection& conn, int status, const HttpHeaderList& headers, const std::string& body) override;
+            void handle_start_stream_action(HttpConnection& conn, int status, const HttpHeaderList& headers) override;
+            void handle_write_chunk_action(HttpConnection& conn, std::string data) override;
+            void handle_finish_stream_action(HttpConnection& conn, const std::string& final_chunk) override;
+            void handle_upgrade_action(
+                HttpConnection& conn, const std::string& subprotocol, const HttpHeaderList& extra_headers, UpgradeHandler on_upgraded) override;
+
+        private:
+            bool append_header_checked(const char* at, std::size_t len);
+            void finalize_header();
+            void handle_start_stream_impl(HttpConnection& conn, int status, const HttpHeaderList& headers);
+            void handle_write_chunk_impl(HttpConnection& conn, std::string data);
+            void start_stream_from_exchange(HttpConnection& conn);
+            std::string build_response_head(
+                int status, const HttpHeaderList& headers, bool has_content_length, bool has_transfer_encoding, bool has_connection,
+                std::size_t body_length, bool streaming);
+            std::string to_hex(std::size_t value);
+        };
+
+        struct Http1Connection final : HttpProtocol, std::enable_shared_from_this<Http1Connection>
+        {
+            std::weak_ptr<HttpConnection> connection;
+            llhttp_t parser;
+            std::string incoming;
+            std::array<char, 16384> read_buffer{};
+            std::shared_ptr<Http1Stream> current_stream;
+            bool reading = false;
+            bool monitor_read = false;
+            bool upgraded = false;
+            bool parsing_paused = false;
+
+            explicit Http1Connection(std::weak_ptr<HttpConnection> conn);
+            void start() override;
+            void begin_shutdown(long timeout_ms) override;
+            void on_request_dispatched() override;
+            void on_writes_drained() override;
+            void on_connection_closed() override;
+
+            bool is_waiting_response() const;
+            void ensure_stream();
+            void handle_read(const std::shared_ptr<HttpConnection>& conn, const asio::error_code& error, std::size_t bytes);
+            void start_read();
+            void start_wait_read();
+            void process_input();
+            void complete_upgrade();
+
+            void on_message_begin();
+            bool on_url(const char* at, std::size_t len);
+            bool on_header_field(const char* at, std::size_t len);
+            bool on_header_value(const char* at, std::size_t len);
+            int on_headers_complete(llhttp_t* parser_ptr);
+            int on_body(const char* at, std::size_t len);
+            int on_message_complete(llhttp_t* parser_ptr);
+
+            static const llhttp_settings_t& llhttp_settings();
+        };
+
+        std::shared_ptr<HttpProtocol> create_http2_protocol(std::weak_ptr<HttpConnection> conn);
+
+        struct HttpConnection : std::enable_shared_from_this<HttpConnection>
+        {
+            std::weak_ptr<HttpServerCore> server;
+            std::shared_ptr<SocketStream> stream;
+            asio::io_context& io_context;
+            asio::steady_timer phase_timer;
+            asio::steady_timer write_timer;
+
+            std::vector<std::string> write_chunks;
+            std::size_t write_head = 0;
+            std::string active_write;
+            std::size_t write_offset = 0;
+            bool writing = false;
+            std::atomic<std::size_t> pending_write_bytes{ 0 };
+
+            std::atomic<bool> closed{ false };
+            bool action_scheduled = false;
+            std::size_t action_head = 0;
+            std::mutex action_mutex;
+            std::vector<ConnectionAction> actions;
+
+            mutable std::mutex streams_mutex;
+            std::unordered_map<const HttpStream*, std::shared_ptr<HttpStream>> active_streams;
+
+            std::shared_ptr<HttpProtocol> protocol;
+
+            HttpConnection(std::weak_ptr<HttpServerCore> owner, std::shared_ptr<SocketStream> socket_stream);
+            ~HttpConnection();
+
+            asio::io_context& io();
+            void assert_on_io() const;
+            void start();
+            void post_action(ConnectionAction fn);
+            void run_actions();
+            std::shared_ptr<HttpServerCore> lock_server() const;
+            bool is_closed() const;
+
+            void register_stream(const std::shared_ptr<HttpStream>& stream_ptr);
+            void unregister_stream(const HttpStream* raw);
+            bool is_stream_active(const HttpStream* raw) const;
+
+            bool can_buffer_bytes(std::size_t bytes);
+            void append_output(std::string data);
+            void start_write();
+            void on_write_done(const asio::error_code& error, std::size_t bytes);
+            void notify_drain_streams();
+            void pending_write_done();
+            void notify_writes_drained();
+
+            void async_read_some(asio::mutable_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
+
+            void arm_phase_timer(long ms, std::function<void()> on_timeout);
+            void arm_phase_close_timer(long ms);
+            void cancel_phase_timer();
+            long cap_idle_timeout(long timeout_ms) const;
+            long max_header_timeout() const;
+            long keep_alive_timeout() const;
+            void arm_write_timer();
+            void cancel_write_timer();
+
+            void close_now(bool notify);
+            void force_close();
+            void begin_shutdown(long timeout_ms);
+            std::shared_ptr<SocketStream> handoff_for_upgrade(const HttpStream* active);
+            void notify_request_dispatched();
+        };
+
+        struct HttpServerCore : std::enable_shared_from_this<HttpServerCore>
+        {
+            asio::io_context& io;
+            HttpServerOptions options;
+            HttpServer::Handler handler;
+            std::atomic<bool> stopped{ false };
+            std::mutex connections_mutex;
+            std::unordered_set<std::shared_ptr<HttpConnection>> connections;
+            std::atomic<std::size_t> active_connections{ 0 };
+            std::mutex upgraded_mutex;
+            std::vector<std::weak_ptr<SocketStream>> upgraded_streams;
+
+            HttpServerCore(asio::io_context& context, HttpServerOptions opts, HttpServer::Handler request_handler);
+            ~HttpServerCore();
+
+            void add_connection(const std::shared_ptr<HttpConnection>& conn);
+            void remove_connection(const HttpConnection* raw);
+            void track_upgraded_stream(const std::shared_ptr<SocketStream>& stream);
+            void close_upgraded_streams();
+            void begin_shutdown(long timeout_ms);
+            void force_close_all(bool notify);
+        };
+    } // namespace http_detail
+} // namespace selenite

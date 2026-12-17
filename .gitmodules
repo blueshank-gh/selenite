@@ -1,0 +1,4 @@
+[submodule "third_party/dyn_sol"]
+	path = third_party/dyn_sol
+	url = https://github.com/blueshank-gh/dyn_sol.git
+	branch = develop

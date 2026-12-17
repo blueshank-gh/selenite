@@ -1,0 +1,248 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "windows-x64",
+      "displayName": "Windows x64",
+      "generator": "Visual Studio 17 2022",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "binaryDir": "${sourceDir}/build/windows-x64",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Debug;Release"
+      }
+    },
+    {
+      "name": "windows-x86",
+      "displayName": "Windows x86",
+      "generator": "Visual Studio 17 2022",
+      "architecture": {
+        "value": "Win32",
+        "strategy": "set"
+      },
+      "binaryDir": "${sourceDir}/build/windows-x86",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Debug;Release"
+      }
+    },
+    {
+      "name": "linux-x64",
+      "displayName": "Linux x64",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-x64",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "linux-x64-asan",
+      "displayName": "Linux x64 ASan+UBSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-x64-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer -g",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer -g",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "SELENITE_STATIC_DEPS": "OFF",
+        "SELENITE_STATIC_STDLIB": "OFF",
+        "SELENITE_BUILD_BENCHMARKS": "OFF",
+        "SELENITE_ENABLE_RTC": "OFF",
+        "SELENITE_REQUIRE_TLS": "ON",
+        "SELENITE_REQUIRE_SODIUM": "ON",
+        "SELENITE_REQUIRE_HTTP2": "ON",
+        "SELENITE_REQUIRE_ZLIB": "ON"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "linux-x64-rtc-asan",
+      "displayName": "Linux x64 RTC ASan+UBSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-x64-rtc-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer -g",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer -g",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "SELENITE_STATIC_DEPS": "OFF",
+        "SELENITE_STATIC_STDLIB": "OFF",
+        "SELENITE_BUILD_BENCHMARKS": "OFF",
+        "SELENITE_ENABLE_RTC": "ON",
+        "SELENITE_REQUIRE_RTC": "ON",
+        "SELENITE_REQUIRE_TLS": "ON",
+        "SELENITE_REQUIRE_SODIUM": "ON",
+        "SELENITE_REQUIRE_HTTP2": "ON",
+        "SELENITE_REQUIRE_ZLIB": "ON"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "linux-x64-tsan",
+      "displayName": "Linux x64 TSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-x64-tsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_C_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer -g",
+        "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer -g",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread",
+        "SELENITE_STATIC_DEPS": "OFF",
+        "SELENITE_STATIC_STDLIB": "OFF",
+        "SELENITE_BUILD_BENCHMARKS": "OFF",
+        "SELENITE_ENABLE_RTC": "OFF",
+        "SELENITE_REQUIRE_TLS": "ON",
+        "SELENITE_REQUIRE_SODIUM": "ON",
+        "SELENITE_REQUIRE_HTTP2": "ON",
+        "SELENITE_REQUIRE_ZLIB": "ON"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "linux-x86",
+      "displayName": "Linux x86",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-x86",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_C_FLAGS": "-m32",
+        "CMAKE_CXX_FLAGS": "-m32",
+        "CMAKE_EXE_LINKER_FLAGS": "-m32",
+        "CMAKE_SHARED_LINKER_FLAGS": "-m32"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release",
+      "displayName": "Windows x64 Release",
+      "configurePreset": "windows-x64",
+      "configuration": "Release"
+    },
+    {
+      "name": "debug",
+      "displayName": "Windows x64 Debug",
+      "configurePreset": "windows-x64",
+      "configuration": "Debug"
+    },
+    {
+      "name": "windows-x86-release",
+      "displayName": "Windows x86 Release",
+      "configurePreset": "windows-x86",
+      "configuration": "Release"
+    },
+    {
+      "name": "windows-x86-debug",
+      "displayName": "Windows x86 Debug",
+      "configurePreset": "windows-x86",
+      "configuration": "Debug"
+    },
+    {
+      "name": "linux-x64-release",
+      "displayName": "Linux x64 Release",
+      "configurePreset": "linux-x64"
+    },
+    {
+      "name": "linux-x64-asan-build",
+      "displayName": "Linux x64 ASan+UBSan",
+      "configurePreset": "linux-x64-asan"
+    },
+    {
+      "name": "linux-x64-rtc-asan-build",
+      "displayName": "Linux x64 RTC ASan+UBSan",
+      "configurePreset": "linux-x64-rtc-asan"
+    },
+    {
+      "name": "linux-x64-tsan-build",
+      "displayName": "Linux x64 TSan",
+      "configurePreset": "linux-x64-tsan"
+    },
+    {
+      "name": "linux-x86-release",
+      "displayName": "Linux x86 Release",
+      "configurePreset": "linux-x86"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "release",
+      "displayName": "Windows x64 Release",
+      "configurePreset": "windows-x64",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "debug",
+      "displayName": "Windows x64 Debug",
+      "configurePreset": "windows-x64",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-x86-release",
+      "displayName": "Windows x86 Release",
+      "configurePreset": "windows-x86",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-x64-release",
+      "displayName": "Linux x64 Release",
+      "configurePreset": "linux-x64",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-x86-release",
+      "displayName": "Linux x86 Release",
+      "configurePreset": "linux-x86",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

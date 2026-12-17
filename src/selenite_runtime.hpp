@@ -1,0 +1,359 @@
+#pragma once
+
+#include "dyn_sol/dyn_sol.hpp"
+#include "selenite_event.hpp"
+#include "selenite_inline_callback.hpp"
+#include "selenite_io_pool.hpp"
+
+#include <asio.hpp>
+
+#if SELENITE_ENABLE_TLS
+    #include <asio/ssl.hpp>
+#endif
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace selenite
+{
+    constexpr std::size_t k_default_queue_capacity = 4096;
+    constexpr std::size_t k_max_queue_capacity = 1u << 20;
+    constexpr std::size_t k_buffer_size = 65536;
+    constexpr std::size_t k_default_max_events = 512;
+    constexpr std::size_t k_default_max_tasks = 128;
+
+    enum class handle_kind
+    {
+        tcp_socket,
+        tcp_listener,
+        udp_socket
+    };
+
+    enum class queue_overflow_mode
+    {
+        drop,
+        error
+    };
+
+    struct RuntimeStats
+    {
+        std::size_t queued = 0;
+        std::size_t completions = 0;
+        std::size_t capacity = k_default_queue_capacity;
+        std::size_t dropped = 0;
+        queue_overflow_mode overflow = queue_overflow_mode::drop;
+        bool last_error_queue_full = false;
+        std::size_t max_events = k_default_max_events;
+        std::size_t max_tasks = k_default_max_tasks;
+        std::size_t io_workers = 1;
+        std::size_t cpu_budget = 1;
+        std::size_t cpu_workers = 0;
+        std::size_t cpu_workers_requested = 0;
+        bool cpu_force = false;
+        std::size_t cpu_pool_submissions = 0;
+        std::size_t cpu_inline_fallbacks = 0;
+        std::size_t cpu_queue_waits = 0;
+        std::size_t cpu_cancellations = 0;
+        std::size_t cpu_rejected_jobs = 0;
+    };
+
+    struct CallbackError
+    {
+        std::string source;
+        std::string message;
+    };
+
+    using RuntimeCallback = InlineCallback<void(lua_State*)>;
+
+    struct Runtime;
+    class HttpClient;
+
+    // Non-socket asynchronous handles (HTTP client/server, WebSocket) share the
+    // owner-thread registry and lifecycle plumbing with Handle without carrying
+    // the Asio transport members. Derived types own their workers and their
+    // Lua registry references.
+    struct AuxHandle
+    {
+        std::uint64_t id = 0;
+        std::uint64_t generation = 0;
+        std::weak_ptr<Runtime> runtime;
+        std::atomic<bool> closed{ false };
+        int self_ref = LUA_NOREF;
+
+        virtual ~AuxHandle() = default;
+
+        // Called on the owner thread. Stops workers and joins them where the
+        // backend exposes a dedicated thread.
+        virtual void stop_transport() = 0;
+
+        // Called on the owner thread while the state is still alive.
+        virtual void release_refs(lua_State* L) = 0;
+
+        virtual bool dispatch_event(Runtime&, const std::shared_ptr<AuxHandle>&, EventPayload&, lua_State*)
+        {
+            return false;
+        }
+    };
+
+    struct Handle : std::enable_shared_from_this<Handle>
+    {
+        handle_kind kind = handle_kind::tcp_socket;
+        std::uint64_t id = 0;
+        std::uint64_t generation = 0;
+        std::weak_ptr<Runtime> runtime;
+        std::atomic<bool> closed{ false };
+
+        // Owner-thread only. Registry references created with luaL_ref.
+        int self_ref = LUA_NOREF;
+        int on_connect_ref = LUA_NOREF;
+        int on_accept_ref = LUA_NOREF;
+        int on_data_ref = LUA_NOREF;
+        int on_close_ref = LUA_NOREF;
+        int on_error_ref = LUA_NOREF;
+
+        RuntimeIoShard* owning_shard = nullptr;
+        asio::io_context* owning_io = nullptr;
+
+        // Transport state, touched only on the owning shard.
+        asio::ip::tcp::socket tcp_socket;
+        asio::ip::tcp::acceptor acceptor;
+        asio::ip::udp::socket udp_socket;
+#if SELENITE_ENABLE_TLS
+        std::shared_ptr<asio::ssl::context> tls_context;
+        std::unique_ptr<asio::ssl::stream<asio::ip::tcp::socket>> tls_stream;
+#endif
+        bool using_tls = false;
+        bool nodelay = false;
+        bool keepalive = false;
+        int recv_buffer = 0;
+        int send_buffer = 0;
+        long read_timeout_ms = 0;
+        long write_timeout_ms = 0;
+        std::atomic<bool> read_timed_out{ false };
+        std::atomic<bool> write_timed_out{ false };
+        asio::steady_timer read_timer;
+        asio::steady_timer write_timer;
+        std::array<char, k_buffer_size> read_buffer{};
+        asio::ip::udp::endpoint udp_last_peer;
+        std::vector<std::string> write_queue;
+        std::size_t write_head = 0;
+        std::string active_write;
+        bool writing = false;
+
+        Handle(asio::io_context& io, handle_kind k);
+        Handle(RuntimeIoShard& shard, handle_kind k);
+
+        asio::io_context& transport_io() const;
+        bool transport_io_stopped() const;
+
+        template<typename Fn> void post_transport(Fn&& fn)
+        {
+            asio::post(*owning_io, std::forward<Fn>(fn));
+        }
+
+        void close_transport();
+        void cancel_io();
+        void async_read_some(asio::mutable_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
+        void async_write(asio::const_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
+        void queue_write(std::string message);
+        void do_write();
+        void start_read();
+        void do_read();
+        void start_accept();
+        void do_accept();
+        void start_receive();
+        void do_receive();
+    };
+
+    inline EventTarget make_event_target(const Handle& handle)
+    {
+        return EventTarget{ handle.id, handle.generation, EventTargetKind::handle };
+    }
+
+    inline EventTarget make_event_target(const AuxHandle& handle)
+    {
+        return EventTarget{ handle.id, handle.generation, EventTargetKind::aux_handle };
+    }
+
+    inline EventTarget make_event_target(const EventTargetBase& target)
+    {
+        return EventTarget{ target.id, target.generation, EventTargetKind::lifetime };
+    }
+
+    struct DrainStorage
+    {
+        std::vector<RuntimeCallback> completion_callbacks;
+        std::vector<StabilizedEvent> completion_events;
+        std::vector<RuntimeCallback> callbacks;
+        std::vector<StabilizedEvent> events;
+    };
+
+    struct TaskState : std::enable_shared_from_this<TaskState>
+    {
+        std::uint64_t id = 0;
+        std::weak_ptr<Runtime> runtime;
+        lua_State* co = nullptr;
+        int coroutine_ref = LUA_NOREF;
+        bool alive = true;
+        bool cancelled = false;
+        bool awaiting = false;
+        bool queued = false;
+        bool first_resume = true;
+        int resume_nargs = 0;
+        std::function<void(lua_State*, lua_State*)> on_complete;
+        std::function<void(lua_State*, const std::string&, const std::string&)> on_error;
+    };
+
+    struct Runtime : std::enable_shared_from_this<Runtime>
+    {
+        using work_guard_type = asio::executor_work_guard<asio::io_context::executor_type>;
+
+        Runtime();
+
+        lua_State* owner = nullptr;
+        std::thread::id owner_thread_id;
+
+        std::mutex queue_mutex;
+        std::deque<RuntimeCallback> queue;
+        std::deque<RuntimeCallback> completion_queue;
+        std::deque<StabilizedEvent> event_queue;
+        std::deque<StabilizedEvent> completion_event_queue;
+        DrainStorage drain_storage;
+        bool draining = false;
+        std::size_t queue_capacity = k_default_queue_capacity;
+        std::atomic<std::size_t> pump_max_events_{ k_default_max_events };
+        std::atomic<std::size_t> pump_max_tasks_{ k_default_max_tasks };
+        queue_overflow_mode overflow_mode = queue_overflow_mode::drop;
+        std::atomic<std::size_t> dropped{ 0 };
+        std::atomic<bool> last_error_queue_full{ false };
+        std::atomic<bool> closed{ false };
+
+        RuntimeCpuPool cpu_pool;
+        RuntimeIoPool io_pool;
+        asio::io_context& io;
+
+        std::mutex errors_mutex;
+        std::vector<CallbackError> errors;
+        int on_error_ref = LUA_NOREF;
+
+        std::mutex handles_mutex;
+        std::unordered_map<std::uint64_t, std::shared_ptr<Handle>> handles;
+        std::atomic<std::uint64_t> next_id{ 1 };
+        std::atomic<std::uint64_t> next_generation{ 1 };
+
+        std::mutex aux_mutex;
+        std::unordered_map<std::uint64_t, std::shared_ptr<AuxHandle>> aux_handles;
+
+        std::mutex event_targets_mutex;
+        std::unordered_map<std::uint64_t, std::shared_ptr<EventTargetBase>> event_targets;
+
+        std::shared_ptr<HttpClient> http_client;
+
+        std::unordered_map<std::uint64_t, std::shared_ptr<TaskState>> tasks;
+        std::deque<std::shared_ptr<TaskState>> ready_tasks;
+        std::uint64_t next_task_id = 1;
+
+        std::shared_ptr<TaskState> start_task(
+            lua_State* L, int nargs, std::function<void(lua_State*, lua_State*)> on_complete,
+            std::function<void(lua_State*, const std::string&, const std::string&)> on_error);
+        void mark_task_ready(const std::shared_ptr<TaskState>& task);
+        void resume_ready_tasks(lua_State* L, std::size_t max_resumes);
+        void cancel_task(lua_State* L, const std::shared_ptr<TaskState>& task);
+        void cancel_all_tasks(lua_State* L);
+        std::size_t task_count();
+
+        void start();
+        void shutdown(lua_State* L);
+        bool post(RuntimeCallback fn);
+        bool post_completion(RuntimeCallback fn);
+        bool post(StabilizedEvent event);
+        bool post_completion(StabilizedEvent event);
+        bool post_event(StabilizedEvent event);
+        bool post_completion_event(StabilizedEvent event);
+        std::size_t drain(std::size_t max_events);
+        void add_handle(const std::shared_ptr<Handle>& h);
+        void remove_handle(std::uint64_t id);
+        void add_aux_handle(const std::shared_ptr<AuxHandle>& h);
+        void remove_aux_handle(std::uint64_t id);
+        bool add_event_target(const std::shared_ptr<EventTargetBase>& target);
+        void remove_event_target(std::uint64_t id);
+        void retire_event_target(const std::shared_ptr<EventTargetBase>& target);
+        std::size_t handle_count();
+        std::size_t aux_handle_count();
+        std::size_t queued_count();
+        void configure(std::size_t capacity, queue_overflow_mode mode);
+        void configure_pump(std::size_t max_events, std::size_t max_tasks);
+        std::size_t pump_max_events() const;
+        std::size_t pump_max_tasks() const;
+        bool configure_io_threads(std::size_t count, std::string* error = nullptr);
+        bool configure_io_threads_auto(std::string* error = nullptr);
+        bool configure_io_threads(const std::string& value, std::string* error = nullptr);
+        bool configure_cpu_threads(std::size_t count, std::string* error = nullptr);
+        bool configure_cpu_threads(std::size_t count, bool force, std::string* error = nullptr);
+        bool configure_cpu_threads_auto(std::string* error = nullptr);
+        bool configure_cpu_threads(const std::string& value, std::string* error = nullptr);
+        bool configure_cpu_force(bool force, std::string* error = nullptr);
+        bool can_reconfigure_io();
+        std::size_t io_worker_count();
+        std::size_t cpu_worker_count();
+        std::size_t cpu_budget();
+        void assert_owner_thread() const;
+        std::size_t capacity();
+        queue_overflow_mode overflow_mode_value();
+        RuntimeStats stats();
+        void push_error(CallbackError error);
+        std::vector<CallbackError> take_errors();
+    };
+
+    std::shared_ptr<Runtime> ensure_runtime(lua_State* L);
+    std::shared_ptr<Runtime> get_runtime(lua_State* L);
+    void destroy_runtime(lua_State* L);
+
+    void unref_ref(lua_State* L, int& ref);
+    int register_self_reference(lua_State* L, int index, bool weak);
+    bool push_self_reference(lua_State* L, int ref);
+    void unref_self_reference(lua_State* L, int& ref);
+    void unref_all(lua_State* L, Handle& h);
+    void invoke_self(lua_State* L, const std::shared_ptr<Handle>& h, int ref, const std::function<int(lua_State*)>& push_args);
+    void push_error_table(lua_State* L, const char* code, const std::string& message);
+    void report_callback_error(lua_State* L, const char* source, const char* message);
+    void report_callback_error(lua_State* L, const char* source, const std::string& message);
+    void report_callback_error(lua_State* L, const char* source);
+
+    void raw_setup_metatable(lua_State* L);
+    void push_handle_userdata(lua_State* L, const std::shared_ptr<Handle>& h, bool weak = true);
+    std::shared_ptr<Handle> check_handle(lua_State* L, int index);
+
+    int module_open(lua_State* L);
+    int module_close(lua_State* L);
+
+    int selenite_runtime(lua_State* L);
+    int selenite_runtime_call(lua_State* L);
+    int selenite_runtime_configure(lua_State* L);
+    int selenite_runtime_stats(lua_State* L);
+    int selenite_runtime_on_error(lua_State* L);
+    int util_now(lua_State* L);
+    int util_sleep(lua_State* L);
+    int util_await(lua_State* L);
+    int util_promise(lua_State* L);
+
+    void task_cancel(lua_State* L, const std::shared_ptr<TaskState>& task);
+    void task_mark_ready(const std::shared_ptr<TaskState>& task);
+
+    int raw_tcp_connect(lua_State* L);
+    int raw_tcp_listen(lua_State* L);
+    int raw_udp_bind(lua_State* L);
+} // namespace selenite

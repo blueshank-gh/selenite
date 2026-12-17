@@ -1,0 +1,138 @@
+local function near(a, b, epsilon)
+    return math.abs(a - b) <= (epsilon or 1e-6)
+end
+
+assert(selenite.buffer ~= nil, "selenite.buffer missing")
+assert(type(selenite.buffer.new) == "function", "selenite.buffer.new missing")
+
+local le = selenite.buffer.new()
+assert(le:len() == 0, "new buffer should be empty")
+assert(le:write_u16(0x1234) == le, "write_u16 should return the buffer")
+assert(le:hex() == "3412", "default little endian: " .. le:hex())
+le:write_u16(0x1234, { endian = "be" })
+assert(le:hex() == "34121234", "mixed endian hex: " .. le:hex())
+le:seek(0)
+assert(le:read_u16() == 0x1234, "read little endian")
+assert(le:read_u16({ endian = "be" }) == 0x1234, "read big endian")
+
+local be = selenite.buffer.new(8, { endian = "be" })
+be:write_u32(0x01020304)
+assert(be:hex() == "01020304", "buffer default big endian: " .. be:hex())
+be:seek(0)
+assert(be:read_u32() == 0x01020304, "read buffer default big endian")
+
+local signed = selenite.buffer.new()
+signed:write_i8(-1)
+signed:write_i16(-2)
+signed:write_i32(-3)
+signed:write_i64(-4)
+signed:seek(0)
+assert(signed:read_i8() == -1, "read_i8")
+assert(signed:read_i16() == -2, "read_i16")
+assert(signed:read_i32() == -3, "read_i32")
+assert(signed:read_i64() == -4, "read_i64")
+
+local numbers = selenite.buffer.new()
+numbers:write_u32(0xDEADBEEF)
+numbers:write_u64(1234567890123)
+numbers:write_f32(1.5)
+numbers:write_f64(-2.25)
+numbers:seek(0)
+assert(numbers:read_u32() == 0xDEADBEEF, "read_u32")
+assert(numbers:read_u64() == 1234567890123, "read_u64")
+assert(near(numbers:read_f32(), 1.5, 1e-6), "read_f32")
+assert(near(numbers:read_f64(), -2.25, 1e-12), "read_f64")
+
+local floats = selenite.buffer.new()
+floats:write_f32(1.0, { endian = "be" })
+assert(floats:hex() == "3f800000", "big endian f32 hex: " .. floats:hex())
+floats:seek(0)
+assert(floats:read_f32({ endian = "be" }) == 1.0, "read big endian f32")
+
+floats:write_f32(1.0)
+assert(floats:sub(5, 8) == "\0\0\128?", "little endian f32 bytes")
+
+local empty = selenite.buffer.new()
+local value, err = empty:read_u8()
+assert(value == nil and err ~= nil, "read_u8 should underflow")
+value, err = empty:read_string(1)
+assert(value == nil and err ~= nil, "read_string should underflow")
+
+local partial = selenite.buffer.new()
+partial:write_u16(1)
+partial:seek(1)
+value, err = partial:read_u16()
+assert(value == nil and err ~= nil, "read_u16 should underflow")
+assert(partial:tell() == 1, "failed read should not advance")
+
+local text = selenite.buffer.new()
+text:write_string("abcdef")
+assert(text:len() == 6, "len after write_string")
+text:seek(2)
+assert(text:tell() == 2, "tell after seek")
+assert(text:remaining() == 4, "remaining after seek")
+assert(text:read_string(2) == "cd", "read_string")
+assert(text:remaining() == 2, "remaining after read")
+text:seek(-1, "end")
+assert(text:tell() == 5, "seek end")
+assert(text:read_bytes(1) == "f", "read_bytes")
+text:seek(0)
+assert(text:sub(2, 4) == "bcd", "sub with bounds")
+assert(text:sub(-2) == "ef", "sub negative start")
+assert(text:sub(3) == "cdef", "sub open end")
+assert(text:sub(10) == "", "sub past end")
+
+local indexed = selenite.buffer.new()
+indexed[1] = 0x41
+indexed[2] = 0x42
+assert(#indexed == 2, "length after numeric writes")
+assert(indexed[1] == 0x41 and indexed[2] == 0x42, "numeric reads")
+indexed[4] = 0x44
+assert(#indexed == 4, "numeric write should grow the buffer")
+assert(indexed[3] == 0, "gap byte should be zero")
+assert(indexed[4] == 0x44, "numeric write past the end")
+assert(indexed[10] == nil, "numeric read past the end")
+
+local ok = pcall(function() indexed[1] = 256 end)
+assert(not ok, "numeric write above 255 should error")
+ok = pcall(function() indexed[1] = -1 end)
+assert(not ok, "numeric write below 0 should error")
+ok = pcall(function() indexed[0] = 1 end)
+assert(not ok, "numeric write at index 0 should error")
+
+local encoded = selenite.buffer.new()
+encoded:write_bytes("Man")
+assert(encoded:hex() == "4d616e", "hex encoding: " .. encoded:hex())
+assert(encoded:base64() == "TWFu", "base64 Man: " .. encoded:base64())
+assert(encoded:tostring() == "Man", "tostring bytes")
+
+local one = selenite.buffer.new()
+one:write_string("M")
+assert(one:base64() == "TQ==", "base64 one byte: " .. one:base64())
+
+local two = selenite.buffer.new()
+two:write_string("Ma")
+assert(two:base64() == "TWE=", "base64 two bytes: " .. two:base64())
+
+local oversized, oversized_err = selenite.buffer.new(4 * 1024 * 1024 * 1024)
+assert(oversized == nil and type(oversized_err) == "table", "oversized capacity should be rejected")
+assert(oversized_err.code == "range_error", "oversized capacity code: " .. tostring(oversized_err.code))
+
+local bounded = selenite.buffer.new()
+local grew = pcall(function() bounded[300000000] = 1 end)
+assert(not grew, "huge numeric index should error")
+
+local seeker = selenite.buffer.new()
+local large_target, large_err = seeker:seek(2 ^ 62)
+if large_target ~= nil then
+    assert(large_target == 2 ^ 62, "large seek should return the target")
+    local overflow_target, overflow_err = seeker:seek(2 ^ 62)
+    assert(overflow_target == nil and type(overflow_err) == "table", "seek overflow should error")
+else
+    assert(type(large_err) == "table" and large_err.code == "range_error", "large seek should succeed or report range_error")
+end
+seeker:seek(0)
+assert(seeker:sub(1, 0) == "", "underflowing sub should be empty")
+assert(seeker:sub(-2 ^ 62) == "", "huge negative sub should be empty")
+
+print("E2E_BUFFER_OK")

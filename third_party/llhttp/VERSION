@@ -1,0 +1,7 @@
+﻿name: llhttp
+version: 9.5.0
+tag: release/v9.5.0
+commit: ef74aca5c673d6f682214a63ec9f5d23aff977f4
+url: https://github.com/nodejs/llhttp
+license: MIT
+license_file: LICENSE

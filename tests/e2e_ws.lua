@@ -1,0 +1,79 @@
+local function pump_until(predicate, timeout)
+    local deadline = selenite.util.now() + timeout
+    while not predicate() and selenite.util.now() < deadline do
+        selenite.runtime()
+        selenite.util.sleep(0.005)
+    end
+    selenite.runtime()
+    return predicate()
+end
+
+local errors = {}
+local text_received = nil
+local binary_received = nil
+local client_opened = false
+local client_protocol = nil
+local server_protocol = nil
+
+local server = selenite.ws.listen("127.0.0.1", 0, {
+    subprotocols = { "chat" },
+    on_open = function(self)
+        server_protocol = self:protocol()
+        assert(self:is_open(), "server socket not open")
+        assert(not self:is_closed(), "server socket reported closed")
+    end,
+    on_message = function(self, message, binary)
+        if binary then
+            self:send_binary("bin:" .. message)
+        else
+            self:send("echo:" .. message)
+        end
+    end,
+    on_error = function(self, err)
+        errors[#errors + 1] = "server: " .. tostring(err.code) .. " " .. tostring(err.message)
+    end,
+})
+assert(server ~= nil, "selenite.ws.listen returned nil")
+
+local url = "ws://127.0.0.1:" .. tostring(server:port()) .. "/echo"
+local client = selenite.ws.connect(url, {
+    subprotocols = { "unknown", "chat" },
+    on_open = function(self)
+        client_opened = true
+        client_protocol = self:protocol()
+        assert(self:is_open(), "client socket not open")
+        assert(not self:is_closed(), "client socket reported closed")
+        self:send("hello-ws")
+        self:send_binary("hello-binary")
+    end,
+    on_message = function(self, message, binary)
+        if binary then
+            binary_received = message
+        else
+            text_received = message
+        end
+    end,
+    on_error = function(self, err)
+        errors[#errors + 1] = "client: " .. tostring(err.code) .. " " .. tostring(err.message)
+    end,
+})
+assert(client ~= nil, "selenite.ws.connect returned nil")
+
+assert(pump_until(function() return (text_received ~= nil and binary_received ~= nil) or #errors > 0 end, 5.0), "websocket echo timed out")
+assert(#errors == 0, "websocket errors: " .. table.concat(errors, "; "))
+assert(client_opened, "client did not open")
+assert(text_received == "echo:hello-ws", "websocket echo mismatch: " .. tostring(text_received))
+assert(binary_received == "bin:hello-binary", "websocket binary echo mismatch: " .. tostring(binary_received))
+assert(client_protocol == "chat", "client subprotocol: " .. tostring(client_protocol))
+assert(server_protocol == "chat", "server subprotocol: " .. tostring(server_protocol))
+print("websocket echo ok: " .. text_received)
+print("websocket binary ok: " .. binary_received)
+print("websocket subprotocol ok: " .. tostring(client_protocol))
+
+client:close()
+assert(client:is_closed(), "client socket not closed after close")
+assert(not client:is_open(), "client socket still open after close")
+server:close()
+pump_until(function() return false end, 0.1)
+
+print("E2E_WS_OK")

@@ -1,0 +1,806 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - "**"
+    tags-ignore:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: "Build variants"
+        type: choice
+        options:
+          - all
+          - baseline
+        default: all
+  workflow_call:
+    inputs:
+      variants:
+        description: "Build variants"
+        type: string
+        default: baseline
+    outputs:
+      version:
+        description: "selenite version built by this workflow"
+        value: ${{ jobs.package.outputs.version }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Cache pip downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ~\AppData\Local\pip\Cache
+          key: pip-${{ runner.os }}-${{ hashFiles('requirements-clang-format.txt') }}
+          restore-keys: |
+            pip-${{ runner.os }}-
+
+      - name: Check formatting
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath ".clang-format")) {
+            throw ".clang-format is missing; clang-format --style=file needs it at the repository root"
+          }
+          python -m pip install --disable-pip-version-check --require-hashes -r requirements-clang-format.txt
+          if ($LASTEXITCODE -ne 0) {
+            throw "failed to install the pinned clang-format"
+          }
+          $scripts = python -c "import sysconfig; print(sysconfig.get_path('scripts'))"
+          $env:PATH = "$scripts;$env:PATH"
+
+          $files = @()
+          foreach ($root in @("src", "include")) {
+            if (Test-Path -LiteralPath $root) {
+              $files += Get-ChildItem -LiteralPath $root -Recurse -File
+            }
+          }
+          if (Test-Path -LiteralPath "entry_point.cpp") {
+            $files += Get-Item -LiteralPath "entry_point.cpp"
+          }
+          $files = $files |
+            Where-Object { $_.Extension -in ".cpp", ".h", ".hpp" } |
+            Where-Object { $_.FullName -notmatch '[\\/](dyn_sol|third_party)[\\/]' }
+
+          if (-not $files) {
+            throw "no C++ sources were found under src, include, or entry_point.cpp"
+          }
+
+          $failed = $false
+          foreach ($file in $files) {
+            & clang-format --dry-run --Werror --style=file $file.FullName
+            if ($LASTEXITCODE -ne 0) {
+              $failed = $true
+            }
+          }
+          if ($failed) {
+            throw "clang-format reported differences"
+          }
+
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      value: ${{ steps.read.outputs.value }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Read version
+        id: read
+        shell: bash
+        run: |
+          cmake_file="CMakeLists.txt"
+          if [ ! -f "$cmake_file" ]; then
+            echo "$cmake_file was not found" >&2
+            exit 1
+          fi
+          version=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]\+\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' "$cmake_file" | head -n 1)
+          if [ -z "$version" ]; then
+            echo "project version was not found in $cmake_file" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "project version '$version' is not a major.minor.patch version" >&2
+            exit 1
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      variants: ${{ steps.select.outputs.variants }}
+    steps:
+      - name: Select variants
+        id: select
+        shell: bash
+        run: |
+          if [ "${{ inputs.variants }}" = "all" ]; then
+            echo 'variants=["baseline","no-tls","no-sodium","no-rtc","minimal"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'variants=["baseline"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  build-windows:
+    name: windows-${{ matrix.arch }}-${{ matrix.variant }}
+    needs: [format, plan]
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+        variant: ${{ fromJSON(needs.plan.outputs.variants) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Resolve features
+        shell: pwsh
+        run: |
+          $tls = if ("${{ matrix.variant }}" -eq "baseline" -or "${{ matrix.variant }}" -eq "no-sodium" -or "${{ matrix.variant }}" -eq "no-rtc") { "ON" } else { "OFF" }
+          $sodium = if ("${{ matrix.variant }}" -eq "baseline" -or "${{ matrix.variant }}" -eq "no-tls" -or "${{ matrix.variant }}" -eq "no-rtc") { "ON" } else { "OFF" }
+          $rtc = if ("${{ matrix.variant }}" -eq "baseline" -or "${{ matrix.variant }}" -eq "no-tls" -or "${{ matrix.variant }}" -eq "no-sodium") { "ON" } else { "OFF" }
+          "SELENITE_TLS=$tls" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SELENITE_SODIUM=$sodium" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SELENITE_RTC=$rtc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Restore vcpkg cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
+            vcpkg-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $root) {
+            $root = "C:\vcpkg"
+          }
+          $cache = (Join-Path $env:GITHUB_WORKSPACE ".vcpkg-cache").Replace("\", "/")
+          New-Item -ItemType Directory -Path $cache -Force | Out-Null
+          $env:VCPKG_BINARY_SOURCES = "clear;files,$cache,readwrite"
+          $triplet = if ("${{ matrix.arch }}" -eq "x86") { "x86-windows-static" } else { "x64-windows-static" }
+          $vcpkgArgs = @("install", "curl[core,http2]")
+          if ($env:SELENITE_TLS -eq "ON") { $vcpkgArgs += "openssl" }
+          if ($env:SELENITE_SODIUM -eq "ON") { $vcpkgArgs += "libsodium" }
+          if ($env:SELENITE_RTC -eq "ON") { $vcpkgArgs += "libdatachannel" }
+          $vcpkgArgs += @("--triplet", $triplet, "--clean-after-build")
+          & "$root\vcpkg.exe" @vcpkgArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "vcpkg install failed with exit code $LASTEXITCODE"
+          }
+          "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Save vcpkg cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('.github/workflows/ci.yml') }}
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $cmakeArgs = @(
+            "--preset", "windows-${{ matrix.arch }}",
+            "-DSELENITE_ENABLE_TLS=$env:SELENITE_TLS",
+            "-DSELENITE_ENABLE_SODIUM=$env:SELENITE_SODIUM",
+            "-DSELENITE_ENABLE_RTC=$env:SELENITE_RTC",
+            "-DSELENITE_STATIC_DEPS=ON"
+          )
+          if ($env:SELENITE_TLS -eq "ON") { $cmakeArgs += "-DSELENITE_REQUIRE_TLS=ON" }
+          if ($env:SELENITE_SODIUM -eq "ON") { $cmakeArgs += "-DSELENITE_REQUIRE_SODIUM=ON" }
+          if ($env:SELENITE_RTC -eq "ON") { $cmakeArgs += "-DSELENITE_REQUIRE_RTC=ON" }
+          & cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "cmake configure failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $preset = if ("${{ matrix.arch }}" -eq "x86") { "windows-x86-release" } else { "release" }
+          cmake --build --preset $preset --parallel
+          if ($LASTEXITCODE -ne 0) {
+            throw "cmake build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Test
+        shell: pwsh
+        run: |
+          $preset = if ("${{ matrix.arch }}" -eq "x86") { "windows-x86-release" } else { "release" }
+          ctest --preset $preset --output-on-failure
+          if ($LASTEXITCODE -ne 0) {
+            throw "ctest failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify outputs
+        shell: pwsh
+        run: |
+          $bits = if ("${{ matrix.arch }}" -eq "x64") { "win64" } else { "win86" }
+          $expected = @("v51", "v52", "v53", "v54", "v55", "vjit") |
+            ForEach-Object { "selenite_$($_)_$bits.dll" }
+          $bin = "build/windows-${{ matrix.arch }}/bin/Release"
+          if (-not (Test-Path -LiteralPath $bin)) {
+            throw "$bin was not produced"
+          }
+          $found = Get-ChildItem -LiteralPath $bin -Recurse -File
+          $missing = @()
+          foreach ($name in $expected) {
+            if (-not ($found | Where-Object { $_.Name -eq $name })) {
+              $missing += $name
+            }
+          }
+          if ($missing.Count -gt 0) {
+            throw "missing build outputs: $($missing -join ', ')"
+          }
+
+      - name: Upload baseline binary
+        if: matrix.variant == 'baseline'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-${{ matrix.arch }}-release
+          path: build/windows-${{ matrix.arch }}/bin/Release
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux:
+    name: linux-${{ matrix.arch }}-${{ matrix.variant }}
+    needs: [format, plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      LUAJIT_COMMIT: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+        variant: ${{ fromJSON(needs.plan.outputs.variants) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Resolve features
+        run: |
+          case "${{ matrix.variant }}" in
+            baseline) tls=ON; sodium=ON; rtc=ON ;;
+            no-tls) tls=OFF; sodium=ON; rtc=ON ;;
+            no-sodium) tls=ON; sodium=OFF; rtc=ON ;;
+            no-rtc) tls=ON; sodium=ON; rtc=OFF ;;
+            minimal) tls=OFF; sodium=OFF; rtc=OFF ;;
+            *) echo "unknown variant: ${{ matrix.variant }}" >&2; exit 1 ;;
+          esac
+          echo "SELENITE_TLS=$tls" >> "$GITHUB_ENV"
+          echo "SELENITE_SODIUM=$sodium" >> "$GITHUB_ENV"
+          echo "SELENITE_RTC=$rtc" >> "$GITHUB_ENV"
+
+      - name: Restore vcpkg cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
+            vcpkg-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Install dependencies
+        run: |
+          if [ "${{ matrix.arch }}" = "x86" ]; then
+            sudo dpkg --add-architecture i386
+            sudo apt-get update
+            packages="gcc-multilib g++-multilib libc6-dev-i386 autoconf autoconf-archive automake libtool"
+            if [ "$SELENITE_TLS" = "ON" ]; then
+              packages="$packages libssl-dev:i386"
+            fi
+          else
+            sudo apt-get update
+            packages="luajit libluajit-5.1-dev autoconf autoconf-archive automake libtool"
+            if [ "$SELENITE_TLS" = "ON" ]; then
+              packages="$packages libssl-dev"
+            fi
+          fi
+          sudo apt-get install -y $packages
+          vcpkg_root="${VCPKG_INSTALLATION_ROOT:-}"
+          if [ -z "$vcpkg_root" ] || [ ! -x "$vcpkg_root/vcpkg" ]; then
+            vcpkg_root="$RUNNER_TEMP/vcpkg"
+            git clone --depth 1 https://github.com/microsoft/vcpkg "$vcpkg_root"
+            "$vcpkg_root/bootstrap-vcpkg.sh" -disableMetrics
+          fi
+          cache="$GITHUB_WORKSPACE/.vcpkg-cache"
+          mkdir -p "$cache"
+          export VCPKG_BINARY_SOURCES="clear;files,$cache,readwrite"
+          triplet="$([ "${{ matrix.arch }}" = "x86" ] && echo x86-linux || echo x64-linux)"
+          ports=("curl[core,http2]")
+          if [ "$SELENITE_SODIUM" = "ON" ]; then
+            ports+=("libsodium")
+          fi
+          if [ "$SELENITE_RTC" = "ON" ]; then
+            ports+=("libdatachannel")
+          fi
+          "$vcpkg_root/vcpkg" install "${ports[@]}" --triplet "$triplet" --clean-after-build
+          prefix="$vcpkg_root/installed/$triplet"
+          echo "SELENITE_CURL_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "SELENITE_OPENSSL_ROOT=$prefix" >> "$GITHUB_ENV"
+          if [ "$SELENITE_SODIUM" = "ON" ]; then
+            echo "SELENITE_SODIUM_ROOT=$prefix" >> "$GITHUB_ENV"
+          fi
+          if [ "$SELENITE_RTC" = "ON" ]; then
+            echo "SELENITE_RTC_ROOT=$prefix" >> "$GITHUB_ENV"
+          fi
+
+      - name: Save vcpkg cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('.github/workflows/ci.yml') }}
+
+      - name: Build 32-bit LuaJIT
+        if: matrix.arch == 'x86'
+        run: |
+          git init -q "$RUNNER_TEMP/LuaJIT"
+          git -C "$RUNNER_TEMP/LuaJIT" remote add origin https://github.com/LuaJIT/LuaJIT.git
+          git -C "$RUNNER_TEMP/LuaJIT" fetch -q --depth 1 origin "$LUAJIT_COMMIT"
+          git -C "$RUNNER_TEMP/LuaJIT" checkout -q --detach FETCH_HEAD
+          make -C "$RUNNER_TEMP/LuaJIT" -j"$(nproc)" "HOST_CC=gcc -m32" "CC=gcc -m32"
+          sudo make -C "$RUNNER_TEMP/LuaJIT" install PREFIX=/usr/local "HOST_CC=gcc -m32" "CC=gcc -m32"
+
+      - name: Configure
+        run: |
+          flags=("-DSELENITE_ENABLE_TLS=$SELENITE_TLS" "-DSELENITE_ENABLE_SODIUM=$SELENITE_SODIUM" "-DSELENITE_ENABLE_RTC=$SELENITE_RTC" "-DSELENITE_STATIC_DEPS=ON" "-DSELENITE_CURL_ROOT=$SELENITE_CURL_ROOT" "-DOPENSSL_ROOT_DIR=$SELENITE_OPENSSL_ROOT")
+          if [ "$SELENITE_TLS" = "ON" ]; then
+            flags+=("-DSELENITE_REQUIRE_TLS=ON")
+          fi
+          if [ "$SELENITE_SODIUM" = "ON" ]; then
+            flags+=("-DSELENITE_REQUIRE_SODIUM=ON" "-DSELENITE_SODIUM_ROOT=$SELENITE_SODIUM_ROOT")
+          fi
+          if [ "$SELENITE_RTC" = "ON" ]; then
+            flags+=("-DSELENITE_REQUIRE_RTC=ON" "-DSELENITE_RTC_ROOT=$SELENITE_RTC_ROOT")
+          fi
+          if [ "${{ matrix.arch }}" = "x86" ]; then
+            flags+=("-DSELENITE_TEST_LUA=/usr/local/lib/libluajit-5.1.so")
+          fi
+          cmake --preset "linux-${{ matrix.arch }}" "${flags[@]}"
+
+      - name: Build
+        run: |
+          cmake --build --preset "linux-${{ matrix.arch }}-release" --parallel
+
+      - name: Verify static dependencies
+        shell: bash
+        run: |
+          bits=$([ "${{ matrix.arch }}" = "x86" ] && echo linux86 || echo linux64)
+          module="build/linux-${{ matrix.arch }}/bin/Release/selenite_vjit_${bits}.so"
+          if readelf -d "$module" | grep -E 'NEEDED.*(libcurl|libnghttp2|libsodium|libssl|libcrypto|libdatachannel|libjuice|libusrsctp|libstdc\+\+|libgcc_s)'; then
+            echo "unexpected shared dependency in $module" >&2
+            exit 1
+          fi
+
+      - name: Test
+        run: |
+          ctest --preset "linux-${{ matrix.arch }}-release" --output-on-failure
+
+      - name: Verify outputs
+        shell: bash
+        run: |
+          bits=$([ "${{ matrix.arch }}" = "x86" ] && echo linux86 || echo linux64)
+          missing=0
+          for target in v51 v52 v53 v54 v55 vjit; do
+            name="selenite_${target}_${bits}.so"
+            if ! find "build/linux-${{ matrix.arch }}/bin/Release" -type f -name "$name" -print -quit | grep -q .; then
+              echo "missing build output: $name" >&2
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Upload baseline binary
+        if: matrix.variant == 'baseline'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-${{ matrix.arch }}-release
+          path: build/linux-${{ matrix.arch }}/bin/Release
+          if-no-files-found: error
+          retention-days: 14
+
+  sanitize-linux-asan:
+    name: linux-x64-asan-ubsan
+    needs: [format]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
+
+      - name: Configure
+        run: |
+          cmake --preset linux-x64-asan
+
+      - name: Build
+        run: |
+          cmake --build --preset linux-x64-asan-build --parallel 4 \
+            --target selenite_vjit selenite_e2e_host selenite_h2_client_test \
+            selenite_http_stream_lifecycle_test selenite_runtime_event_test \
+            selenite_runtime_io_pool_test selenite_alpn_test selenite_dyn_sol_test
+
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          ctest --test-dir build/linux-x64-asan --output-on-failure --parallel 1 \
+            -R '^(runtime_io_pool|runtime_event_layer|http_stream_lifecycle|h2_client_behaviors|alpn_negotiation|dyn_sol_symbol_resolution|e2e_(raw_sharded|raw_stress|http_sharded|http_compression|ws_sharded|rpc_sharded|sharded_stress|sharded_shutdown.*|raw_shutdown.*|shutdown_pending.*|late_events|stress|runtime_io|http2_sharded|shutdown.*))$'
+
+      - name: Repeat runtime start and stop
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          ctest --test-dir build/linux-x64-asan --output-on-failure --parallel 1 --repeat until-fail:5 \
+            -R '^(runtime_io_pool|runtime_event_layer|e2e_runtime_io|e2e_http_compression|e2e_shutdown_pending|e2e_sharded_shutdown_w4|e2e_raw_shutdown_w4)$'
+
+  sanitize-rtc:
+    name: linux-x64-rtc-asan-ubsan
+    needs: [format]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      LIBDATACHANNEL_COMMIT: af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc
+      LIBJUICE_COMMIT: 9924b454794e00237192c799b7d07d9c7b00af2e
+      USRSCTP_COMMIT: 07f871bda23943c43c9e74cc54f25130459de830
+      PLOG_COMMIT: e5c033e317a01b2703d13aab42288d09b2efdafc
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
+
+      - name: Build sanitized RTC dependencies
+        env:
+          RTC_ASAN_ROOT: ${{ runner.temp }}/rtc-asan
+        run: |
+          set -euo pipefail
+          src_root="$RTC_ASAN_ROOT/src"
+          build_root="$RTC_ASAN_ROOT/build"
+          prefix="$RTC_ASAN_ROOT/prefix"
+          rm -rf "$RTC_ASAN_ROOT"
+          mkdir -p "$src_root" "$build_root" "$prefix"
+          fetch_source() {
+            local name="$1"
+            local url="$2"
+            local commit="$3"
+            git init -q "$src_root/$name"
+            git -C "$src_root/$name" remote add origin "$url"
+            git -C "$src_root/$name" fetch -q --depth 1 origin "$commit"
+            git -C "$src_root/$name" checkout -q --detach FETCH_HEAD
+          }
+          fetch_source libdatachannel https://github.com/paullouisageneau/libdatachannel.git "$LIBDATACHANNEL_COMMIT"
+          fetch_source libjuice https://github.com/paullouisageneau/libjuice.git "$LIBJUICE_COMMIT"
+          fetch_source usrsctp https://github.com/sctplab/usrsctp.git "$USRSCTP_COMMIT"
+          fetch_source plog https://github.com/SergiusTheBest/plog.git "$PLOG_COMMIT"
+          san_flags="-fsanitize=address,undefined -fno-omit-frame-pointer -g -fPIC"
+          cmake -S "$src_root/plog" -B "$build_root/plog" -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_INSTALL_PREFIX="$prefix" \
+            -DPLOG_BUILD_SAMPLES=OFF \
+            -DBUILD_SHARED_LIBS=OFF
+          cmake --build "$build_root/plog" --parallel 4
+          cmake --install "$build_root/plog"
+          cmake -S "$src_root/libjuice" -B "$build_root/libjuice" -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_INSTALL_PREFIX="$prefix" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DNO_TESTS=ON \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            "-DCMAKE_C_FLAGS=$san_flags"
+          cmake --build "$build_root/libjuice" --parallel 4
+          cmake --install "$build_root/libjuice"
+          cmake -S "$src_root/usrsctp" -B "$build_root/usrsctp" -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_INSTALL_PREFIX="$prefix" \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -Dsctp_build_programs=OFF \
+            -Dsctp_werror=OFF \
+            "-DCMAKE_C_FLAGS=$san_flags"
+          cmake --build "$build_root/usrsctp" --parallel 4
+          cmake --install "$build_root/usrsctp"
+          cmake -S "$src_root/libdatachannel" -B "$build_root/libdatachannel" -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_INSTALL_PREFIX="$prefix" \
+            -DCMAKE_PREFIX_PATH="$prefix" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DNO_MEDIA=ON \
+            -DNO_WEBSOCKET=ON \
+            -DNO_EXAMPLES=ON \
+            -DNO_TESTS=ON \
+            -DUSE_SYSTEM_JUICE=ON \
+            -DUSE_SYSTEM_USRSCTP=ON \
+            -DUSE_SYSTEM_PLOG=ON \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            "-DCMAKE_C_FLAGS=$san_flags" \
+            "-DCMAKE_CXX_FLAGS=$san_flags"
+          cmake --build "$build_root/libdatachannel" --parallel 4
+          cmake --install "$build_root/libdatachannel"
+          cat > "$prefix/lib/cmake/LibDataChannel/LibDataChannelConfig.cmake" <<'EOF'
+          get_filename_component(PACKAGE_PREFIX_DIR "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+          include(CMakeFindDependencyMacro)
+          set(THREADS_PREFER_PTHREAD_FLAG ON)
+          find_dependency(Threads)
+          find_dependency(plog CONFIG)
+          find_dependency(OpenSSL)
+          find_dependency(LibJuice CONFIG)
+          if(NOT TARGET Usrsctp::Usrsctp)
+              add_library(Usrsctp::Usrsctp STATIC IMPORTED)
+              set_target_properties(Usrsctp::Usrsctp PROPERTIES
+                  IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/lib/libusrsctp.a"
+                  INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include")
+          endif()
+          include("${CMAKE_CURRENT_LIST_DIR}/LibDataChannelTargets.cmake")
+          EOF
+
+      - name: Configure
+        env:
+          RTC_ASAN_ROOT: ${{ runner.temp }}/rtc-asan
+        run: |
+          cmake --preset linux-x64-rtc-asan \
+            -DSELENITE_RTC_ROOT="$RTC_ASAN_ROOT/prefix"
+
+      - name: Build
+        run: |
+          cmake --build --preset linux-x64-rtc-asan-build --parallel 4 \
+            --target selenite_vjit selenite_e2e_host selenite_runtime_event_test \
+            selenite_runtime_io_pool_test
+
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          ctest --test-dir build/linux-x64-rtc-asan --output-on-failure --parallel 1 \
+            -R '^(runtime_io_pool|runtime_event_layer|e2e_rtc|e2e_rtc_cycles|e2e_shutdown.*|e2e_shutdown_pending.*|e2e_raw_shutdown.*|e2e_sharded_shutdown.*|e2e_late_events)$'
+
+      - name: Repeat RTC and runtime shutdown cycles
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          ctest --test-dir build/linux-x64-rtc-asan --output-on-failure --parallel 1 --repeat until-fail:3 \
+            -R '^(runtime_io_pool|runtime_event_layer|e2e_rtc|e2e_rtc_cycles|e2e_shutdown|e2e_shutdown_gmod|e2e_sharded_shutdown_w4)$'
+
+  sanitize-linux-tsan:
+    name: linux-x64-tsan
+    needs: [format]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
+
+      - name: Configure
+        run: |
+          cmake --preset linux-x64-tsan
+
+      - name: Build
+        run: |
+          cmake --build --preset linux-x64-tsan-build --parallel 4 \
+            --target selenite_vjit selenite_e2e_host selenite_h2_client_test \
+            selenite_http_stream_lifecycle_test selenite_runtime_event_test \
+            selenite_runtime_io_pool_test selenite_alpn_test selenite_dyn_sol_test
+
+      - name: Test
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true
+          setarch "$(uname -m)" -R ctest --test-dir build/linux-x64-tsan --output-on-failure --parallel 1 \
+            -R '^(runtime_io_pool|runtime_event_layer|http_stream_lifecycle|h2_client_behaviors|alpn_negotiation|dyn_sol_symbol_resolution|e2e_(raw_sharded|raw_stress|http_sharded|http_compression|ws_sharded|rpc_sharded|sharded_stress|sharded_shutdown.*|raw_shutdown.*|shutdown_pending.*|late_events|stress|runtime_io|http2_sharded|shutdown.*))$'
+
+  package:
+    needs: [version, build-windows, build-linux]
+    runs-on: windows-2022
+    timeout-minutes: 20
+    outputs:
+      version: ${{ needs.version.outputs.value }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Download Windows x64 binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-x64-release
+          path: artifacts/windows/x64
+
+      - name: Download Windows x86 binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-x86-release
+          path: artifacts/windows/x86
+
+      - name: Download Linux binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: linux-x64-release
+          path: artifacts/linux/x64
+
+      - name: Download Linux x86 binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: linux-x86-release
+          path: artifacts/linux/x86
+
+      - name: Stage package
+        shell: pwsh
+        run: |
+          $version = "${{ needs.version.outputs.value }}"
+          $root = "selenite-$version"
+          $stage = "dist/$root"
+          if (Test-Path -LiteralPath "dist") {
+            Remove-Item -LiteralPath "dist" -Recurse -Force
+          }
+
+          function Find-Output($name) {
+            $hits = @(Get-ChildItem -LiteralPath "artifacts" -Recurse -File |
+              Where-Object { $_.Name -eq $name })
+            if ($hits.Count -ne 1) {
+              throw "expected exactly one $name in artifacts, found $($hits.Count)"
+            }
+            return $hits[0].FullName
+          }
+
+          function Place($src, $dstRel) {
+            $dst = Join-Path $stage $dstRel
+            $dir = Split-Path $dst -Parent
+            if (-not (Test-Path -LiteralPath $dir)) {
+              New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            }
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+          }
+
+          foreach ($target in @("v51", "v52", "v53", "v54", "v55", "vjit")) {
+            Place (Find-Output "selenite_${target}_win64.dll") "windows/x64/selenite_${target}_win64.dll"
+            Place (Find-Output "selenite_${target}_win86.dll") "windows/x86/selenite_${target}_win86.dll"
+            Place (Find-Output "selenite_${target}_linux64.so") "linux/x64/selenite_${target}_linux64.so"
+            Place (Find-Output "selenite_${target}_linux86.so") "linux/x86/selenite_${target}_linux86.so"
+          }
+
+          Copy-Item -LiteralPath "README.md" -Destination "$stage/README.md" -Force
+          Copy-Item -LiteralPath "LICENSE" -Destination "$stage/LICENSE" -Force
+          Copy-Item -LiteralPath "NOTICE" -Destination "$stage/NOTICE" -Force
+          Copy-Item -LiteralPath "THIRD_PARTY_NOTICES.md" -Destination "$stage/THIRD_PARTY_NOTICES.md" -Force
+
+          Compress-Archive -Path $stage -DestinationPath "dist/$root.zip" -CompressionLevel Optimal
+
+      - name: Normalize package timestamps
+        shell: pwsh
+        run: |
+          $version = "${{ needs.version.outputs.value }}"
+          $zip = (Resolve-Path "dist/selenite-$version.zip").Path
+          $temp = "$zip.tmp"
+          if (Test-Path -LiteralPath $temp) {
+            Remove-Item -LiteralPath $temp -Force
+          }
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $fixed = [DateTimeOffset]::new(1980, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+          $source = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          $dest = [System.IO.Compression.ZipFile]::Open($temp, [System.IO.Compression.ZipArchiveMode]::Create)
+          try {
+            foreach ($entry in $source.Entries) {
+              $entryName = $entry.FullName.Replace('\', '/')
+              $new = $dest.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)
+              $new.LastWriteTime = $fixed
+              if ($entry.Length -gt 0) {
+                $reader = $entry.Open()
+                $writer = $new.Open()
+                $reader.CopyTo($writer)
+                $writer.Dispose()
+                $reader.Dispose()
+              }
+            }
+          }
+          finally {
+            $dest.Dispose()
+            $source.Dispose()
+          }
+          Move-Item -LiteralPath $temp -Destination $zip -Force
+
+      - name: Check package
+        shell: pwsh
+        run: |
+          $version = "${{ needs.version.outputs.value }}"
+          $root = "selenite-$version"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = (Resolve-Path "dist/$root.zip").Path
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $required = @(
+              "$root/README.md",
+              "$root/LICENSE",
+              "$root/NOTICE",
+              "$root/THIRD_PARTY_NOTICES.md"
+            )
+            foreach ($target in @("v51", "v52", "v53", "v54", "v55", "vjit")) {
+              $required += "$root/windows/x64/selenite_${target}_win64.dll"
+              $required += "$root/windows/x86/selenite_${target}_win86.dll"
+              $required += "$root/linux/x64/selenite_${target}_linux64.so"
+              $required += "$root/linux/x86/selenite_${target}_linux86.so"
+            }
+            foreach ($item in $required) {
+              if (-not ($archive.Entries | Where-Object { $_.FullName -eq $item })) {
+                throw "package is missing $item"
+              }
+            }
+          }
+          finally {
+            $archive.Dispose()
+          }
+
+      - name: Upload package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: selenite-${{ needs.version.outputs.value }}
+          path: dist/selenite-${{ needs.version.outputs.value }}.zip
+          if-no-files-found: error
+          retention-days: 14
