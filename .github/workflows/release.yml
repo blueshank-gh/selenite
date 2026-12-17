@@ -4,73 +4,173 @@ on:
   push:
     tags:
       - "v*"
+  workflow_run:
+    workflows:
+      - ci
+    types:
+      - completed
   workflow_dispatch:
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
-  ci:
-    permissions:
-      contents: read
-    uses: ./.github/workflows/ci.yml
-    with:
-      variants: baseline
-
   release:
-    needs: ci
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: windows-2022
+    timeout-minutes: 30
     permissions:
       contents: write
       actions: read
     steps:
-      - name: Check tag version
-        if: github.event_name == 'push'
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve CI package
+        id: resolve
         shell: pwsh
         env:
-          TAG_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          RUN_ID_CTX: ${{ github.event.workflow_run.id }}
         run: |
-          $version = "${{ needs.ci.outputs.version }}"
-          if (-not $version) {
-            throw "the CI workflow did not report a project version"
+          function Set-Output([string]$name, [string]$value) {
+            "$name=$value" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
-          if ($env:TAG_NAME -ne "v$version") {
-            throw "tag $($env:TAG_NAME) does not match project version v$version"
+
+          $cmake = Get-Content -LiteralPath "CMakeLists.txt" -Raw
+          $match = [regex]::Match($cmake, 'project\([^\)]*\bVERSION\s+([0-9]+\.[0-9]+\.[0-9]+)')
+          if (-not $match.Success) {
+            throw "project version was not found in CMakeLists.txt"
           }
+          $version = $match.Groups[1].Value
+          $eventName = $env:GITHUB_EVENT_NAME
+          $tag = $null
+
+          if ($eventName -eq "push") {
+            $tag = $env:GITHUB_REF_NAME
+            if ($tag -ne "v$version") {
+              throw "tag $tag does not match project version v$version"
+            }
+          }
+          else {
+            git fetch --tags --force --quiet
+            foreach ($candidate in @(git tag --points-at $env:RUN_SHA)) {
+              if ($candidate -eq "v$version") {
+                $tag = $candidate
+                break
+              }
+            }
+            if ($eventName -eq "workflow_run" -and -not $tag) {
+              Set-Output "ready" "false"
+              Write-Output "no release tag matching v$version points at $env:RUN_SHA"
+              exit 0
+            }
+          }
+
+          $runId = $null
+          if ($eventName -eq "workflow_run") {
+            $runId = $env:RUN_ID_CTX
+          }
+          else {
+            $response = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs?head_sha=$env:RUN_SHA&per_page=100"
+            if ($LASTEXITCODE -ne 0) {
+              throw "failed to query workflow runs for $env:RUN_SHA"
+            }
+            $runs = @(($response | ConvertFrom-Json).workflow_runs |
+              Where-Object {
+                $_.path -eq ".github/workflows/ci.yml" -and ($_.event -eq "push" -or $_.event -eq "workflow_dispatch")
+              } |
+              Sort-Object -Property created_at -Descending)
+            foreach ($run in $runs) {
+              if ($run.status -eq "completed" -and $run.conclusion -eq "success") {
+                $artifactsResponse = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($run.id)/artifacts?per_page=100"
+                if ($LASTEXITCODE -ne 0) {
+                  throw "failed to query artifacts for ci run $($run.id)"
+                }
+                $artifact = @(($artifactsResponse | ConvertFrom-Json).artifacts |
+                  Where-Object { $_.name -eq "selenite-$version" -and -not $_.expired }) | Select-Object -First 1
+                if ($artifact) {
+                  $runId = $run.id
+                  break
+                }
+              }
+            }
+            if (-not $runId) {
+              $pending = @($runs | Where-Object { $_.status -ne "completed" })
+              if ($pending.Count -gt 0 -and $eventName -eq "push") {
+                Set-Output "ready" "false"
+                Write-Output "ci.yml is still running for $env:RUN_SHA; workflow_run will publish when it succeeds"
+                exit 0
+              }
+              if ($pending.Count -gt 0) {
+                throw "ci.yml is still running for $env:RUN_SHA; rerun release after it succeeds"
+              }
+              throw "no successful ci.yml run with selenite-$version artifact found for commit $env:RUN_SHA"
+            }
+          }
+
+          Set-Output "ready" "true"
+          Set-Output "version" $version
+          Set-Output "run_id" "$runId"
+          Set-Output "tag" "$tag"
 
       - name: Download package
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: steps.resolve.outputs.ready == 'true'
+        uses: actions/download-artifact@d3f86a1060bac45b974a628896c90dbdf5c8093
         with:
-          name: selenite-${{ needs.ci.outputs.version }}
+          name: selenite-${{ steps.resolve.outputs.version }}
           path: dist
+          run-id: ${{ steps.resolve.outputs.run_id }}
+          github-token: ${{ github.token }}
 
       - name: Create checksum
+        if: steps.resolve.outputs.ready == 'true'
         shell: pwsh
         run: |
-          $name = "selenite-${{ needs.ci.outputs.version }}.zip"
+          $name = "selenite-${{ steps.resolve.outputs.version }}.zip"
           $hash = (Get-FileHash -LiteralPath "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $name" | Set-Content -LiteralPath "dist/$name.sha256" -Encoding ascii
 
+      - name: Check existing release
+        id: existing
+        if: steps.resolve.outputs.ready == 'true' && github.event_name != 'workflow_dispatch'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.resolve.outputs.tag }}
+        run: |
+          $exists = $false
+          gh release view $env:TAG_NAME --repo "$env:GITHUB_REPOSITORY" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $exists = $true
+          }
+          "exists=$($exists.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Create GitHub Release
-        if: github.event_name == 'push'
+        if: steps.resolve.outputs.ready == 'true' && github.event_name != 'workflow_dispatch' && steps.existing.outputs.exists != 'true'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
-          name: selenite ${{ github.ref_name }}
-          tag_name: ${{ github.ref_name }}
+          name: selenite ${{ steps.resolve.outputs.tag }}
+          tag_name: ${{ steps.resolve.outputs.tag }}
           files: |
-            dist/selenite-${{ needs.ci.outputs.version }}.zip
-            dist/selenite-${{ needs.ci.outputs.version }}.zip.sha256
+            dist/selenite-${{ steps.resolve.outputs.version }}.zip
+            dist/selenite-${{ steps.resolve.outputs.version }}.zip.sha256
           fail_on_unmatched_files: true
           generate_release_notes: true
 
       - name: Upload dry-run package
-        if: github.event_name == 'workflow_dispatch'
+        if: steps.resolve.outputs.ready == 'true' && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: release-dry-run-${{ needs.ci.outputs.version }}
+          name: release-dry-run-${{ steps.resolve.outputs.version }}
           path: |
-            dist/selenite-${{ needs.ci.outputs.version }}.zip
-            dist/selenite-${{ needs.ci.outputs.version }}.zip.sha256
+            dist/selenite-${{ steps.resolve.outputs.version }}.zip
+            dist/selenite-${{ steps.resolve.outputs.version }}.zip.sha256
           if-no-files-found: error
           retention-days: 7
