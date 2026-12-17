@@ -250,8 +250,12 @@ jobs:
             throw "vcvarsall.bat was not found at $vcvars"
           }
           $arch = if ("${{ matrix.arch }}" -eq "x86") { "x86" } else { "x64" }
+          $vcpkgRoot = $env:VCPKG_ROOT
+          if (-not $vcpkgRoot) {
+            throw "VCPKG_ROOT was not set"
+          }
           $wrapper = Join-Path $env:RUNNER_TEMP "msvc-${{ matrix.arch }}.cmd"
-          $content = "@echo off`r`ncall `"$vcvars`" $arch || exit /b 1`r`n%*`r`n"
+          $content = "@echo off`r`ncall `"$vcvars`" $arch || exit /b 1`r`nset `"VCPKG_ROOT=$vcpkgRoot`"`r`n%*`r`n"
           Set-Content -LiteralPath $wrapper -Value $content -Encoding ascii
           "wrapper=$wrapper" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
