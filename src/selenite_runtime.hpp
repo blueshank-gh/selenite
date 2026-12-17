@@ -267,6 +267,7 @@ namespace selenite
             std::weak_ptr<AuxHandle> aux;
             std::weak_ptr<Handle> handle;
         };
+
         std::mutex endpoints_mutex;
         std::unordered_map<std::string, EndpointEntry> endpoints;
 
