@@ -1028,7 +1028,7 @@ namespace selenite
                     state->release_refs(L);
                     if (auto rt = state->runtime.lock())
                     {
-                        rt->remove_aux_handle(state->id);
+                        rt->remove_aux_handle(state->id, L);
                     }
                 }
                 box->~StateBox<T>();
@@ -1174,7 +1174,7 @@ namespace selenite
             state->release_refs(L);
             if (auto rt = state->runtime.lock())
             {
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
             }
             return true;
         }
@@ -1568,7 +1568,7 @@ namespace selenite
             state->release_refs(L);
             if (auto rt = state->runtime.lock())
             {
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
             }
             return true;
         }
@@ -2751,7 +2751,7 @@ namespace selenite
                 socket->release_refs(L);
                 if (rt)
                 {
-                    rt->remove_aux_handle(socket->id);
+                    rt->remove_aux_handle(socket->id, L);
                 }
             }
         }
@@ -2815,7 +2815,7 @@ namespace selenite
                 socket->release_refs(L);
                 if (auto locked = socket->runtime.lock())
                 {
-                    locked->remove_aux_handle(socket->id);
+                    locked->remove_aux_handle(socket->id, L);
                 }
                 return true;
             }
@@ -3023,7 +3023,7 @@ namespace selenite
             {
                 socket->closed.store(true);
                 socket->release_refs(L);
-                rt->remove_aux_handle(socket->id);
+                rt->remove_aux_handle(socket->id, L);
                 return false;
             }
             return true;
@@ -4887,6 +4887,19 @@ namespace selenite
             }
             lua_pushvalue(L, last);
             entry.ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            for (auto& existing : state->routes)
+            {
+                if (existing.method == entry.method && existing.path == entry.path)
+                {
+                    for (int ref : existing.middleware_refs)
+                    {
+                        unref_ref(L, ref);
+                    }
+                    unref_ref(L, existing.ref);
+                    existing = std::move(entry);
+                    return;
+                }
+            }
             state->routes.push_back(std::move(entry));
         }
 
@@ -5157,7 +5170,7 @@ namespace selenite
                 {
                     state->children->close_all(L, rt);
                 }
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
             }
             state->release_refs(L);
             lua_pushboolean(L, 1);
@@ -5669,7 +5682,7 @@ namespace selenite
             state->release_refs(L);
             if (auto rt = state->runtime.lock())
             {
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
             }
             lua_pushboolean(L, 1);
             return 1;
@@ -5817,7 +5830,7 @@ namespace selenite
                 {
                     state->children->close_all(L, rt);
                 }
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
             }
             state->release_refs(L);
             lua_pushboolean(L, 1);
@@ -6042,7 +6055,7 @@ namespace selenite
             rt->add_aux_handle(state);
             if (!submit_http_request(state))
             {
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
                 state->release_refs(L);
                 lua_pushnil(L);
                 lua_pushstring(L, "thread_error");
@@ -6182,7 +6195,7 @@ namespace selenite
             rt->add_aux_handle(state);
             if (!submit_http_stream(state))
             {
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
                 state->release_refs(L);
                 lua_pushnil(L);
                 lua_pushstring(L, "thread_error");
@@ -6532,6 +6545,16 @@ namespace selenite
             host = k_loopback_host;
         }
 
+        std::string endpoint;
+        if (port > 0 && port <= 65535)
+        {
+            endpoint = make_endpoint_key("http", host, static_cast<uint16_t>(port));
+            if (rt->push_existing_aux_endpoint(L, endpoint))
+            {
+                return 1;
+            }
+        }
+
         auto state = std::make_shared<HttpServerState>();
         state->id = rt->next_id.fetch_add(1);
         state->runtime = rt;
@@ -6717,6 +6740,11 @@ namespace selenite
         state->io_workers = server->io_workers();
         rt->add_aux_handle(state);
         push_state_userdata(L, state, "selenite.http.server");
+        if (!endpoint.empty())
+        {
+            lua_pushvalue(L, -1);
+            rt->register_aux_endpoint(endpoint, state, luaL_ref(L, LUA_REGISTRYINDEX));
+        }
         return 1;
     }
 
@@ -6860,7 +6888,7 @@ namespace selenite
         }
         catch (const std::exception&)
         {
-            rt->remove_aux_handle(state->id);
+            rt->remove_aux_handle(state->id, L);
             state->release_refs(L);
             lua_pushnil(L);
             lua_pushstring(L, "thread_error");
@@ -6908,6 +6936,21 @@ namespace selenite
             return 2;
         }
 
+        if (host.empty())
+        {
+            host = k_loopback_host;
+        }
+
+        std::string endpoint;
+        if (port > 0 && port <= 65535)
+        {
+            endpoint = make_endpoint_key("ws", host, static_cast<uint16_t>(port));
+            if (rt->push_existing_aux_endpoint(L, endpoint))
+            {
+                return 1;
+            }
+        }
+
         auto state = std::make_shared<WsServerState>();
         state->id = rt->next_id.fetch_add(1);
         state->runtime = rt;
@@ -6926,10 +6969,6 @@ namespace selenite
             state->on_message_ref = take_handler(L, options_index, "on_message");
             state->on_close_ref = take_handler(L, options_index, "on_close");
             state->on_error_ref = take_handler(L, options_index, "on_error");
-        }
-        if (state->host.empty())
-        {
-            state->host = k_loopback_host;
         }
         state->max_body_bytes = table_integer(L, options_index, "max_body_bytes", k_default_body_bytes);
         if (state->max_body_bytes < 0)
@@ -7015,6 +7054,11 @@ namespace selenite
         state->io_workers = server->io_workers();
         rt->add_aux_handle(state);
         push_state_userdata(L, state, "selenite.ws.server");
+        if (!endpoint.empty())
+        {
+            lua_pushvalue(L, -1);
+            rt->register_aux_endpoint(endpoint, state, luaL_ref(L, LUA_REGISTRYINDEX));
+        }
         return 1;
     }
 } // namespace selenite

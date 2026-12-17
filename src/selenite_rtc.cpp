@@ -576,7 +576,7 @@ namespace selenite
                         channel->release_refs(L);
                         if (auto owner = channel->runtime.lock())
                         {
-                            owner->remove_aux_handle(channel->id);
+                            owner->remove_aux_handle(channel->id, L);
                         }
                     }
                     return true;
@@ -829,7 +829,7 @@ namespace selenite
                     state->release_refs(L);
                     if (auto rt = state->runtime.lock())
                     {
-                        rt->remove_aux_handle(state->id);
+                        rt->remove_aux_handle(state->id, L);
                     }
                 }
                 box->~StateBox<T>();

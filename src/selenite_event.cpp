@@ -24,7 +24,7 @@ namespace selenite
                 return;
             }
             unref_all(L, *child);
-            runtime.remove_handle(child->id);
+            runtime.remove_handle(child->id, L);
             if (!child->transport_io_stopped() && runtime.io_pool.owns_io(child->owning_io) && runtime.io_pool.started())
             {
                 child->post_transport([child]() { child->close_transport(); });
@@ -40,7 +40,7 @@ namespace selenite
             }
             child->stop_transport();
             child->release_refs(L);
-            runtime.remove_aux_handle(child->id);
+            runtime.remove_aux_handle(child->id, L);
         }
 
         void dispatch_socket_accept(Runtime& runtime, const SocketAcceptEvent& event, lua_State* L)
@@ -209,7 +209,7 @@ namespace selenite
                         unref_all(L, *handle);
                         if (std::shared_ptr<Runtime> locked = handle->runtime.lock())
                         {
-                            locked->remove_handle(handle->id);
+                            locked->remove_handle(handle->id, L);
                         }
                     }
                 }

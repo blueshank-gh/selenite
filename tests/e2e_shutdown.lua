@@ -76,6 +76,16 @@ if selenite.rtc and selenite.rtc.peer then
     rtc_peer = selenite.rtc.peer({ disable_auto_negotiation = true })
 end
 
+local self_cycle_socket = selenite.raw.tcp_connect("127.0.0.1", http_server:port(), {
+    on_data = function()
+        return self_cycle_socket
+    end,
+    on_close = function()
+        return self_cycle_socket
+    end,
+})
+assert(self_cycle_socket ~= nil, "self-cycling raw socket returned nil")
+
 assert(not http_finished, "http request finished before shutdown")
 assert(not stream_finished, "stream finished before shutdown")
 assert(not rpc_finished, "rpc call finished before shutdown")

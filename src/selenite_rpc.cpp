@@ -773,7 +773,7 @@ namespace selenite
                     state->release_refs(L);
                     if (auto rt = state->runtime.lock())
                     {
-                        rt->remove_aux_handle(state->id);
+                        rt->remove_aux_handle(state->id, L);
                     }
                 }
                 box->~StateBox<T>();
@@ -999,7 +999,7 @@ namespace selenite
             state->release_refs(L);
             if (auto rt = state->runtime.lock())
             {
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
             }
             return true;
         }
@@ -1351,7 +1351,7 @@ namespace selenite
             state->stop_transport();
             if (auto owner = state->runtime.lock())
             {
-                owner->remove_aux_handle(state->id);
+                owner->remove_aux_handle(state->id, L);
             }
             state->release_refs(L);
             return true;
@@ -1634,7 +1634,7 @@ namespace selenite
             rt->add_aux_handle(state);
             if (!submit_rpc_call(state))
             {
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
                 state->release_refs(L);
                 lua_pushnil(L);
                 lua_pushstring(L, "thread_error");
@@ -1765,7 +1765,7 @@ namespace selenite
             rt->add_aux_handle(state);
             if (!submit_rpc_call(state))
             {
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
                 state->release_refs(L);
                 lua_pushnil(L);
                 lua_pushstring(L, "thread_error");
@@ -1874,7 +1874,7 @@ namespace selenite
             rt->add_aux_handle(state);
             if (!submit_rpc_notify(state))
             {
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
                 state->release_refs(L);
                 lua_pushnil(L);
                 lua_pushstring(L, "thread_error");
@@ -1897,7 +1897,7 @@ namespace selenite
             state->release_refs(L);
             if (auto rt = state->runtime.lock())
             {
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
             }
             lua_pushboolean(L, 1);
             return 1;
@@ -2618,7 +2618,7 @@ namespace selenite
             state->release_refs(L);
             if (auto rt = state->runtime.lock())
             {
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
             }
             lua_pushboolean(L, 1);
             return 1;
@@ -2848,6 +2848,15 @@ namespace selenite
         {
             state->host = k_loopback_host;
         }
+        std::string endpoint;
+        if (port > 0 && port <= 65535)
+        {
+            endpoint = make_endpoint_key("rpc", state->host, static_cast<uint16_t>(port));
+            if (rt->push_existing_aux_endpoint(L, endpoint))
+            {
+                return 1;
+            }
+        }
         state->expose_errors = table_bool(L, options_index, "expose_errors", false);
         std::string io_workers = "1";
         if (!read_io_workers_option(L, options_index, io_workers))
@@ -2987,6 +2996,11 @@ namespace selenite
         state->io_workers = server->io_workers();
         rt->add_aux_handle(state);
         push_state_userdata(L, state, "selenite.rpc.server");
+        if (!endpoint.empty())
+        {
+            lua_pushvalue(L, -1);
+            rt->register_aux_endpoint(endpoint, state, luaL_ref(L, LUA_REGISTRYINDEX));
+        }
         return 1;
     }
 } // namespace selenite

@@ -260,6 +260,16 @@ namespace selenite
         std::mutex event_targets_mutex;
         std::unordered_map<std::uint64_t, std::shared_ptr<EventTargetBase>> event_targets;
 
+        struct EndpointEntry
+        {
+            std::uint64_t id = 0;
+            int userdata_ref = LUA_NOREF;
+            std::weak_ptr<AuxHandle> aux;
+            std::weak_ptr<Handle> handle;
+        };
+        std::mutex endpoints_mutex;
+        std::unordered_map<std::string, EndpointEntry> endpoints;
+
         std::shared_ptr<HttpClient> http_client;
 
         std::unordered_map<std::uint64_t, std::shared_ptr<TaskState>> tasks;
@@ -285,9 +295,15 @@ namespace selenite
         bool post_completion_event(StabilizedEvent event);
         std::size_t drain(std::size_t max_events);
         void add_handle(const std::shared_ptr<Handle>& h);
-        void remove_handle(std::uint64_t id);
+        void remove_handle(std::uint64_t id, lua_State* L = nullptr);
         void add_aux_handle(const std::shared_ptr<AuxHandle>& h);
-        void remove_aux_handle(std::uint64_t id);
+        void remove_aux_handle(std::uint64_t id, lua_State* L = nullptr);
+        bool push_existing_aux_endpoint(lua_State* L, const std::string& key);
+        bool push_existing_handle_endpoint(lua_State* L, const std::string& key);
+        void register_aux_endpoint(const std::string& key, const std::shared_ptr<AuxHandle>& h, int userdata_ref);
+        void register_handle_endpoint(const std::string& key, const std::shared_ptr<Handle>& h, int userdata_ref);
+        void unregister_endpoint(const std::string& key, std::uint64_t id, lua_State* L = nullptr);
+        void release_endpoint_async(const std::string& key, std::uint64_t id);
         bool add_event_target(const std::shared_ptr<EventTargetBase>& target);
         void remove_event_target(std::uint64_t id);
         void retire_event_target(const std::shared_ptr<EventTargetBase>& target);
@@ -317,6 +333,8 @@ namespace selenite
         void push_error(CallbackError error);
         std::vector<CallbackError> take_errors();
     };
+
+    std::string make_endpoint_key(const char* kind, const std::string& host, uint16_t port);
 
     std::shared_ptr<Runtime> ensure_runtime(lua_State* L);
     std::shared_ptr<Runtime> get_runtime(lua_State* L);

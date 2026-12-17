@@ -488,6 +488,13 @@ if(SELENITE_TEST_LUA)
             --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_runtime_io.lua"
     )
     set_tests_properties(e2e_runtime_io PROPERTIES TIMEOUT 60)
+    add_test(NAME e2e_endpoint_cache
+        COMMAND selenite_e2e_host
+            --lua "${SELENITE_TEST_LUA}"
+            --module $<TARGET_FILE:selenite_vjit>
+            --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_endpoint_cache.lua"
+    )
+    set_tests_properties(e2e_endpoint_cache PROPERTIES TIMEOUT 60)
     add_test(NAME e2e_raw_sharded
         COMMAND selenite_e2e_host
             --lua "${SELENITE_TEST_LUA}"
@@ -877,6 +884,8 @@ else()
     set_tests_properties(e2e_stress PROPERTIES TIMEOUT 90)
     add_test(NAME e2e_runtime_io COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_runtime_io.lua")
     set_tests_properties(e2e_runtime_io PROPERTIES TIMEOUT 60)
+    add_test(NAME e2e_endpoint_cache COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_endpoint_cache.lua")
+    set_tests_properties(e2e_endpoint_cache PROPERTIES TIMEOUT 60)
     add_test(NAME e2e_raw_sharded COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_raw_sharded.lua")
     set_tests_properties(e2e_raw_sharded PROPERTIES TIMEOUT 120)
     add_test(NAME e2e_raw_stress COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_raw_stress.lua")

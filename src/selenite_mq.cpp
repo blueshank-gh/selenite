@@ -657,7 +657,7 @@ namespace selenite
                     state->release_refs(L);
                     if (auto rt = state->runtime.lock())
                     {
-                        rt->remove_aux_handle(state->id);
+                        rt->remove_aux_handle(state->id, L);
                     }
                 }
                 box->~StateBox<T>();
@@ -2364,7 +2364,7 @@ namespace selenite
             state->release_refs(L);
             if (auto rt = state->runtime.lock())
             {
-                rt->remove_aux_handle(state->id);
+                rt->remove_aux_handle(state->id, L);
             }
             lua_pushboolean(L, 1);
             return 1;

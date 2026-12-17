@@ -325,7 +325,7 @@ namespace selenite
                     unref_all(L, *h);
                     if (rt)
                     {
-                        rt->remove_handle(h->id);
+                        rt->remove_handle(h->id, L);
                     }
                 }
                 box->~HandleBox();
@@ -389,7 +389,7 @@ namespace selenite
             {
                 close_handle_from_owner(rt, h);
                 unref_all(L, *h);
-                rt->remove_handle(h->id);
+                rt->remove_handle(h->id, L);
             }
             lua_pushboolean(L, 1);
             return 1;
@@ -1151,6 +1151,21 @@ namespace selenite
             return 2;
         }
 
+        std::string hoststr(host, hostlen);
+        if (hoststr.empty())
+        {
+            hoststr = "127.0.0.1";
+        }
+        std::string endpoint;
+        if (port > 0 && port <= 65535)
+        {
+            endpoint = make_endpoint_key("raw_tcp", hoststr, static_cast<uint16_t>(port));
+            if (rt->push_existing_handle_endpoint(L, endpoint))
+            {
+                return 1;
+            }
+        }
+
 #if SELENITE_ENABLE_TLS
         std::shared_ptr<asio::ssl::context> tls_context;
         if (tls_requested)
@@ -1194,17 +1209,23 @@ namespace selenite
         h->on_close_ref = take_handler(L, handlers, "on_close");
         h->on_error_ref = take_handler(L, handlers, "on_error");
         push_handle_userdata(L, h);
-
-        std::string hoststr(host, hostlen);
-        if (hoststr.empty())
+        if (!endpoint.empty())
         {
-            hoststr = "127.0.0.1";
+            lua_pushvalue(L, -1);
+            rt->register_handle_endpoint(endpoint, h, luaL_ref(L, LUA_REGISTRYINDEX));
         }
-        h->post_transport([rt, h, hoststr = std::move(hoststr), port, backlog = sockopts.backlog]() {
+
+        h->post_transport([rt, h, hoststr = std::move(hoststr), port, backlog = sockopts.backlog, endpoint = std::move(endpoint)]() {
+            if (h->closed.load())
+            {
+                rt->release_endpoint_async(endpoint, h->id);
+                return;
+            }
             asio::error_code ec;
             asio::ip::address address = asio::ip::make_address(hoststr, ec);
             if (ec)
             {
+                rt->release_endpoint_async(endpoint, h->id);
                 post_error_event(rt, h, "bind_error", ec.message());
                 return;
             }
@@ -1224,6 +1245,7 @@ namespace selenite
             }
             if (ec)
             {
+                rt->release_endpoint_async(endpoint, h->id);
                 post_error_event(rt, h, "bind_error", ec.message());
                 return;
             }
@@ -1255,6 +1277,21 @@ namespace selenite
             return 2;
         }
 
+        std::string hoststr(host, hostlen);
+        if (hoststr.empty())
+        {
+            hoststr = "127.0.0.1";
+        }
+        std::string endpoint;
+        if (port > 0 && port <= 65535)
+        {
+            endpoint = make_endpoint_key("raw_udp", hoststr, static_cast<uint16_t>(port));
+            if (rt->push_existing_handle_endpoint(L, endpoint))
+            {
+                return 1;
+            }
+        }
+
         std::shared_ptr<Handle> h = make_handle(*rt, handle_kind::udp_socket);
         if (!h)
         {
@@ -1267,17 +1304,23 @@ namespace selenite
         h->on_close_ref = take_handler(L, handlers, "on_close");
         h->on_error_ref = take_handler(L, handlers, "on_error");
         push_handle_userdata(L, h);
-
-        std::string hoststr(host, hostlen);
-        if (hoststr.empty())
+        if (!endpoint.empty())
         {
-            hoststr = "127.0.0.1";
+            lua_pushvalue(L, -1);
+            rt->register_handle_endpoint(endpoint, h, luaL_ref(L, LUA_REGISTRYINDEX));
         }
-        h->post_transport([rt, h, hoststr = std::move(hoststr), port, sockopts]() {
+
+        h->post_transport([rt, h, hoststr = std::move(hoststr), port, sockopts, endpoint = std::move(endpoint)]() {
+            if (h->closed.load())
+            {
+                rt->release_endpoint_async(endpoint, h->id);
+                return;
+            }
             asio::error_code ec;
             asio::ip::address address = asio::ip::make_address(hoststr, ec);
             if (ec)
             {
+                rt->release_endpoint_async(endpoint, h->id);
                 post_error_event(rt, h, "bind_error", ec.message());
                 return;
             }
@@ -1292,6 +1335,7 @@ namespace selenite
             }
             if (ec)
             {
+                rt->release_endpoint_async(endpoint, h->id);
                 post_error_event(rt, h, "bind_error", ec.message());
                 return;
             }

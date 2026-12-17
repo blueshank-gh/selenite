@@ -576,6 +576,27 @@ namespace selenite
             std::lock_guard<std::mutex> lock(aux_mutex);
             aux_handles.clear();
         }
+        {
+            std::vector<int> refs;
+            {
+                std::lock_guard<std::mutex> lock(endpoints_mutex);
+                for (const auto& entry : endpoints)
+                {
+                    if (entry.second.userdata_ref != LUA_NOREF)
+                    {
+                        refs.push_back(entry.second.userdata_ref);
+                    }
+                }
+                endpoints.clear();
+            }
+            if (L != nullptr)
+            {
+                for (int ref : refs)
+                {
+                    luaL_unref(L, LUA_REGISTRYINDEX, ref);
+                }
+            }
+        }
         for (auto& h : aux)
         {
             if (h)
@@ -848,10 +869,38 @@ namespace selenite
         handles[h->id] = h;
     }
 
-    void Runtime::remove_handle(std::uint64_t id)
+    void Runtime::remove_handle(std::uint64_t id, lua_State* L)
     {
-        std::lock_guard<std::mutex> lock(handles_mutex);
-        handles.erase(id);
+        {
+            std::lock_guard<std::mutex> lock(handles_mutex);
+            handles.erase(id);
+        }
+        std::vector<int> refs;
+        {
+            std::lock_guard<std::mutex> lock(endpoints_mutex);
+            for (auto it = endpoints.begin(); it != endpoints.end();)
+            {
+                if (it->second.id == id)
+                {
+                    if (it->second.userdata_ref != LUA_NOREF)
+                    {
+                        refs.push_back(it->second.userdata_ref);
+                    }
+                    it = endpoints.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+        if (L != nullptr)
+        {
+            for (int ref : refs)
+            {
+                luaL_unref(L, LUA_REGISTRYINDEX, ref);
+            }
+        }
     }
 
     void Runtime::add_aux_handle(const std::shared_ptr<AuxHandle>& h)
@@ -868,10 +917,164 @@ namespace selenite
         aux_handles[h->id] = h;
     }
 
-    void Runtime::remove_aux_handle(std::uint64_t id)
+    void Runtime::remove_aux_handle(std::uint64_t id, lua_State* L)
     {
-        std::lock_guard<std::mutex> lock(aux_mutex);
-        aux_handles.erase(id);
+        {
+            std::lock_guard<std::mutex> lock(aux_mutex);
+            aux_handles.erase(id);
+        }
+        std::vector<int> refs;
+        {
+            std::lock_guard<std::mutex> lock(endpoints_mutex);
+            for (auto it = endpoints.begin(); it != endpoints.end();)
+            {
+                if (it->second.id == id)
+                {
+                    if (it->second.userdata_ref != LUA_NOREF)
+                    {
+                        refs.push_back(it->second.userdata_ref);
+                    }
+                    it = endpoints.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+        if (L != nullptr)
+        {
+            for (int ref : refs)
+            {
+                luaL_unref(L, LUA_REGISTRYINDEX, ref);
+            }
+        }
+    }
+
+    std::string make_endpoint_key(const char* kind, const std::string& host, uint16_t port)
+    {
+        std::string key(kind != nullptr ? kind : "");
+        key.push_back('|');
+        for (char c : host)
+        {
+            if (c >= 'A' && c <= 'Z')
+            {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+            key.push_back(c);
+        }
+        key.push_back(':');
+        key += std::to_string(static_cast<unsigned>(port));
+        return key;
+    }
+
+    bool Runtime::push_existing_aux_endpoint(lua_State* L, const std::string& key)
+    {
+        std::shared_ptr<AuxHandle> existing;
+        {
+            std::lock_guard<std::mutex> lock(endpoints_mutex);
+            auto it = endpoints.find(key);
+            if (it == endpoints.end())
+            {
+                return false;
+            }
+            existing = it->second.aux.lock();
+            if (!existing || existing->closed.load() || existing->id != it->second.id)
+            {
+                endpoints.erase(it);
+                return false;
+            }
+        }
+        if (!push_self_reference(L, existing->self_ref))
+        {
+            unregister_endpoint(key, existing->id, L);
+            return false;
+        }
+        return true;
+    }
+
+    bool Runtime::push_existing_handle_endpoint(lua_State* L, const std::string& key)
+    {
+        std::shared_ptr<Handle> existing;
+        {
+            std::lock_guard<std::mutex> lock(endpoints_mutex);
+            auto it = endpoints.find(key);
+            if (it == endpoints.end())
+            {
+                return false;
+            }
+            existing = it->second.handle.lock();
+            if (!existing || existing->closed.load() || existing->id != it->second.id)
+            {
+                endpoints.erase(it);
+                return false;
+            }
+        }
+        if (!push_self_reference(L, existing->self_ref))
+        {
+            unregister_endpoint(key, existing->id, L);
+            return false;
+        }
+        return true;
+    }
+
+    void Runtime::register_aux_endpoint(const std::string& key, const std::shared_ptr<AuxHandle>& h, int userdata_ref)
+    {
+        if (key.empty() || !h)
+        {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(endpoints_mutex);
+        EndpointEntry entry;
+        entry.id = h->id;
+        entry.userdata_ref = userdata_ref;
+        entry.aux = h;
+        endpoints[key] = std::move(entry);
+    }
+
+    void Runtime::register_handle_endpoint(const std::string& key, const std::shared_ptr<Handle>& h, int userdata_ref)
+    {
+        if (key.empty() || !h)
+        {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(endpoints_mutex);
+        EndpointEntry entry;
+        entry.id = h->id;
+        entry.userdata_ref = userdata_ref;
+        entry.handle = h;
+        endpoints[key] = std::move(entry);
+    }
+
+    void Runtime::unregister_endpoint(const std::string& key, std::uint64_t id, lua_State* L)
+    {
+        int ref = LUA_NOREF;
+        {
+            std::lock_guard<std::mutex> lock(endpoints_mutex);
+            auto it = endpoints.find(key);
+            if (it != endpoints.end() && it->second.id == id)
+            {
+                ref = it->second.userdata_ref;
+                endpoints.erase(it);
+            }
+        }
+        if (ref != LUA_NOREF && L != nullptr)
+        {
+            luaL_unref(L, LUA_REGISTRYINDEX, ref);
+        }
+    }
+
+    void Runtime::release_endpoint_async(const std::string& key, std::uint64_t id)
+    {
+        if (key.empty())
+        {
+            return;
+        }
+        auto self = shared_from_this();
+        if (!post([self, key, id](lua_State* L) { self->unregister_endpoint(key, id, L); }))
+        {
+            unregister_endpoint(key, id, nullptr);
+        }
     }
 
     bool Runtime::add_event_target(const std::shared_ptr<EventTargetBase>& target)
