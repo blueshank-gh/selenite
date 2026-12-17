@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(selenite VERSION 0.1.0-pre LANGUAGES C CXX)
+project(selenite VERSION 0.1.0 LANGUAGES C CXX)
+set(SELENITE_VERSION "0.1.0-pre")
 
 option(SELENITE_ENABLE_TLS "Enable TLS support. http/https and ws/wss remain runtime scheme choices; OpenSSL is linked only when this is ON. Default ON; disabled with a warning if OpenSSL is not found." ON)
 option(SELENITE_ENABLE_SODIUM "Enable selenite.sodium backed by libsodium. When ON, libsodium is located and linked; when OFF, the module is absent. Default ON; disabled with a warning if libsodium is not found." ON)
@@ -435,7 +436,7 @@ function(selenite_add_target target lua_define lua_includedir)
         DYN_SOL_USE_HEADERS
         DYN_SOL_USE_DEFINES
         ${lua_define}
-        SELENITE_VERSION="${PROJECT_VERSION}"
+        SELENITE_VERSION="${SELENITE_VERSION}"
         SELENITE_ENABLE_TLS=$<BOOL:${SELENITE_ENABLE_TLS}>
         SELENITE_ENABLE_HTTP2=$<BOOL:${SELENITE_ENABLE_HTTP2}>
         SELENITE_ENABLE_HTTP3=$<BOOL:${SELENITE_ENABLE_HTTP3}>

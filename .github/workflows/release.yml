@@ -44,7 +44,10 @@ jobs:
           }
 
           $cmake = Get-Content -LiteralPath "CMakeLists.txt" -Raw
-          $match = [regex]::Match($cmake, 'project\([^\)]*\bVERSION\s+([0-9]+\.[0-9]+\.[0-9]+)')
+          $match = [regex]::Match($cmake, '(?m)^\s*set\(SELENITE_VERSION\s+"([^"]+)"\s*\)')
+          if (-not $match.Success) {
+            $match = [regex]::Match($cmake, 'project\([^\)]*\bVERSION\s+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)')
+          }
           if (-not $match.Success) {
             throw "project version was not found in CMakeLists.txt"
           }
