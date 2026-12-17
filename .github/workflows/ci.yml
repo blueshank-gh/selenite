@@ -233,35 +233,35 @@ jobs:
             sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
             sccache-${{ runner.os }}-${{ matrix.arch }}-
 
-      - name: Configure
+      - name: Resolve MSVC environment
+        id: msvc
         shell: pwsh
         run: |
-          $sccache = (Get-Command sccache -ErrorAction Stop).Source
-          $cmakeArgs = @(
-            "--preset", "windows-${{ matrix.arch }}",
-            "-DSELENITE_ENABLE_TLS=$env:SELENITE_TLS",
-            "-DSELENITE_ENABLE_SODIUM=$env:SELENITE_SODIUM",
-            "-DSELENITE_ENABLE_RTC=$env:SELENITE_RTC",
-            "-DSELENITE_STATIC_DEPS=ON",
-            "-DCMAKE_C_COMPILER_LAUNCHER=$sccache",
-            "-DCMAKE_CXX_COMPILER_LAUNCHER=$sccache"
-          )
-          if ($env:SELENITE_TLS -eq "ON") { $cmakeArgs += "-DSELENITE_REQUIRE_TLS=ON" }
-          if ($env:SELENITE_SODIUM -eq "ON") { $cmakeArgs += "-DSELENITE_REQUIRE_SODIUM=ON" }
-          if ($env:SELENITE_RTC -eq "ON") { $cmakeArgs += "-DSELENITE_REQUIRE_RTC=ON" }
-          & cmake @cmakeArgs
-          if ($LASTEXITCODE -ne 0) {
-            throw "cmake configure failed with exit code $LASTEXITCODE"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "vswhere.exe was not found"
           }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) {
+            throw "Visual Studio C++ tools were not found"
+          }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
+          if (-not (Test-Path -LiteralPath $vcvars)) {
+            throw "vcvarsall.bat was not found at $vcvars"
+          }
+          $arch = if ("${{ matrix.arch }}" -eq "x86") { "x86" } else { "x64" }
+          $wrapper = Join-Path $env:RUNNER_TEMP "msvc-${{ matrix.arch }}.cmd"
+          $content = "@echo off`r`ncall `"$vcvars`" $arch || exit /b 1`r`n%*`r`n"
+          Set-Content -LiteralPath $wrapper -Value $content -Encoding ascii
+          "wrapper=$wrapper" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Configure
+        shell: cmd
+        run: call "${{ steps.msvc.outputs.wrapper }}" cmake -S . -B build/windows-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DSELENITE_ENABLE_TLS=%SELENITE_TLS% -DSELENITE_ENABLE_SODIUM=%SELENITE_SODIUM% -DSELENITE_ENABLE_RTC=%SELENITE_RTC% -DSELENITE_STATIC_DEPS=ON -DSELENITE_REQUIRE_TLS=%SELENITE_TLS% -DSELENITE_REQUIRE_SODIUM=%SELENITE_SODIUM% -DSELENITE_REQUIRE_RTC=%SELENITE_RTC%
 
       - name: Build
-        shell: pwsh
-        run: |
-          $preset = if ("${{ matrix.arch }}" -eq "x86") { "windows-x86-release" } else { "release" }
-          cmake --build --preset $preset --parallel
-          if ($LASTEXITCODE -ne 0) {
-            throw "cmake build failed with exit code $LASTEXITCODE"
-          }
+        shell: cmd
+        run: call "${{ steps.msvc.outputs.wrapper }}" cmake --build build/windows-${{ matrix.arch }} --parallel
 
       - name: Stop sccache server
         shell: pwsh
@@ -269,6 +269,7 @@ jobs:
         run: |
           if (Get-Command sccache -ErrorAction SilentlyContinue) {
             sccache --stop-server | Out-Null
+            exit 0
           }
 
       - name: Save compiler cache
@@ -281,8 +282,7 @@ jobs:
       - name: Test
         shell: pwsh
         run: |
-          $preset = if ("${{ matrix.arch }}" -eq "x86") { "windows-x86-release" } else { "release" }
-          ctest --preset $preset --output-on-failure
+          ctest --test-dir build/windows-${{ matrix.arch }} -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) {
             throw "ctest failed with exit code $LASTEXITCODE"
           }
