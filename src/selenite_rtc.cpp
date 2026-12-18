@@ -1,4 +1,5 @@
 #include "selenite_rtc.hpp"
+#include "selenite_lua_util.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -27,6 +28,8 @@
 
 namespace selenite
 {
+    using namespace lua_util;
+
 #if SELENITE_ENABLE_RTC
     namespace
     {
@@ -59,11 +62,6 @@ namespace selenite
         std::unordered_map<int, std::shared_ptr<RtcPeerControl>> g_rtc_peers;
         std::unordered_map<int, std::shared_ptr<RtcChannelControl>> g_rtc_channels;
         std::atomic<std::uint64_t> g_rtc_generation{ 0 };
-
-        template<typename T> struct StateBox
-        {
-            std::shared_ptr<T> state;
-        };
 
         struct RtcDataChannelState : AuxHandle, std::enable_shared_from_this<RtcDataChannelState>
         {
@@ -114,11 +112,6 @@ namespace selenite
     #else
             return static_cast<std::size_t>(lua_objlen(L, index));
     #endif
-        }
-
-        void push_string(lua_State* L, const std::string& value)
-        {
-            lua_pushlstring(L, value.data(), value.size());
         }
 
         const char* rtc_state_name(int value)
@@ -350,19 +343,6 @@ namespace selenite
             lua_settop(L, top);
         }
 
-        template<typename T> void push_rtc_userdata(lua_State* L, const std::shared_ptr<T>& state, const char* metatable)
-        {
-    #if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(StateBox<T>), 0);
-    #else
-            void* memory = lua_newuserdata(L, sizeof(StateBox<T>));
-    #endif
-            new (memory) StateBox<T>{ state };
-            lua_getfield(L, LUA_REGISTRYINDEX, metatable);
-            lua_setmetatable(L, -2);
-            state->self_ref = register_self_reference(L, -1, true);
-        }
-
         void rtc_channel_open_cb(int rtc_id, void* ptr)
         {
             std::shared_ptr<RtcChannelControl> control = find_channel_control(rtc_id, ptr);
@@ -577,13 +557,13 @@ namespace selenite
                     lua_rawgeti(L, LUA_REGISTRYINDEX, peer->on_data_channel_ref);
                     if (push_self_reference(L, peer->self_ref))
                     {
-                        push_rtc_userdata(L, channel, "selenite.rtc.data_channel");
+                        push_state_userdata(L, channel, "selenite.rtc.data_channel");
                         pcall_callback(L, 2, 0, "rtc callback");
                     }
                 }
                 else
                 {
-                    push_rtc_userdata(L, channel, "selenite.rtc.data_channel");
+                    push_state_userdata(L, channel, "selenite.rtc.data_channel");
                 }
                 lua_settop(L, top);
                 return true;
@@ -832,72 +812,6 @@ namespace selenite
             return rtc_state_gc<RtcDataChannelState>(L);
         }
 
-        bool table_bool(lua_State* L, int index, const char* name, bool fallback)
-        {
-            if (!lua_istable(L, index))
-            {
-                return fallback;
-            }
-            lua_getfield(L, index, name);
-            bool value = fallback;
-            if (lua_type(L, -1) == LUA_TBOOLEAN)
-            {
-                value = lua_toboolean(L, -1) != 0;
-            }
-            lua_pop(L, 1);
-            return value;
-        }
-
-        bool table_string(lua_State* L, int index, const char* name, std::string& out)
-        {
-            if (!lua_istable(L, index))
-            {
-                return false;
-            }
-            lua_getfield(L, index, name);
-            bool ok = false;
-            if (lua_type(L, -1) == LUA_TSTRING)
-            {
-                std::size_t len = 0;
-                const char* value = lua_tolstring(L, -1, &len);
-                out.assign(value, len);
-                ok = true;
-            }
-            lua_pop(L, 1);
-            return ok;
-        }
-
-        long table_integer(lua_State* L, int index, const char* name, long fallback)
-        {
-            if (!lua_istable(L, index))
-            {
-                return fallback;
-            }
-            lua_getfield(L, index, name);
-            long value = fallback;
-            if (lua_type(L, -1) == LUA_TNUMBER)
-            {
-                value = static_cast<long>(lua_tointeger(L, -1));
-            }
-            lua_pop(L, 1);
-            return value;
-        }
-
-        int take_handler(lua_State* L, int index, const char* name)
-        {
-            if (!lua_istable(L, index))
-            {
-                return LUA_NOREF;
-            }
-            lua_getfield(L, index, name);
-            if (lua_isfunction(L, -1))
-            {
-                return luaL_ref(L, LUA_REGISTRYINDEX);
-            }
-            lua_pop(L, 1);
-            return LUA_NOREF;
-        }
-
         bool valid_description_type(const char* type)
         {
             return std::strcmp(type, "offer") == 0 || std::strcmp(type, "answer") == 0 || std::strcmp(type, "pranswer") == 0
@@ -1030,7 +944,7 @@ namespace selenite
                 return 2;
             }
             std::shared_ptr<RtcDataChannelState> channel = create_channel_state(rt, peer, dc_id);
-            push_rtc_userdata(L, channel, "selenite.rtc.data_channel");
+            push_state_userdata(L, channel, "selenite.rtc.data_channel");
             return 1;
         }
 
@@ -1864,7 +1778,7 @@ namespace selenite
         }
 
         rt->add_aux_handle(peer);
-        push_rtc_userdata(L, peer, "selenite.rtc.peer");
+        push_state_userdata(L, peer, "selenite.rtc.peer");
 
         if (options_index > 0)
         {

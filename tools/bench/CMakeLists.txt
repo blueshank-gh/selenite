@@ -5,12 +5,18 @@ add_executable(selenite_bench
     bench_runtime.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_http_server.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_http_connection.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_http_common.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_http_compression.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_http_stream.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_http1_stream.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_http2.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_socket_stream.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_ws.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_http.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_runtime.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_runtime_core.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_runtime_lua.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_runtime_async.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_io_pool.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_event.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_raw.cpp

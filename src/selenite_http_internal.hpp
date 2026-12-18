@@ -37,6 +37,35 @@ namespace selenite
         bool header_name_is(const std::string& name, const char* lower);
         bool decode_request_body(HttpRequest& request, const HttpServerTunables& options, int& reject_status, std::string& reject_body);
 
+        enum class CompressionAction
+        {
+            none,
+            compress,
+            reject_406
+        };
+
+        struct CompressionPlan
+        {
+            CompressionAction action = CompressionAction::none;
+            bool gzip = false;
+            HttpHeaderList headers;
+        };
+
+        CompressionPlan plan_response_compression(
+            const HttpRequest& request, int status, const HttpHeaderList& headers, const HttpServerTunables& options, bool streaming,
+            std::size_t body_size);
+        std::string plain_406_body();
+        HttpHeaderList plain_error_headers();
+        void set_header(HttpHeaderList& headers, const std::string& name, const std::string& value);
+        bool compress_buffer(bool gzip, const std::string& input, std::string& out, const std::shared_ptr<RuntimeCpuCancel>& cancel = nullptr);
+
+        enum class StreamCompressionResult
+        {
+            ok,
+            queue_full,
+            error
+        };
+
         enum class RequestDecodeAction
         {
             none,
@@ -173,6 +202,13 @@ namespace selenite
             virtual void handle_abort_action(HttpConnection& conn);
             virtual bool queue_write_chunk(const std::string& data);
         };
+
+        bool setup_stream_compression(
+            HttpStream& stream, bool gzip, RuntimeCpuPool* pool, std::size_t io_workers, std::size_t cpu_budget, std::size_t min_chunk_bytes,
+            std::size_t max_queued_bytes);
+        StreamCompressionResult stream_compression_write(HttpStream& stream, const std::string& data);
+        StreamCompressionResult stream_compression_finish(HttpStream& stream, const std::string& final_chunk);
+        void stream_compression_cancel(HttpStream& stream);
 
         bool submit_request_decode_job(
             const std::shared_ptr<HttpStream>& stream, HttpRequest& request, bool gzip, std::size_t cap, RuntimeCpuPool& pool);
@@ -397,5 +433,65 @@ namespace selenite
             void begin_shutdown(long timeout_ms);
             void force_close_all(bool notify);
         };
+
+#if defined(SELENITE_ENABLE_ZLIB) && SELENITE_ENABLE_ZLIB
+        struct ResponseCompressJob final : RuntimeCpuJob
+        {
+            std::shared_ptr<HttpStream> stream;
+            std::weak_ptr<HttpConnection> connection;
+            std::shared_ptr<RuntimeCpuCancel> cancel;
+            int status = 0;
+            bool gzip = false;
+            HttpHeaderList original_headers;
+            HttpHeaderList compressed_headers;
+            std::string body;
+
+            void run() override
+            {
+                if (cancel && cancel->is_cancelled())
+                {
+                    return;
+                }
+                std::string compressed;
+                const bool ok = compress_buffer(gzip, body, compressed, cancel);
+                if (cancel && cancel->is_cancelled())
+                {
+                    return;
+                }
+                auto conn = connection.lock();
+                if (!conn || conn->is_closed() || !stream || stream->closed.load())
+                {
+                    return;
+                }
+                int final_status = status;
+                HttpHeaderList final_headers;
+                std::string final_body;
+                if (ok)
+                {
+                    set_header(compressed_headers, "content-length", std::to_string(compressed.size()));
+                    final_headers = std::move(compressed_headers);
+                    final_body = std::move(compressed);
+                }
+                else
+                {
+                    final_headers = std::move(original_headers);
+                    final_body = std::move(body);
+                }
+                auto stream_keep = std::move(stream);
+                asio::post(
+                    conn->io(),
+                    [conn, stream_keep = std::move(stream_keep), final_status, final_headers = std::move(final_headers),
+                     final_body = std::move(final_body)]() mutable {
+                        if (!stream_keep || stream_keep->closed.load() || conn->is_closed() || !conn->is_stream_active(stream_keep.get()))
+                        {
+                            return;
+                        }
+                        stream_keep->clear_cpu_cancel();
+                        stream_keep->complete_send_action(*conn, final_status, std::move(final_headers), std::move(final_body));
+                    });
+            }
+        };
+#endif
+
     } // namespace http_detail
 } // namespace selenite

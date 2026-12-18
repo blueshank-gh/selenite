@@ -106,7 +106,10 @@ if(SELENITE_ENABLE_TLS AND SELENITE_ENABLE_HTTP2)
         h2_client_test.cpp
         ${PROJECT_SOURCE_DIR}/src/selenite_http_server.cpp
         ${PROJECT_SOURCE_DIR}/src/selenite_http_connection.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_http_common.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_http_compression.cpp
         ${PROJECT_SOURCE_DIR}/src/selenite_http_stream.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_http1_stream.cpp
         ${PROJECT_SOURCE_DIR}/src/selenite_http2.cpp
         ${PROJECT_SOURCE_DIR}/src/selenite_socket_stream.cpp
         ${PROJECT_SOURCE_DIR}/src/selenite_io_pool.cpp
@@ -170,7 +173,10 @@ add_executable(selenite_http_stream_lifecycle_test
     http_stream_lifecycle_test.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_http_server.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_http_connection.cpp
-    ${PROJECT_SOURCE_DIR}/src/selenite_http_stream.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_http_common.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_http_compression.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_http_stream.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_http1_stream.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_http2.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_socket_stream.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_io_pool.cpp
@@ -223,7 +229,10 @@ add_executable(selenite_http_stream_compression_test
     http_stream_compression_test.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_http_server.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_http_connection.cpp
-    ${PROJECT_SOURCE_DIR}/src/selenite_http_stream.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_http_common.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_http_compression.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_http_stream.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_http1_stream.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_http2.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_socket_stream.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_io_pool.cpp
@@ -270,6 +279,9 @@ endif()
 add_executable(selenite_runtime_event_test
     runtime_event_layer_test.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_runtime.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_runtime_core.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_runtime_lua.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_runtime_async.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_io_pool.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_event.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_raw.cpp
@@ -326,6 +338,9 @@ set_tests_properties(runtime_event_layer PROPERTIES TIMEOUT 30)
 add_executable(selenite_runtime_io_pool_test
     runtime_io_pool_test.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_runtime.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_runtime_core.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_runtime_lua.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_runtime_async.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_io_pool.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_event.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_raw.cpp

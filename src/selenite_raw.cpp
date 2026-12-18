@@ -1,4 +1,5 @@
 #include "selenite_runtime.hpp"
+#include "selenite_lua_util.hpp"
 #include "selenite_socket_stream.hpp"
 
 #include <algorithm>
@@ -15,47 +16,14 @@
 
 namespace selenite
 {
+    using namespace lua_util;
+
     namespace
     {
         struct HandleBox
         {
             std::shared_ptr<Handle> handle;
         };
-
-        bool table_bool(lua_State* L, int index, const char* name, bool fallback)
-        {
-            if (!lua_istable(L, index))
-            {
-                return fallback;
-            }
-            lua_getfield(L, index, name);
-            bool value = fallback;
-            if (lua_type(L, -1) == LUA_TBOOLEAN)
-            {
-                value = lua_toboolean(L, -1) != 0;
-            }
-            lua_pop(L, 1);
-            return value;
-        }
-
-        bool table_string(lua_State* L, int index, const char* name, std::string& out)
-        {
-            if (!lua_istable(L, index))
-            {
-                return false;
-            }
-            lua_getfield(L, index, name);
-            bool ok = false;
-            if (lua_type(L, -1) == LUA_TSTRING)
-            {
-                std::size_t len = 0;
-                const char* value = lua_tolstring(L, -1, &len);
-                out.assign(value, len);
-                ok = true;
-            }
-            lua_pop(L, 1);
-            return ok;
-        }
 
         struct RawSocketOptions
         {
@@ -283,21 +251,6 @@ namespace selenite
             SocketConnectEvent event;
             event.target = make_event_target(*h);
             rt->post_event(make_stabilized_event(std::move(event)));
-        }
-
-        int take_handler(lua_State* L, int index, const char* name)
-        {
-            if (!lua_istable(L, index))
-            {
-                return LUA_NOREF;
-            }
-            lua_getfield(L, index, name);
-            if (lua_isfunction(L, -1))
-            {
-                return luaL_ref(L, LUA_REGISTRYINDEX);
-            }
-            lua_pop(L, 1);
-            return LUA_NOREF;
         }
 
         int handle_gc(lua_State* L)

@@ -405,6 +405,9 @@ function(selenite_add_target target lua_define lua_includedir)
         src/entry_point.cpp
         src/selenite_binding.cpp
         src/selenite_runtime.cpp
+        src/selenite_runtime_core.cpp
+        src/selenite_runtime_lua.cpp
+        src/selenite_runtime_async.cpp
         src/selenite_io_pool.cpp
         src/selenite_event.cpp
         src/selenite_util.cpp
@@ -412,20 +415,42 @@ function(selenite_add_target target lua_define lua_includedir)
         src/selenite_buffer.cpp
         src/selenite_codecs.cpp
         src/selenite_net.cpp
+        src/selenite_net_util.cpp
+        src/selenite_http_options.cpp
+        src/selenite_http_request.cpp
+        src/selenite_http_lua_client.cpp
+        src/selenite_http_lua_response.cpp
+        src/selenite_http_lua_chain.cpp
+        src/selenite_http_lua_router.cpp
+        src/selenite_http_lua_server.cpp
+        src/selenite_ws_lua.cpp
         src/selenite_sessions.cpp
         src/selenite_socket_stream.cpp
+        src/selenite_http_common.cpp
+        src/selenite_http_compression.cpp
         src/selenite_http_stream.cpp
+        src/selenite_http1_stream.cpp
         src/selenite_http_connection.cpp
         src/selenite_http2.cpp
         src/selenite_http_server.cpp
         src/selenite_ws.cpp
         src/selenite_http.cpp
         src/selenite_rpc.cpp
+        src/selenite_rpc_util.cpp
+        src/selenite_rpc_client.cpp
+        src/selenite_rpc_server.cpp
         third_party/llhttp/src/api.c
         third_party/llhttp/src/http.c
         third_party/llhttp/src/llhttp.c
+        src/selenite_mq_protocol.cpp
         src/selenite_mq.cpp
         src/selenite_nats.cpp
+        src/selenite_nats_protocol.cpp
+        src/selenite_nats_auth.cpp
+        src/selenite_nats_client.cpp
+        src/selenite_nats_jetstream.cpp
+        src/selenite_nats_kv.cpp
+        src/selenite_nats_object.cpp
         src/selenite_rtc.cpp
         third_party/dyn_sol/dyn_sol_core.cpp
         ${SELENITE_SODIUM_SOURCES}

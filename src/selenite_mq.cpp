@@ -23,180 +23,16 @@
 #if SELENITE_ENABLE_TLS
     #include <asio/ssl.hpp>
 #endif
+#include "selenite_lua_util.hpp"
+#include "selenite_mq_internal.hpp"
 
 namespace selenite
 {
-    namespace
+    using namespace lua_util;
+    using namespace mq_detail;
+
+    namespace mq_detail
     {
-        constexpr std::size_t k_mq_read_buffer = 65536;
-        constexpr std::uint32_t k_mq_max_remaining = 268435455;
-        constexpr std::size_t k_mq_default_max_packet_bytes = 1024 * 1024;
-        constexpr long k_mq_default_keep_alive_s = 60;
-        constexpr long k_mq_default_connect_timeout_ms = 30000;
-        constexpr long k_mq_default_reconnect_delay_ms = 250;
-        constexpr long k_mq_max_reconnect_delay_ms = 30000;
-
-        template<typename T> struct StateBox
-        {
-            std::shared_ptr<T> state;
-        };
-
-        struct MqClientState;
-        struct MqSubscription;
-
-        struct MqSubscriptionBox
-        {
-            std::shared_ptr<MqSubscription> sub;
-        };
-
-        struct MqUrlParts
-        {
-            std::string scheme;
-            std::string host;
-            int port = 0;
-        };
-
-        std::string ascii_lower(std::string value)
-        {
-            for (char& c : value)
-            {
-                if (c >= 'A' && c <= 'Z')
-                {
-                    c = static_cast<char>(c - 'A' + 'a');
-                }
-            }
-            return value;
-        }
-
-        bool parse_mq_url(const std::string& url, MqUrlParts& out)
-        {
-            auto sep = url.find("://");
-            if (sep == std::string::npos)
-            {
-                return false;
-            }
-            out.scheme = ascii_lower(url.substr(0, sep));
-            if (out.scheme != "mqtt" && out.scheme != "mqtts")
-            {
-                return false;
-            }
-            std::size_t pos = sep + 3;
-            std::size_t authority_end = url.find_first_of("/?#", pos);
-            std::string authority = url.substr(pos, authority_end == std::string::npos ? std::string::npos : authority_end - pos);
-            if (authority.empty())
-            {
-                return false;
-            }
-
-            if (authority[0] == '[')
-            {
-                auto close = authority.find(']');
-                if (close == std::string::npos)
-                {
-                    return false;
-                }
-                out.host = authority.substr(1, close - 1);
-                if (close + 1 < authority.size() && authority[close + 1] == ':')
-                {
-                    out.port = std::atoi(authority.c_str() + close + 2);
-                }
-            }
-            else
-            {
-                auto colon = authority.find(':');
-                if (colon != std::string::npos && authority.find(':', colon + 1) == std::string::npos)
-                {
-                    out.host = authority.substr(0, colon);
-                    out.port = std::atoi(authority.c_str() + colon + 1);
-                }
-                else
-                {
-                    out.host = authority;
-                }
-            }
-
-            if (out.host.empty())
-            {
-                return false;
-            }
-            if (out.port <= 0 || out.port > 65535)
-            {
-                out.port = out.scheme == "mqtts" ? 8883 : 1883;
-            }
-            return true;
-        }
-
-        bool table_bool(lua_State* L, int index, const char* name, bool fallback)
-        {
-            if (!lua_istable(L, index))
-            {
-                return fallback;
-            }
-            lua_getfield(L, index, name);
-            bool value = fallback;
-            if (lua_type(L, -1) == LUA_TBOOLEAN)
-            {
-                value = lua_toboolean(L, -1) != 0;
-            }
-            lua_pop(L, 1);
-            return value;
-        }
-
-        bool table_string(lua_State* L, int index, const char* name, std::string& out)
-        {
-            if (!lua_istable(L, index))
-            {
-                return false;
-            }
-            lua_getfield(L, index, name);
-            bool ok = false;
-            if (lua_type(L, -1) == LUA_TSTRING)
-            {
-                std::size_t len = 0;
-                const char* value = lua_tolstring(L, -1, &len);
-                out.assign(value, len);
-                ok = true;
-            }
-            lua_pop(L, 1);
-            return ok;
-        }
-
-        long table_integer(lua_State* L, int index, const char* name, long fallback)
-        {
-            if (!lua_istable(L, index))
-            {
-                return fallback;
-            }
-            lua_getfield(L, index, name);
-            long value = fallback;
-            if (lua_type(L, -1) == LUA_TNUMBER)
-            {
-                value = static_cast<long>(lua_tointeger(L, -1));
-            }
-            lua_pop(L, 1);
-            return value;
-        }
-
-        int take_handler(lua_State* L, int index, const char* name)
-        {
-            if (!lua_istable(L, index))
-            {
-                return LUA_NOREF;
-            }
-            lua_getfield(L, index, name);
-            if (lua_isfunction(L, -1))
-            {
-                return luaL_ref(L, LUA_REGISTRYINDEX);
-            }
-            lua_pop(L, 1);
-            return LUA_NOREF;
-        }
-
-        void push_string(lua_State* L, const std::string& value)
-        {
-            lua_pushlstring(L, value.data(), value.size());
-        }
-
         void push_mq_error_table(
             lua_State* L, const std::string& code, const std::string& message, std::uint64_t handle, int mqtt_code, bool has_mqtt_code,
             int reason_code = -1)
@@ -222,270 +58,10 @@ namespace selenite
             }
         }
 
-        void append_u16(std::string& out, std::uint16_t value)
-        {
-            out.push_back(static_cast<char>((value >> 8) & 0xff));
-            out.push_back(static_cast<char>(value & 0xff));
-        }
+    } // namespace mq_detail
 
-        void append_varint(std::string& out, std::uint32_t value)
-        {
-            do
-            {
-                std::uint8_t digit = static_cast<std::uint8_t>(value % 128);
-                value /= 128;
-                if (value > 0)
-                {
-                    digit = static_cast<std::uint8_t>(digit | 0x80);
-                }
-                out.push_back(static_cast<char>(digit));
-            } while (value > 0);
-        }
-
-        bool read_varint_at(const std::string& data, std::size_t& pos, std::uint32_t& out)
-        {
-            std::uint32_t value = 0;
-            std::uint32_t multiplier = 1;
-            for (int bytes = 0; bytes < 4; ++bytes)
-            {
-                if (pos >= data.size())
-                {
-                    return false;
-                }
-                std::uint8_t digit = static_cast<std::uint8_t>(data[pos++]);
-                value += static_cast<std::uint32_t>(digit & 0x7f) * multiplier;
-                if ((digit & 0x80) == 0)
-                {
-                    out = value;
-                    return true;
-                }
-                multiplier *= 128;
-            }
-            return false;
-        }
-
-        bool skip_mq_properties(const std::string& data, std::size_t& pos)
-        {
-            std::uint32_t length = 0;
-            if (!read_varint_at(data, pos, length))
-            {
-                return false;
-            }
-            if (pos + length > data.size())
-            {
-                return false;
-            }
-            pos += length;
-            return true;
-        }
-
-        void append_mq_string(std::string& out, const std::string& value)
-        {
-            append_u16(out, static_cast<std::uint16_t>(value.size()));
-            out.append(value);
-        }
-
-        std::string build_packet(std::uint8_t first, const std::string& body)
-        {
-            if (body.size() > k_mq_max_remaining)
-            {
-                return std::string();
-            }
-            std::string out;
-            out.reserve(body.size() + 5);
-            out.push_back(static_cast<char>(first));
-            std::uint32_t remaining = static_cast<std::uint32_t>(body.size());
-            do
-            {
-                std::uint8_t digit = static_cast<std::uint8_t>(remaining % 128);
-                remaining /= 128;
-                if (remaining > 0)
-                {
-                    digit = static_cast<std::uint8_t>(digit | 0x80);
-                }
-                out.push_back(static_cast<char>(digit));
-            } while (remaining > 0);
-            out.append(body);
-            return out;
-        }
-
-        bool read_u16_at(const std::string& data, std::size_t& pos, std::uint16_t& out)
-        {
-            if (pos + 2 > data.size())
-            {
-                return false;
-            }
-            out = static_cast<std::uint16_t>((static_cast<std::uint8_t>(data[pos]) << 8) | static_cast<std::uint8_t>(data[pos + 1]));
-            pos += 2;
-            return true;
-        }
-
-        bool read_mq_string(const std::string& data, std::size_t& pos, std::string& out)
-        {
-            std::uint16_t length = 0;
-            if (!read_u16_at(data, pos, length))
-            {
-                return false;
-            }
-            if (pos + length > data.size())
-            {
-                return false;
-            }
-            out.assign(data.data() + pos, length);
-            pos += length;
-            return true;
-        }
-
-        std::vector<std::string> split_topic(const std::string& value)
-        {
-            std::vector<std::string> parts;
-            std::size_t start = 0;
-            while (true)
-            {
-                std::size_t slash = value.find('/', start);
-                if (slash == std::string::npos)
-                {
-                    parts.push_back(value.substr(start));
-                    break;
-                }
-                parts.push_back(value.substr(start, slash - start));
-                start = slash + 1;
-            }
-            return parts;
-        }
-
-        bool mq_valid_topic_name(const std::string& topic)
-        {
-            if (topic.empty() || topic.size() > 65535)
-            {
-                return false;
-            }
-            return topic.find('#') == std::string::npos && topic.find('+') == std::string::npos;
-        }
-
-        bool mq_valid_topic_filter(const std::string& filter)
-        {
-            if (filter.empty() || filter.size() > 65535)
-            {
-                return false;
-            }
-            std::vector<std::string> parts = split_topic(filter);
-            for (std::size_t i = 0; i < parts.size(); ++i)
-            {
-                if (parts[i].find('#') != std::string::npos)
-                {
-                    if (parts[i] != "#" || i + 1 != parts.size())
-                    {
-                        return false;
-                    }
-                }
-                if (parts[i].find('+') != std::string::npos && parts[i] != "+")
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        bool mq_topic_matches(const std::string& filter, const std::string& topic)
-        {
-            std::vector<std::string> filter_parts = split_topic(filter);
-            std::vector<std::string> topic_parts = split_topic(topic);
-            std::size_t index = 0;
-            for (; index < filter_parts.size(); ++index)
-            {
-                if (filter_parts[index] == "#")
-                {
-                    return true;
-                }
-                if (index >= topic_parts.size())
-                {
-                    return false;
-                }
-                if (filter_parts[index] != "+" && filter_parts[index] != topic_parts[index])
-                {
-                    return false;
-                }
-            }
-            return index == topic_parts.size();
-        }
-
-        std::string mqtt_connack_message(int code)
-        {
-            switch (code)
-            {
-                case 1:
-                    return "unacceptable protocol version";
-                case 2:
-                    return "identifier rejected";
-                case 3:
-                    return "server unavailable";
-                case 4:
-                    return "bad user name or password";
-                case 5:
-                    return "not authorized";
-                case 0x80:
-                    return "unspecified error";
-                case 0x81:
-                    return "malformed packet";
-                case 0x82:
-                    return "protocol error";
-                case 0x83:
-                    return "implementation specific error";
-                case 0x84:
-                    return "unsupported protocol version";
-                case 0x85:
-                    return "client identifier not valid";
-                case 0x86:
-                    return "bad user name or password";
-                case 0x87:
-                    return "not authorized";
-                case 0x88:
-                    return "server unavailable";
-                case 0x89:
-                    return "server busy";
-                case 0x8a:
-                    return "banned";
-                default:
-                    return "connection refused";
-            }
-        }
-
-        struct MqSubscription
-        {
-            std::uint64_t id = 0;
-            std::string filter;
-            int qos = 0;
-            int on_message_ref = LUA_NOREF;
-            int self_ref = LUA_NOREF;
-            bool active = true;
-            std::weak_ptr<MqClientState> client;
-        };
-
-        struct MqOutgoing
-        {
-            int on_ack_ref = LUA_NOREF;
-            int on_error_ref = LUA_NOREF;
-            int qos = 0;
-            bool await_pubcomp = false;
-        };
-
-        struct MqIoSubscription
-        {
-            std::uint64_t sub_id = 0;
-            std::string filter;
-            int qos = 0;
-        };
-
-        struct MqPendingCompletion
-        {
-            MqOutgoing outgoing;
-            bool success = false;
-            int reason_code = -1;
-            std::string code;
-            std::string message;
-        };
-
+    namespace mq_detail
+    {
         struct MqClientState : AuxHandle, std::enable_shared_from_this<MqClientState>
         {
             explicit MqClientState(asio::io_context& io)
@@ -615,19 +191,10 @@ namespace selenite
             lua_settop(L, top);
         }
 
-        template<typename T> void push_state_userdata(lua_State* L, const std::shared_ptr<T>& state, const char* metatable)
-        {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(StateBox<T>), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(StateBox<T>));
-#endif
-            new (memory) StateBox<T>{ state };
-            lua_getfield(L, LUA_REGISTRYINDEX, metatable);
-            lua_setmetatable(L, -2);
-            state->self_ref = register_self_reference(L, -1, true);
-        }
+    } // namespace mq_detail
 
+    namespace mq_detail
+    {
         void push_subscription_userdata(lua_State* L, const std::shared_ptr<MqSubscription>& sub)
         {
 #if defined(DYN_SOL_USE_LUA54)
@@ -640,27 +207,10 @@ namespace selenite
             lua_setmetatable(L, -2);
             sub->self_ref = register_self_reference(L, -1, true);
         }
+    } // namespace mq_detail
 
-        template<typename T> int state_gc(lua_State* L)
-        {
-            StateBox<T>* box = static_cast<StateBox<T>*>(lua_touserdata(L, 1));
-            if (box != nullptr)
-            {
-                std::shared_ptr<T> state = box->state;
-                if (state && !state->closed.exchange(true))
-                {
-                    state->stop_transport();
-                    state->release_refs(L);
-                    if (auto rt = state->runtime.lock())
-                    {
-                        rt->remove_aux_handle(state->id, L);
-                    }
-                }
-                box->~StateBox<T>();
-            }
-            return 0;
-        }
-
+    namespace mq_detail
+    {
         std::uint16_t MqClientState::allocate_packet_id_locked()
         {
             for (int tries = 0; tries < 65535; ++tries)
@@ -2511,36 +2061,7 @@ namespace selenite
             return 0;
         }
 
-#if SELENITE_ENABLE_TLS
-        std::shared_ptr<asio::ssl::context> make_mq_client_context(
-            bool verify_tls, const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem)
-        {
-            auto context = std::make_shared<asio::ssl::context>(asio::ssl::context::tls_client);
-            context->set_options(
-                asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 | asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1
-                | asio::ssl::context::no_tlsv1_1);
-            if (cert_pem.empty() != key_pem.empty())
-            {
-                throw std::runtime_error("cert_pem and key_pem must be provided together");
-            }
-            if (!cert_pem.empty())
-            {
-                context->use_certificate_chain(asio::buffer(cert_pem.data(), cert_pem.size()));
-                context->use_private_key(asio::buffer(key_pem.data(), key_pem.size()), asio::ssl::context::pem);
-            }
-            if (verify_tls)
-            {
-                std::string trust_error;
-                configure_client_tls_trust(*context, ca_pem, trust_error);
-                if (!trust_error.empty())
-                {
-                    throw std::runtime_error("could not configure tls trust");
-                }
-            }
-            return context;
-        }
-#endif
-    } // namespace
+    } // namespace mq_detail
 
     void mq_setup_metatables(lua_State* L)
     {
@@ -2738,11 +2259,9 @@ namespace selenite
 #if SELENITE_ENABLE_TLS
         if (tls)
         {
-            try
-            {
-                state->tls_context = make_mq_client_context(state->verify_tls, ca_pem, cert_pem, key_pem);
-            }
-            catch (const std::exception&)
+            std::string tls_error;
+            state->tls_context = make_client_tls_context(state->verify_tls, ca_pem, cert_pem, key_pem, tls_error);
+            if (!state->tls_context || !tls_error.empty())
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "tls_config");
