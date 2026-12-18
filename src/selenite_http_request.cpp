@@ -330,58 +330,6 @@ namespace selenite
             return push_body_helper_error(L, "invalid_json", message.empty() ? "invalid json" : message);
         }
 
-        int form_hex_value(unsigned char value)
-        {
-            if (value >= '0' && value <= '9')
-            {
-                return value - '0';
-            }
-            if (value >= 'a' && value <= 'f')
-            {
-                return value - 'a' + 10;
-            }
-            if (value >= 'A' && value <= 'F')
-            {
-                return value - 'A' + 10;
-            }
-            return -1;
-        }
-
-        bool form_url_decode(const std::string& input, std::string& out, std::string& error)
-        {
-            out.clear();
-            out.reserve(input.size());
-            for (std::size_t i = 0; i < input.size(); ++i)
-            {
-                const unsigned char value = static_cast<unsigned char>(input[i]);
-                if (value == '+')
-                {
-                    out.push_back(' ');
-                    continue;
-                }
-                if (value == '%')
-                {
-                    if (i + 2 >= input.size())
-                    {
-                        error = "malformed percent escape in form body";
-                        return false;
-                    }
-                    const int high = form_hex_value(static_cast<unsigned char>(input[i + 1]));
-                    const int low = form_hex_value(static_cast<unsigned char>(input[i + 2]));
-                    if (high < 0 || low < 0)
-                    {
-                        error = "malformed percent escape in form body";
-                        return false;
-                    }
-                    out.push_back(static_cast<char>((high << 4) | low));
-                    i += 2;
-                    continue;
-                }
-                out.push_back(static_cast<char>(value));
-            }
-            return true;
-        }
-
         int http_request_form(lua_State* L)
         {
             std::string body;
@@ -402,40 +350,20 @@ namespace selenite
             {
                 return push_body_helper_error(L, "too_large", "request body exceeds limit (" + std::to_string(limit) + " bytes)");
             }
-            lua_settop(L, 0);
-            lua_createtable(L, 0, 0);
-            const int table = lua_gettop(L);
-            std::size_t start = 0;
-            while (start <= body.size())
+            std::vector<std::pair<std::string, std::string>> entries;
+            std::string decode_error;
+            if (!parse_form_urlencoded(body, entries, decode_error))
             {
-                const std::size_t amp = body.find('&', start);
-                const std::size_t end = amp == std::string::npos ? body.size() : amp;
-                if (end > start)
-                {
-                    std::size_t equal = body.find('=', start);
-                    if (equal == std::string::npos || equal > end)
-                    {
-                        equal = end;
-                    }
-                    const std::string raw_key = body.substr(start, equal - start);
-                    const std::string raw_value = equal < end ? body.substr(equal + 1, end - equal - 1) : std::string();
-                    std::string key;
-                    std::string value;
-                    std::string decode_error;
-                    if (!form_url_decode(raw_key, key, decode_error) || !form_url_decode(raw_value, value, decode_error))
-                    {
-                        lua_settop(L, 0);
-                        return push_body_helper_error(L, "invalid_form", decode_error);
-                    }
-                    push_string(L, key);
-                    push_string(L, value);
-                    lua_settable(L, table);
-                }
-                if (amp == std::string::npos)
-                {
-                    break;
-                }
-                start = amp + 1;
+                lua_settop(L, 0);
+                return push_body_helper_error(L, "invalid_form", decode_error);
+            }
+            lua_settop(L, 0);
+            lua_createtable(L, 0, static_cast<int>(entries.size()));
+            for (const auto& entry : entries)
+            {
+                push_string(L, entry.first);
+                push_string(L, entry.second);
+                lua_settable(L, -3);
             }
             return 1;
         }

@@ -195,7 +195,7 @@ namespace selenite
         lua_setfield(L, -2, "sodium");
 #endif
 
-        lua_createtable(L, 0, 4);
+        lua_createtable(L, 0, 7);
         lua_createtable(L, 0, 2);
         set_function(L, "encode", &json_encode);
         set_function(L, "decode", &json_decode);
@@ -204,6 +204,17 @@ namespace selenite
         set_function(L, "parse", &xml_parse);
         set_function(L, "encode", &xml_encode);
         lua_setfield(L, -2, "xml");
+        lua_createtable(L, 0, 2);
+        set_function(L, "encode", &csv_encode);
+        set_function(L, "decode", &csv_decode);
+        lua_setfield(L, -2, "csv");
+        lua_createtable(L, 0, 1);
+        set_function(L, "escape", &html_escape);
+        lua_setfield(L, -2, "html");
+        lua_createtable(L, 0, 2);
+        set_function(L, "encode", &form_encode);
+        set_function(L, "decode", &form_decode);
+        lua_setfield(L, -2, "form");
         lua_createtable(L, 0, 2);
         set_function(L, "encode", &hex_encode);
         set_function(L, "decode", &hex_decode);

@@ -1,10 +1,18 @@
 assert(selenite.codecs ~= nil, "selenite.codecs missing")
 assert(selenite.codecs.json ~= nil, "selenite.codecs.json missing")
 assert(selenite.codecs.xml ~= nil, "selenite.codecs.xml missing")
+assert(selenite.codecs.csv ~= nil, "selenite.codecs.csv missing")
+assert(selenite.codecs.html ~= nil, "selenite.codecs.html missing")
+assert(selenite.codecs.form ~= nil, "selenite.codecs.form missing")
 assert(type(selenite.codecs.json.encode) == "function", "json.encode missing")
 assert(type(selenite.codecs.json.decode) == "function", "json.decode missing")
 assert(type(selenite.codecs.xml.parse) == "function", "xml.parse missing")
 assert(type(selenite.codecs.xml.encode) == "function", "xml.encode missing")
+assert(type(selenite.codecs.csv.encode) == "function", "csv.encode missing")
+assert(type(selenite.codecs.csv.decode) == "function", "csv.decode missing")
+assert(type(selenite.codecs.html.escape) == "function", "html.escape missing")
+assert(type(selenite.codecs.form.encode) == "function", "form.encode missing")
+assert(type(selenite.codecs.form.decode) == "function", "form.decode missing")
 
 local value = {
     name = "lua",
@@ -171,5 +179,100 @@ local small_value, small_err = selenite.codecs.json.decode('{"a":1}', { max_inpu
 assert(small_value == nil and small_err ~= nil, "custom json input cap should reject")
 local capped_value, capped_err = selenite.codecs.json.decode('{"a":1}', { max_input_bytes = 64 })
 assert(capped_value ~= nil and capped_err == nil and capped_value.a == 1, "custom json input cap should allow")
+
+local csv_text = assert(selenite.codecs.csv.encode({
+    { "name", "note" },
+    { "Ada", "a,b" },
+    { "Bob", "line\nbreak" },
+    { "Q", 'say "hi"' },
+}))
+assert(
+    csv_text == 'name,note\r\nAda,"a,b"\r\nBob,"line\nbreak"\r\nQ,"say ""hi"""\r\n',
+    "csv encode quoting: " .. tostring(csv_text)
+)
+local csv_rows = assert(selenite.codecs.csv.decode(csv_text))
+assert(#csv_rows == 4, "csv row count: " .. tostring(#csv_rows))
+assert(csv_rows[1][1] == "name" and csv_rows[1][2] == "note", "csv header cells")
+assert(csv_rows[2][1] == "Ada" and csv_rows[2][2] == "a,b", "csv comma cell")
+assert(csv_rows[3][2] == "line\nbreak", "csv embedded newline")
+assert(csv_rows[4][2] == 'say "hi"', "csv escaped quote")
+
+local csv_empty = assert(selenite.codecs.csv.decode(""))
+assert(type(csv_empty) == "table" and #csv_empty == 0, "empty csv should decode to empty rows")
+local csv_lf = assert(selenite.codecs.csv.decode("a,b\n1,2\n"))
+assert(#csv_lf == 2 and csv_lf[2][1] == "1" and csv_lf[2][2] == "2", "csv lf decoding")
+local csv_bom = assert(selenite.codecs.csv.decode("\239\187\191a,b\r\n1,2\r\n"))
+assert(csv_bom[1][1] == "a" and csv_bom[2][2] == "2", "csv bom decoding")
+
+local csv_people = assert(selenite.codecs.csv.decode("name,age\r\nAda,36\r\nBob\r\n", { header = true }))
+assert(#csv_people == 2, "csv header row count")
+assert(csv_people[1].name == "Ada" and csv_people[1].age == "36", "csv header values")
+assert(type(csv_people[1].age) == "string", "csv values must remain strings")
+assert(csv_people[2].name == "Bob" and csv_people[2].age == "", "csv missing cell defaults to empty string")
+
+local csv_header_rows = assert(selenite.codecs.csv.encode({ { "Ada", "36" }, { "Bob" } }, { header = { "name", "age" } }))
+assert(csv_header_rows == "name,age\r\nAda,36\r\nBob,\r\n", "csv header array encoding: " .. tostring(csv_header_rows))
+local csv_header_maps = assert(selenite.codecs.csv.encode({
+    { name = "Ada", age = "36" },
+    { name = "Bob" },
+}, { header = { "name", "age" } }))
+assert(csv_header_maps == csv_header_rows, "csv header map encoding: " .. tostring(csv_header_maps))
+local csv_round_trip = assert(selenite.codecs.csv.decode(csv_header_maps, { header = true }))
+assert(csv_round_trip[1].name == "Ada" and csv_round_trip[2].age == "", "csv header round trip")
+
+local csv_semicolon = assert(selenite.codecs.csv.encode({ { "a;b", "c" } }, { delimiter = ";" }))
+assert(csv_semicolon == '"a;b";c\r\n', "csv custom delimiter: " .. tostring(csv_semicolon))
+local csv_semicolon_back = assert(selenite.codecs.csv.decode(csv_semicolon, { delimiter = ";" }))
+assert(csv_semicolon_back[1][1] == "a;b" and csv_semicolon_back[1][2] == "c", "csv custom delimiter decoding")
+
+local unterminated_csv, unterminated_csv_err = selenite.codecs.csv.decode('"unterminated')
+assert(unterminated_csv == nil and type(unterminated_csv_err) == "table", "unterminated csv quote should fail")
+local trailing_csv, trailing_csv_err = selenite.codecs.csv.decode('"a"x')
+assert(trailing_csv == nil and type(trailing_csv_err) == "table", "csv trailing quote text should fail")
+local bare_quote_csv, bare_quote_csv_err = selenite.codecs.csv.decode('a"b')
+assert(bare_quote_csv == nil and type(bare_quote_csv_err) == "table", "csv quote in unquoted field should fail")
+local duplicate_header, duplicate_header_err = selenite.codecs.csv.decode("a,a\n1,2\n", { header = true })
+assert(duplicate_header == nil and type(duplicate_header_err) == "table", "duplicate csv header should fail")
+local extra_header, extra_header_err = selenite.codecs.csv.decode("a,b\n1,2,3\n", { header = true })
+assert(extra_header == nil and type(extra_header_err) == "table", "csv extra column should fail")
+local bad_csv_value, bad_csv_value_err = selenite.codecs.csv.encode({ { 1 } })
+assert(bad_csv_value == nil and type(bad_csv_value_err) == "table", "csv non-string value should fail")
+local bad_delimiter, bad_delimiter_err = selenite.codecs.csv.encode({ { "a" } }, { delimiter = "::" })
+assert(bad_delimiter == nil and type(bad_delimiter_err) == "table", "csv invalid delimiter should fail")
+local bad_header, bad_header_err = selenite.codecs.csv.encode({ { "a" } }, { header = { "x", "x" } })
+assert(bad_header == nil and type(bad_header_err) == "table", "csv duplicate header option should fail")
+local too_many_columns, too_many_columns_err = selenite.codecs.csv.decode(string.rep("a,", 1024) .. "a")
+assert(too_many_columns == nil and type(too_many_columns_err) == "table", "csv column limit should reject")
+local too_many_rows, too_many_rows_err = selenite.codecs.csv.decode(string.rep("\n", 100001))
+assert(too_many_rows == nil and type(too_many_rows_err) == "table", "csv row limit should reject")
+local large_csv, large_csv_err = selenite.codecs.csv.decode(string.rep("a", 8 * 1024 * 1024 + 1))
+assert(large_csv == nil and type(large_csv_err) == "table", "csv input limit should reject")
+
+local html_text = assert(selenite.codecs.html.escape([[<a href="x" title='y'>&</a>]]))
+assert(html_text == "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;", "html escape: " .. tostring(html_text))
+assert(selenite.codecs.html.escape("plain") == "plain", "html escape plain")
+assert(selenite.codecs.html.escape("") == "", "html escape empty")
+local bad_html, bad_html_err = selenite.codecs.html.escape(123)
+assert(bad_html == nil and type(bad_html_err) == "table", "html escape non-string should fail")
+local large_html, large_html_err = selenite.codecs.html.escape(string.rep("a", 8 * 1024 * 1024 + 1))
+assert(large_html == nil and type(large_html_err) == "table", "html escape input limit should fail")
+
+local form_text = assert(selenite.codecs.form.encode({ name = "Ada Lovelace", note = "a+b&c=d" }))
+assert(form_text == "name=Ada+Lovelace&note=a%2Bb%26c%3Dd", "form encode: " .. tostring(form_text))
+assert(selenite.codecs.form.encode({}) == "", "form encode empty")
+local form_values, form_err = selenite.codecs.form.decode(form_text)
+assert(form_values ~= nil and form_err == nil, "form decode failed: " .. tostring(form_err and form_err.message))
+assert(form_values.name == "Ada Lovelace" and form_values.note == "a+b&c=d", "form decode values")
+local duplicate_form = assert(selenite.codecs.form.decode("a=1&a=2&flag&&=empty&x=%E2%9C%93"))
+assert(duplicate_form.a == "2", "form duplicate last value wins")
+assert(duplicate_form.flag == "", "form flag value")
+assert(duplicate_form[""] == "empty", "form empty key value")
+assert(duplicate_form.x == "\226\156\147", "form percent decoding")
+local bad_form, bad_form_err = selenite.codecs.form.decode("a=%zz")
+assert(bad_form == nil and type(bad_form_err) == "table" and bad_form_err.code == "invalid_form", "form malformed escape")
+local bad_form_value, bad_form_value_err = selenite.codecs.form.encode({ a = 1 })
+assert(bad_form_value == nil and type(bad_form_value_err) == "table", "form non-string value should fail")
+local bad_form_key, bad_form_key_err = selenite.codecs.form.encode({ [1] = "x" })
+assert(bad_form_key == nil and type(bad_form_key_err) == "table", "form non-string key should fail")
 
 print("E2E_CODECS_OK")

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -23,6 +24,11 @@ namespace selenite
         constexpr std::size_t k_max_json_input = 8 * 1024 * 1024;
         constexpr std::size_t k_max_xml_input = 8 * 1024 * 1024;
         constexpr int k_max_xml_depth = 128;
+        constexpr std::size_t k_max_csv_input = 8 * 1024 * 1024;
+        constexpr std::size_t k_max_csv_output = 64 * 1024 * 1024;
+        constexpr std::size_t k_max_csv_rows = 100000;
+        constexpr std::size_t k_max_csv_columns = 1024;
+        constexpr std::size_t k_max_html_input = 8 * 1024 * 1024;
 
         int fail(lua_State* L, const char* code, const std::string& message)
         {
@@ -1225,7 +1231,468 @@ namespace selenite
             }
             return true;
         }
+
+        std::string read_lua_string(lua_State* L, int index)
+        {
+            std::size_t length = 0;
+            const char* data = lua_tolstring(L, index, &length);
+            return std::string(data != nullptr ? data : "", length);
+        }
+
+        bool read_lua_array(lua_State* L, int index, std::size_t& length, std::string& error, const char* label)
+        {
+            index = normalize_index(L, index);
+            if (!lua_istable(L, index))
+            {
+                error = std::string(label) + " must be an array";
+                return false;
+            }
+            const std::size_t count = table_length(L, index);
+            std::size_t seen = 0;
+            lua_pushnil(L);
+            while (lua_next(L, index) != 0)
+            {
+                if (lua_type(L, -2) != LUA_TNUMBER)
+                {
+                    lua_pop(L, 2);
+                    error = std::string(label) + " must be an array";
+                    return false;
+                }
+                const lua_Number number = lua_tonumber(L, -2);
+                if (!(number >= 1 && number <= static_cast<lua_Number>(count)))
+                {
+                    lua_pop(L, 2);
+                    error = std::string(label) + " must be an array";
+                    return false;
+                }
+                const lua_Integer integer = static_cast<lua_Integer>(number);
+                if (number != static_cast<lua_Number>(integer))
+                {
+                    lua_pop(L, 2);
+                    error = std::string(label) + " must be an array";
+                    return false;
+                }
+                ++seen;
+                lua_pop(L, 1);
+            }
+            if (seen != count)
+            {
+                error = std::string(label) + " must be an array";
+                return false;
+            }
+            length = count;
+            return true;
+        }
+
+        bool consume_csv_newline(const std::string& input, std::size_t& position)
+        {
+            if (position >= input.size())
+            {
+                return false;
+            }
+            if (input[position] == '\r')
+            {
+                ++position;
+                if (position < input.size() && input[position] == '\n')
+                {
+                    ++position;
+                }
+                return true;
+            }
+            if (input[position] == '\n')
+            {
+                ++position;
+                return true;
+            }
+            return false;
+        }
+
+        bool parse_csv_rows(const std::string& input, char delimiter, std::vector<std::vector<std::string>>& rows, std::string& error)
+        {
+            rows.clear();
+            std::size_t position = 0;
+            if (input.size() >= 3 && static_cast<unsigned char>(input[0]) == 0xEF && static_cast<unsigned char>(input[1]) == 0xBB
+                && static_cast<unsigned char>(input[2]) == 0xBF)
+            {
+                position = 3;
+            }
+            while (position < input.size())
+            {
+                if (rows.size() >= k_max_csv_rows)
+                {
+                    error = "csv input exceeds the row limit (" + std::to_string(k_max_csv_rows) + ")";
+                    return false;
+                }
+                std::vector<std::string> row;
+                bool record_end = false;
+                while (!record_end)
+                {
+                    if (row.size() >= k_max_csv_columns)
+                    {
+                        error = "csv row exceeds the column limit (" + std::to_string(k_max_csv_columns) + ")";
+                        return false;
+                    }
+                    std::string field;
+                    if (position < input.size() && input[position] == '"')
+                    {
+                        ++position;
+                        bool closed = false;
+                        while (position < input.size())
+                        {
+                            const char c = input[position++];
+                            if (c == '"')
+                            {
+                                if (position < input.size() && input[position] == '"')
+                                {
+                                    field.push_back('"');
+                                    ++position;
+                                }
+                                else
+                                {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            else
+                            {
+                                field.push_back(c);
+                            }
+                        }
+                        if (!closed)
+                        {
+                            error = "unterminated quoted csv field";
+                            return false;
+                        }
+                        row.push_back(std::move(field));
+                        if (position >= input.size())
+                        {
+                            record_end = true;
+                        }
+                        else if (input[position] == delimiter)
+                        {
+                            ++position;
+                        }
+                        else if (input[position] == '\r' || input[position] == '\n')
+                        {
+                            consume_csv_newline(input, position);
+                            record_end = true;
+                        }
+                        else
+                        {
+                            error = "unexpected character after closing csv quote";
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        while (position < input.size())
+                        {
+                            const char c = input[position];
+                            if (c == delimiter || c == '\r' || c == '\n')
+                            {
+                                break;
+                            }
+                            if (c == '"')
+                            {
+                                error = "unexpected quote in unquoted csv field";
+                                return false;
+                            }
+                            field.push_back(c);
+                            ++position;
+                        }
+                        row.push_back(std::move(field));
+                        if (position >= input.size())
+                        {
+                            record_end = true;
+                        }
+                        else if (input[position] == delimiter)
+                        {
+                            ++position;
+                        }
+                        else
+                        {
+                            consume_csv_newline(input, position);
+                            record_end = true;
+                        }
+                    }
+                }
+                rows.push_back(std::move(row));
+            }
+            return true;
+        }
+
+        bool validate_csv_headers(const std::vector<std::string>& headers, std::string& error)
+        {
+            std::unordered_set<std::string> seen;
+            for (const auto& header : headers)
+            {
+                if (header.empty())
+                {
+                    error = "csv header names must not be empty";
+                    return false;
+                }
+                if (!seen.insert(header).second)
+                {
+                    error = "duplicate csv header name: " + header;
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool read_csv_headers(lua_State* L, int index, std::vector<std::string>& headers, std::string& error)
+        {
+            index = normalize_index(L, index);
+            std::size_t count = 0;
+            if (!read_lua_array(L, index, count, error, "csv header"))
+            {
+                return false;
+            }
+            if (count == 0)
+            {
+                error = "csv header must not be empty";
+                return false;
+            }
+            if (count > k_max_csv_columns)
+            {
+                error = "csv header exceeds the column limit (" + std::to_string(k_max_csv_columns) + ")";
+                return false;
+            }
+            headers.clear();
+            headers.reserve(count);
+            for (std::size_t i = 1; i <= count; ++i)
+            {
+                lua_rawgeti(L, index, static_cast<int>(i));
+                if (lua_type(L, -1) != LUA_TSTRING)
+                {
+                    lua_pop(L, 1);
+                    error = "csv header names must be strings";
+                    return false;
+                }
+                headers.push_back(read_lua_string(L, -1));
+                lua_pop(L, 1);
+            }
+            return validate_csv_headers(headers, error);
+        }
+
+        bool read_header_row(
+            lua_State* L, int row_index, const std::vector<std::string>& headers, const std::unordered_map<std::string, std::size_t>& header_index,
+            std::vector<std::string>& values, std::string& error)
+        {
+            row_index = normalize_index(L, row_index);
+            values.assign(headers.size(), std::string());
+            bool saw_array = false;
+            bool saw_map = false;
+            lua_pushnil(L);
+            while (lua_next(L, row_index) != 0)
+            {
+                if (lua_type(L, -1) != LUA_TSTRING)
+                {
+                    lua_pop(L, 2);
+                    error = "csv row values must be strings";
+                    return false;
+                }
+                const std::string value = read_lua_string(L, -1);
+                if (lua_type(L, -2) == LUA_TNUMBER)
+                {
+                    if (saw_map)
+                    {
+                        lua_pop(L, 2);
+                        error = "csv row cannot mix array indexes and header names";
+                        return false;
+                    }
+                    saw_array = true;
+                    const lua_Number number = lua_tonumber(L, -2);
+                    if (!(number >= 1 && number <= static_cast<lua_Number>(headers.size())))
+                    {
+                        lua_pop(L, 2);
+                        error = "csv row column index is out of range";
+                        return false;
+                    }
+                    const lua_Integer integer = static_cast<lua_Integer>(number);
+                    if (number != static_cast<lua_Number>(integer))
+                    {
+                        lua_pop(L, 2);
+                        error = "csv row column index is out of range";
+                        return false;
+                    }
+                    values[static_cast<std::size_t>(integer) - 1] = value;
+                }
+                else if (lua_type(L, -2) == LUA_TSTRING)
+                {
+                    if (saw_array)
+                    {
+                        lua_pop(L, 2);
+                        error = "csv row cannot mix array indexes and header names";
+                        return false;
+                    }
+                    saw_map = true;
+                    const std::string key = read_lua_string(L, -2);
+                    const auto found = header_index.find(key);
+                    if (found == header_index.end())
+                    {
+                        lua_pop(L, 2);
+                        error = "csv row contains unknown header: " + key;
+                        return false;
+                    }
+                    values[found->second] = value;
+                }
+                else
+                {
+                    lua_pop(L, 2);
+                    error = "csv row keys must be array indexes or header names";
+                    return false;
+                }
+                lua_pop(L, 1);
+            }
+            return true;
+        }
+
+        void append_csv_field(std::string& out, const std::string& field, char delimiter)
+        {
+            const bool quote = field.find(delimiter) != std::string::npos || field.find('"') != std::string::npos
+                || field.find('\r') != std::string::npos || field.find('\n') != std::string::npos;
+            if (!quote)
+            {
+                out += field;
+                return;
+            }
+            out.push_back('"');
+            for (char c : field)
+            {
+                if (c == '"')
+                {
+                    out += "\"\"";
+                }
+                else
+                {
+                    out.push_back(c);
+                }
+            }
+            out.push_back('"');
+        }
+
+        bool append_csv_record(std::string& out, const std::vector<std::string>& fields, char delimiter, std::string& error)
+        {
+            for (std::size_t i = 0; i < fields.size(); ++i)
+            {
+                if (i > 0)
+                {
+                    out.push_back(delimiter);
+                }
+                append_csv_field(out, fields[i], delimiter);
+                if (out.size() > k_max_csv_output)
+                {
+                    error = "csv output exceeds the size limit (" + std::to_string(k_max_csv_output) + " bytes)";
+                    return false;
+                }
+            }
+            out += "\r\n";
+            if (out.size() > k_max_csv_output)
+            {
+                error = "csv output exceeds the size limit (" + std::to_string(k_max_csv_output) + " bytes)";
+                return false;
+            }
+            return true;
+        }
+
+        bool decode_form_component(const std::string& input, std::string& out, std::string& error)
+        {
+            out.clear();
+            out.reserve(input.size());
+            for (std::size_t i = 0; i < input.size(); ++i)
+            {
+                const unsigned char value = static_cast<unsigned char>(input[i]);
+                if (value == '+')
+                {
+                    out.push_back(' ');
+                    continue;
+                }
+                if (value == '%')
+                {
+                    if (i + 2 >= input.size())
+                    {
+                        error = "malformed percent escape in form body";
+                        return false;
+                    }
+                    const int high = hex_value(static_cast<unsigned char>(input[i + 1]));
+                    const int low = hex_value(static_cast<unsigned char>(input[i + 2]));
+                    if (high < 0 || low < 0)
+                    {
+                        error = "malformed percent escape in form body";
+                        return false;
+                    }
+                    out.push_back(static_cast<char>((high << 4) | low));
+                    i += 2;
+                    continue;
+                }
+                out.push_back(static_cast<char>(value));
+            }
+            return true;
+        }
+
+        bool form_unreserved(unsigned char value)
+        {
+            return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') || (value >= '0' && value <= '9') || value == '-' || value == '_'
+                || value == '.' || value == '~';
+        }
+
+        void append_form_component(std::string& out, const std::string& input)
+        {
+            static const char digits[] = "0123456789ABCDEF";
+            for (unsigned char value : input)
+            {
+                if (form_unreserved(value))
+                {
+                    out.push_back(static_cast<char>(value));
+                }
+                else if (value == ' ')
+                {
+                    out.push_back('+');
+                }
+                else
+                {
+                    out.push_back('%');
+                    out.push_back(digits[(value >> 4) & 0x0F]);
+                    out.push_back(digits[value & 0x0F]);
+                }
+            }
+        }
     } // namespace
+
+    bool parse_form_urlencoded(const std::string& input, std::vector<std::pair<std::string, std::string>>& out, std::string& error)
+    {
+        out.clear();
+        std::size_t start = 0;
+        while (start <= input.size())
+        {
+            const std::size_t amp = input.find('&', start);
+            const std::size_t end = amp == std::string::npos ? input.size() : amp;
+            if (end > start)
+            {
+                std::size_t equal = input.find('=', start);
+                if (equal == std::string::npos || equal >= end)
+                {
+                    equal = end;
+                }
+                const std::string raw_key = input.substr(start, equal - start);
+                const std::string raw_value = equal < end ? input.substr(equal + 1, end - equal - 1) : std::string();
+                std::string key;
+                std::string value;
+                if (!decode_form_component(raw_key, key, error) || !decode_form_component(raw_value, value, error))
+                {
+                    return false;
+                }
+                out.emplace_back(std::move(key), std::move(value));
+            }
+            if (amp == std::string::npos)
+            {
+                break;
+            }
+            start = amp + 1;
+        }
+        return true;
+    }
 
     bool json_encode_value(lua_State* L, int index, bool pretty, bool sort_keys, std::string& out, std::string& error, std::string* code)
     {
@@ -1533,6 +2000,354 @@ namespace selenite
         }
         const std::string encoded = encode_hex(reinterpret_cast<const unsigned char*>(binary.data()), binary.size());
         lua_pushlstring(L, encoded.data(), encoded.size());
+        return 1;
+    }
+
+    int csv_encode(lua_State* L)
+    {
+        if (!lua_istable(L, 1))
+        {
+            return fail(L, "invalid_argument", "rows must be a table");
+        }
+
+        char delimiter = ',';
+        bool has_header = false;
+        std::vector<std::string> headers;
+        std::unordered_map<std::string, std::size_t> header_index;
+        if (!lua_isnoneornil(L, 2))
+        {
+            if (!lua_istable(L, 2))
+            {
+                return fail(L, "invalid_argument", "options must be a table");
+            }
+            lua_getfield(L, 2, "delimiter");
+            if (!lua_isnil(L, -1))
+            {
+                if (lua_type(L, -1) != LUA_TSTRING)
+                {
+                    lua_pop(L, 1);
+                    return fail(L, "invalid_argument", "delimiter must be a string");
+                }
+                std::size_t length = 0;
+                const char* text = lua_tolstring(L, -1, &length);
+                if (length != 1 || text[0] == '"' || text[0] == '\r' || text[0] == '\n')
+                {
+                    lua_pop(L, 1);
+                    return fail(L, "invalid_argument", "delimiter must be a single character that is not a quote or newline");
+                }
+                delimiter = text[0];
+            }
+            lua_pop(L, 1);
+            lua_getfield(L, 2, "header");
+            if (!lua_isnil(L, -1))
+            {
+                if (!lua_istable(L, -1))
+                {
+                    lua_pop(L, 1);
+                    return fail(L, "invalid_argument", "header must be an array of strings");
+                }
+                std::string error;
+                if (!read_csv_headers(L, -1, headers, error))
+                {
+                    lua_pop(L, 1);
+                    return fail(L, "invalid_argument", error);
+                }
+                has_header = true;
+                for (std::size_t i = 0; i < headers.size(); ++i)
+                {
+                    header_index.emplace(headers[i], i);
+                }
+            }
+            lua_pop(L, 1);
+        }
+
+        std::string error;
+        std::size_t row_count = 0;
+        if (!read_lua_array(L, 1, row_count, error, "csv rows"))
+        {
+            return fail(L, "invalid_argument", error);
+        }
+        if (row_count > k_max_csv_rows || (has_header && row_count + 1 > k_max_csv_rows))
+        {
+            return fail(L, "invalid_argument", "csv rows exceed the row limit (" + std::to_string(k_max_csv_rows) + ")");
+        }
+
+        std::string output;
+        if (has_header && !append_csv_record(output, headers, delimiter, error))
+        {
+            return fail(L, "invalid_argument", error);
+        }
+        for (std::size_t i = 1; i <= row_count; ++i)
+        {
+            lua_rawgeti(L, 1, static_cast<int>(i));
+            if (!lua_istable(L, -1))
+            {
+                lua_pop(L, 1);
+                return fail(L, "invalid_argument", "csv row must be a table");
+            }
+            std::vector<std::string> fields;
+            if (has_header)
+            {
+                if (!read_header_row(L, -1, headers, header_index, fields, error))
+                {
+                    lua_pop(L, 1);
+                    return fail(L, "invalid_argument", error);
+                }
+            }
+            else
+            {
+                std::size_t column_count = 0;
+                if (!read_lua_array(L, -1, column_count, error, "csv row"))
+                {
+                    lua_pop(L, 1);
+                    return fail(L, "invalid_argument", error);
+                }
+                if (column_count > k_max_csv_columns)
+                {
+                    lua_pop(L, 1);
+                    return fail(L, "invalid_argument", "csv row exceeds the column limit (" + std::to_string(k_max_csv_columns) + ")");
+                }
+                fields.reserve(column_count);
+                for (std::size_t j = 1; j <= column_count; ++j)
+                {
+                    lua_rawgeti(L, -1, static_cast<int>(j));
+                    if (lua_type(L, -1) != LUA_TSTRING)
+                    {
+                        lua_pop(L, 2);
+                        return fail(L, "invalid_argument", "csv row values must be strings");
+                    }
+                    fields.push_back(read_lua_string(L, -1));
+                    lua_pop(L, 1);
+                }
+            }
+            const bool ok = append_csv_record(output, fields, delimiter, error);
+            lua_pop(L, 1);
+            if (!ok)
+            {
+                return fail(L, "invalid_argument", error);
+            }
+        }
+        lua_pushlstring(L, output.data(), output.size());
+        return 1;
+    }
+
+    int csv_decode(lua_State* L)
+    {
+        if (lua_type(L, 1) != LUA_TSTRING)
+        {
+            return fail(L, "invalid_argument", "value must be a string");
+        }
+        std::size_t length = 0;
+        const char* data = lua_tolstring(L, 1, &length);
+        if (length > k_max_csv_input)
+        {
+            return fail(L, "csv_error", "csv input exceeds the size limit (" + std::to_string(k_max_csv_input) + " bytes)");
+        }
+
+        char delimiter = ',';
+        bool header = false;
+        if (!lua_isnoneornil(L, 2))
+        {
+            if (!lua_istable(L, 2))
+            {
+                return fail(L, "invalid_argument", "options must be a table");
+            }
+            lua_getfield(L, 2, "delimiter");
+            if (!lua_isnil(L, -1))
+            {
+                if (lua_type(L, -1) != LUA_TSTRING)
+                {
+                    lua_pop(L, 1);
+                    return fail(L, "invalid_argument", "delimiter must be a string");
+                }
+                std::size_t delimiter_length = 0;
+                const char* text = lua_tolstring(L, -1, &delimiter_length);
+                if (delimiter_length != 1 || text[0] == '"' || text[0] == '\r' || text[0] == '\n')
+                {
+                    lua_pop(L, 1);
+                    return fail(L, "invalid_argument", "delimiter must be a single character that is not a quote or newline");
+                }
+                delimiter = text[0];
+            }
+            lua_pop(L, 1);
+            lua_getfield(L, 2, "header");
+            if (!lua_isnil(L, -1))
+            {
+                if (lua_type(L, -1) != LUA_TBOOLEAN)
+                {
+                    lua_pop(L, 1);
+                    return fail(L, "invalid_argument", "header must be a boolean");
+                }
+                header = lua_toboolean(L, -1) != 0;
+            }
+            lua_pop(L, 1);
+        }
+
+        std::vector<std::vector<std::string>> rows;
+        std::string error;
+        const std::string input(data != nullptr ? data : "", length);
+        if (!parse_csv_rows(input, delimiter, rows, error))
+        {
+            return fail(L, "csv_error", error);
+        }
+
+        if (!header)
+        {
+            lua_createtable(L, static_cast<int>(rows.size()), 0);
+            for (std::size_t i = 0; i < rows.size(); ++i)
+            {
+                lua_createtable(L, static_cast<int>(rows[i].size()), 0);
+                for (std::size_t j = 0; j < rows[i].size(); ++j)
+                {
+                    lua_pushlstring(L, rows[i][j].data(), rows[i][j].size());
+                    lua_rawseti(L, -2, static_cast<int>(j + 1));
+                }
+                lua_rawseti(L, -2, static_cast<int>(i + 1));
+            }
+            return 1;
+        }
+
+        if (rows.empty())
+        {
+            lua_createtable(L, 0, 0);
+            return 1;
+        }
+        const std::vector<std::string>& headers = rows[0];
+        if (!validate_csv_headers(headers, error))
+        {
+            return fail(L, "csv_error", error);
+        }
+        for (std::size_t i = 1; i < rows.size(); ++i)
+        {
+            if (rows[i].size() > headers.size())
+            {
+                return fail(L, "csv_error", "csv row has more fields than headers");
+            }
+        }
+        lua_createtable(L, static_cast<int>(rows.size() - 1), 0);
+        for (std::size_t i = 1; i < rows.size(); ++i)
+        {
+            lua_createtable(L, 0, static_cast<int>(headers.size()));
+            for (std::size_t j = 0; j < headers.size(); ++j)
+            {
+                lua_pushlstring(L, headers[j].data(), headers[j].size());
+                if (j < rows[i].size())
+                {
+                    lua_pushlstring(L, rows[i][j].data(), rows[i][j].size());
+                }
+                else
+                {
+                    lua_pushlstring(L, "", 0);
+                }
+                lua_settable(L, -3);
+            }
+            lua_rawseti(L, -2, static_cast<int>(i));
+        }
+        return 1;
+    }
+
+    int html_escape(lua_State* L)
+    {
+        if (lua_type(L, 1) != LUA_TSTRING)
+        {
+            return fail(L, "invalid_argument", "value must be a string");
+        }
+        std::size_t length = 0;
+        const char* data = lua_tolstring(L, 1, &length);
+        if (length > k_max_html_input)
+        {
+            return fail(L, "invalid_argument", "html input exceeds the size limit (" + std::to_string(k_max_html_input) + " bytes)");
+        }
+        std::string output;
+        output.reserve(length);
+        for (std::size_t i = 0; i < length; ++i)
+        {
+            switch (data[i])
+            {
+                case '&':
+                    output += "&amp;";
+                    break;
+                case '<':
+                    output += "&lt;";
+                    break;
+                case '>':
+                    output += "&gt;";
+                    break;
+                case '"':
+                    output += "&quot;";
+                    break;
+                case '\'':
+                    output += "&#39;";
+                    break;
+                default:
+                    output.push_back(data[i]);
+                    break;
+            }
+        }
+        lua_pushlstring(L, output.data(), output.size());
+        return 1;
+    }
+
+    int form_encode(lua_State* L)
+    {
+        if (!lua_istable(L, 1))
+        {
+            return fail(L, "invalid_argument", "fields must be a table");
+        }
+        std::vector<std::pair<std::string, std::string>> fields;
+        lua_pushnil(L);
+        while (lua_next(L, 1) != 0)
+        {
+            if (lua_type(L, -2) != LUA_TSTRING)
+            {
+                lua_pop(L, 2);
+                return fail(L, "invalid_argument", "form field names must be strings");
+            }
+            if (lua_type(L, -1) != LUA_TSTRING)
+            {
+                lua_pop(L, 2);
+                return fail(L, "invalid_argument", "form field values must be strings");
+            }
+            fields.emplace_back(read_lua_string(L, -2), read_lua_string(L, -1));
+            lua_pop(L, 1);
+        }
+        std::sort(fields.begin(), fields.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
+        std::string output;
+        for (std::size_t i = 0; i < fields.size(); ++i)
+        {
+            if (i > 0)
+            {
+                output.push_back('&');
+            }
+            append_form_component(output, fields[i].first);
+            output.push_back('=');
+            append_form_component(output, fields[i].second);
+        }
+        lua_pushlstring(L, output.data(), output.size());
+        return 1;
+    }
+
+    int form_decode(lua_State* L)
+    {
+        if (lua_type(L, 1) != LUA_TSTRING)
+        {
+            return fail(L, "invalid_argument", "value must be a string");
+        }
+        std::size_t length = 0;
+        const char* data = lua_tolstring(L, 1, &length);
+        std::vector<std::pair<std::string, std::string>> fields;
+        std::string error;
+        if (!parse_form_urlencoded(std::string(data != nullptr ? data : "", length), fields, error))
+        {
+            return fail(L, "invalid_form", error);
+        }
+        lua_createtable(L, 0, static_cast<int>(fields.size()));
+        for (const auto& field : fields)
+        {
+            lua_pushlstring(L, field.first.data(), field.first.size());
+            lua_pushlstring(L, field.second.data(), field.second.size());
+            lua_settable(L, -3);
+        }
         return 1;
     }
 } // namespace selenite

@@ -93,7 +93,7 @@ It owns a bounded event queue and dispatches callbacks on the Lua owner thread.
 | `selenite.http` | Async libcurl client, Asio HTTP/1.1 and HTTP/2 server, routing, middleware, body helpers, compression, sessions, async handlers, and streaming | Implemented |
 | `selenite.ws` | RFC 6455 WebSocket client and server on Asio | Implemented |
 | `selenite.buffer` | Binary buffers with metatable access | Implemented |
-| `selenite.codecs` | JSON, XML, hex, and base64 | Implemented |
+| `selenite.codecs` | JSON, XML, CSV, HTML escaping, form encoding, hex, and base64 | Implemented |
 | `selenite.rpc` | JSON-RPC 2.0 over HTTP | Implemented |
 | `selenite.mq` | MQTT 3.1.1 client | Implemented |
 | `selenite.nats` | NATS core, JetStream, KV, and object store subset | Implemented |
