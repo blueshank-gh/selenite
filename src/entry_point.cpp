@@ -12,6 +12,28 @@
 #include <iostream>
 #include <string>
 
+#if defined(__linux__) && defined(__GNUC__) && !defined(__clang__)
+    #include <unwind.h>
+#endif
+
+namespace
+{
+#if defined(__linux__) && defined(__GNUC__) && !defined(__clang__)
+    void ensure_static_unwind_tables()
+    {
+        static const bool initialized = []() {
+            _Unwind_Backtrace([](_Unwind_Context*, void*) -> _Unwind_Reason_Code { return _URC_END_OF_STACK; }, nullptr);
+            return true;
+        }();
+        (void)initialized;
+    }
+#else
+    void ensure_static_unwind_tables()
+    {
+    }
+#endif
+} // namespace
+
 #if defined(_WIN32)
     #define SELENITE_EXPORT extern "C" __declspec(dllexport)
 #else
@@ -27,6 +49,7 @@ namespace selenite
 // Universal luaopen for general lua implementations
 SELENITE_EXPORT int luaopen_selenite(lua_State* L)
 {
+    ensure_static_unwind_tables();
     bool failed = false;
     int result = 0;
     {
@@ -104,6 +127,7 @@ SELENITE_EXPORT int luaopen_selenite(lua_State* L)
 
 GMOD_DLL_EXPORT int gmod13_open([[maybe_unused]] lua_State* L)
 {
+    ensure_static_unwind_tables();
     bool failed = false;
     {
         std::string message;
