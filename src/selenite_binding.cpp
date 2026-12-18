@@ -95,7 +95,7 @@ namespace selenite
         set_function(L, "udp_bind", &raw_udp_bind);
         lua_setfield(L, -2, "raw");
 
-        lua_createtable(L, 0, 10);
+        lua_createtable(L, 0, 11);
         set_function(L, "stream", &http_stream);
         set_function(L, "get", &http_get);
         set_function(L, "post", &http_post);
@@ -105,6 +105,7 @@ namespace selenite
         set_function(L, "head", &http_head);
         set_function(L, "options", &http_options);
         set_function(L, "serve", &http_serve);
+        set_function(L, "router", &http_router);
         set_function(L, "sessions", &http_sessions);
         lua_createtable(L, 0, 1);
         lua_pushcclosure(L, &http_call, 0);

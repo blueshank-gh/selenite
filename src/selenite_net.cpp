@@ -1776,6 +1776,7 @@ namespace selenite
             std::string path;
             std::vector<int> specificity;
             std::vector<int> middleware_refs;
+            std::vector<int> error_middleware_refs;
             int ref = LUA_NOREF;
         };
 
@@ -1783,6 +1784,26 @@ namespace selenite
         {
             std::string prefix;
             int ref = LUA_NOREF;
+        };
+
+        struct HttpRouterRouteEntry
+        {
+            std::string method;
+            std::string path;
+            std::vector<int> middleware_refs;
+            int ref = LUA_NOREF;
+        };
+
+        struct HttpRouterState
+        {
+            std::vector<HttpRouterRouteEntry> routes;
+            std::vector<MiddlewareEntry> middlewares;
+            std::vector<MiddlewareEntry> error_middlewares;
+        };
+
+        struct HttpRouterBox
+        {
+            HttpRouterState state;
         };
 
         struct WsRouteEntry
@@ -1860,6 +1881,10 @@ namespace selenite
                 for (auto& entry : routes)
                 {
                     for (auto& middleware_ref : entry.middleware_refs)
+                    {
+                        unref_ref(L, middleware_ref);
+                    }
+                    for (auto& middleware_ref : entry.error_middleware_refs)
                     {
                         unref_ref(L, middleware_ref);
                     }
@@ -3983,6 +4008,7 @@ namespace selenite
             std::size_t server_stage_index = 0;
             std::vector<int> route_stages;
             std::size_t route_stage_index = 0;
+            std::vector<int> route_error_stages;
             std::vector<int> error_stages;
             std::size_t error_stage_index = 0;
             std::vector<int> completion_hooks;
@@ -4150,6 +4176,11 @@ namespace selenite
                 unref_ref(L, ref);
             }
             chain->route_stages.clear();
+            for (auto& ref : chain->route_error_stages)
+            {
+                unref_ref(L, ref);
+            }
+            chain->route_error_stages.clear();
             for (auto& ref : chain->error_stages)
             {
                 unref_ref(L, ref);
@@ -4485,6 +4516,11 @@ namespace selenite
             if (!chain->error_stages_ready)
             {
                 chain->error_stages_ready = true;
+                for (int ref : chain->route_error_stages)
+                {
+                    chain->error_stages.push_back(ref);
+                }
+                chain->route_error_stages.clear();
                 if (chain->server)
                 {
                     for (const auto& entry : chain->server->error_middlewares)
@@ -4846,6 +4882,14 @@ namespace selenite
                         chain->route_stages.push_back(copied);
                     }
                 }
+                for (int middleware_ref : matched->error_middleware_refs)
+                {
+                    int copied = copy_lua_handler(L, middleware_ref);
+                    if (copied != LUA_NOREF)
+                    {
+                        chain->route_error_stages.push_back(copied);
+                    }
+                }
                 int handler = copy_lua_handler(L, matched->ref);
                 if (handler == LUA_NOREF)
                 {
@@ -4881,6 +4925,146 @@ namespace selenite
             http_chain_run_normal_stage(L, chain, 0, true);
         }
 
+        HttpRouterState* test_http_router_state(lua_State* L, int index)
+        {
+            if (lua_type(L, index) != LUA_TUSERDATA)
+            {
+                return nullptr;
+            }
+            if (!lua_getmetatable(L, index))
+            {
+                return nullptr;
+            }
+            luaL_getmetatable(L, "selenite.http.router");
+            bool match = lua_rawequal(L, -1, -2) != 0;
+            lua_pop(L, 2);
+            if (!match)
+            {
+                return nullptr;
+            }
+            HttpRouterBox* box = static_cast<HttpRouterBox*>(lua_touserdata(L, index));
+            return box != nullptr ? &box->state : nullptr;
+        }
+
+        void release_http_route_entry(lua_State* L, RouterEntry& entry)
+        {
+            for (int ref : entry.middleware_refs)
+            {
+                unref_ref(L, ref);
+            }
+            entry.middleware_refs.clear();
+            for (int ref : entry.error_middleware_refs)
+            {
+                unref_ref(L, ref);
+            }
+            entry.error_middleware_refs.clear();
+            unref_ref(L, entry.ref);
+            entry.ref = LUA_NOREF;
+        }
+
+        void store_http_route(lua_State* L, const std::shared_ptr<HttpServerState>& state, RouterEntry&& entry)
+        {
+            for (auto& existing : state->routes)
+            {
+                if (existing.method == entry.method && existing.path == entry.path)
+                {
+                    release_http_route_entry(L, existing);
+                    existing = std::move(entry);
+                    return;
+                }
+            }
+            state->routes.push_back(std::move(entry));
+        }
+
+        void append_copied_handler(lua_State* L, int ref, std::vector<int>& target)
+        {
+            int copied = copy_lua_handler(L, ref);
+            if (copied != LUA_NOREF)
+            {
+                target.push_back(copied);
+            }
+        }
+
+        std::string join_http_router_path(const std::string& mount_path, const std::string& route_path)
+        {
+            std::string base = normalize_http_path_prefix(mount_path);
+            if (base == "/")
+            {
+                base.clear();
+            }
+            std::string right = normalize_http_path_prefix(route_path);
+            if (right.empty() || right == "/")
+            {
+                return base.empty() ? std::string("/") : base;
+            }
+            if (base.empty())
+            {
+                return right;
+            }
+            return base + right;
+        }
+
+        void mount_http_router(
+            lua_State* L, const std::shared_ptr<HttpServerState>& state, const std::string& method, const std::string& path, int first_function,
+            int router_index, const HttpRouterState& router)
+        {
+            if (!state || state->closed.load())
+            {
+                return;
+            }
+            const std::string mount_method = ascii_upper(method);
+            for (const auto& route : router.routes)
+            {
+                std::string effective;
+                if (mount_method == "*")
+                {
+                    effective = route.method;
+                }
+                else if (route.method == "*" || route.method == mount_method)
+                {
+                    effective = mount_method;
+                }
+                else
+                {
+                    continue;
+                }
+                RouterEntry entry;
+                entry.method = std::move(effective);
+                entry.path = join_http_router_path(path, route.path);
+                entry.specificity = route_specificity(entry.path);
+                for (int index = first_function; index < router_index; ++index)
+                {
+                    lua_pushvalue(L, index);
+                    entry.middleware_refs.push_back(luaL_ref(L, LUA_REGISTRYINDEX));
+                }
+                for (const auto& middleware : router.middlewares)
+                {
+                    if (path_matches_prefix(route.path, middleware.prefix))
+                    {
+                        append_copied_handler(L, middleware.ref, entry.middleware_refs);
+                    }
+                }
+                for (const auto& middleware : router.error_middlewares)
+                {
+                    if (path_matches_prefix(route.path, middleware.prefix))
+                    {
+                        append_copied_handler(L, middleware.ref, entry.error_middleware_refs);
+                    }
+                }
+                for (int middleware_ref : route.middleware_refs)
+                {
+                    append_copied_handler(L, middleware_ref, entry.middleware_refs);
+                }
+                entry.ref = copy_lua_handler(L, route.ref);
+                if (entry.ref == LUA_NOREF)
+                {
+                    release_http_route_entry(L, entry);
+                    continue;
+                }
+                store_http_route(L, state, std::move(entry));
+            }
+        }
+
         void register_http_route(
             lua_State* L, const std::shared_ptr<HttpServerState>& state, const std::string& method, const std::string& path, int first_function)
         {
@@ -4888,6 +5072,16 @@ namespace selenite
             if (last < first_function)
             {
                 luaL_checktype(L, first_function, LUA_TFUNCTION);
+                return;
+            }
+            HttpRouterState* router = test_http_router_state(L, last);
+            if (router != nullptr)
+            {
+                for (int index = first_function; index < last; ++index)
+                {
+                    luaL_checktype(L, index, LUA_TFUNCTION);
+                }
+                mount_http_router(L, state, method, path, first_function, last, *router);
                 return;
             }
             for (int index = first_function; index <= last; ++index)
@@ -4909,20 +5103,7 @@ namespace selenite
             }
             lua_pushvalue(L, last);
             entry.ref = luaL_ref(L, LUA_REGISTRYINDEX);
-            for (auto& existing : state->routes)
-            {
-                if (existing.method == entry.method && existing.path == entry.path)
-                {
-                    for (int ref : existing.middleware_refs)
-                    {
-                        unref_ref(L, ref);
-                    }
-                    unref_ref(L, existing.ref);
-                    existing = std::move(entry);
-                    return;
-                }
-            }
-            state->routes.push_back(std::move(entry));
+            store_http_route(L, state, std::move(entry));
         }
 
         void add_http_middleware(lua_State* L, const std::shared_ptr<HttpServerState>& state, const std::string& prefix, int function_index)
@@ -5164,6 +5345,193 @@ namespace selenite
                 else if (std::strcmp(key, "group") == 0)
                 {
                     fn = &http_group_group;
+                }
+            }
+            if (fn != nullptr)
+            {
+                lua_pushcclosure(L, fn, 0);
+            }
+            else
+            {
+                lua_pushnil(L);
+            }
+            return 1;
+        }
+
+        int http_router_new(lua_State* L)
+        {
+#if defined(DYN_SOL_USE_LUA54)
+            void* memory = lua_newuserdatauv(L, sizeof(HttpRouterBox), 0);
+#else
+            void* memory = lua_newuserdata(L, sizeof(HttpRouterBox));
+#endif
+            new (memory) HttpRouterBox{};
+            luaL_getmetatable(L, "selenite.http.router");
+            lua_setmetatable(L, -2);
+            return 1;
+        }
+
+        int http_router_gc(lua_State* L)
+        {
+            HttpRouterBox* box = static_cast<HttpRouterBox*>(lua_touserdata(L, 1));
+            if (box != nullptr)
+            {
+                for (auto& route : box->state.routes)
+                {
+                    for (int ref : route.middleware_refs)
+                    {
+                        unref_ref(L, ref);
+                    }
+                    unref_ref(L, route.ref);
+                }
+                box->state.routes.clear();
+                for (auto& entry : box->state.middlewares)
+                {
+                    unref_ref(L, entry.ref);
+                }
+                box->state.middlewares.clear();
+                for (auto& entry : box->state.error_middlewares)
+                {
+                    unref_ref(L, entry.ref);
+                }
+                box->state.error_middlewares.clear();
+                box->~HttpRouterBox();
+            }
+            return 0;
+        }
+
+        int http_router_use(lua_State* L)
+        {
+            HttpRouterBox* box = static_cast<HttpRouterBox*>(luaL_checkudata(L, 1, "selenite.http.router"));
+            std::string prefix;
+            int function_index = 2;
+            if (lua_type(L, 2) == LUA_TSTRING)
+            {
+                std::size_t len = 0;
+                const char* value = lua_tolstring(L, 2, &len);
+                prefix.assign(value != nullptr ? value : "", value != nullptr ? len : 0);
+                function_index = 3;
+            }
+            luaL_checktype(L, function_index, LUA_TFUNCTION);
+            int arity = lua_function_arity(L, function_index);
+            lua_pushvalue(L, function_index);
+            MiddlewareEntry entry;
+            entry.prefix = normalize_http_path_prefix(prefix);
+            entry.ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            if (arity >= 4)
+            {
+                box->state.error_middlewares.push_back(std::move(entry));
+            }
+            else
+            {
+                box->state.middlewares.push_back(std::move(entry));
+            }
+            lua_pushvalue(L, 1);
+            return 1;
+        }
+
+        void register_http_router_route(lua_State* L, HttpRouterState& state, const std::string& method, const std::string& path, int first_function)
+        {
+            int last = lua_gettop(L);
+            if (last < first_function)
+            {
+                luaL_checktype(L, first_function, LUA_TFUNCTION);
+                return;
+            }
+            for (int index = first_function; index <= last; ++index)
+            {
+                luaL_checktype(L, index, LUA_TFUNCTION);
+            }
+            HttpRouterRouteEntry entry;
+            entry.method = ascii_upper(method);
+            entry.path = path;
+            for (int index = first_function; index < last; ++index)
+            {
+                lua_pushvalue(L, index);
+                entry.middleware_refs.push_back(luaL_ref(L, LUA_REGISTRYINDEX));
+            }
+            lua_pushvalue(L, last);
+            entry.ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            for (auto& existing : state.routes)
+            {
+                if (existing.method == entry.method && existing.path == entry.path)
+                {
+                    for (int ref : existing.middleware_refs)
+                    {
+                        unref_ref(L, ref);
+                    }
+                    unref_ref(L, existing.ref);
+                    existing = std::move(entry);
+                    return;
+                }
+            }
+            state.routes.push_back(std::move(entry));
+        }
+
+        int http_router_add_route(lua_State* L, const char* method)
+        {
+            HttpRouterBox* box = static_cast<HttpRouterBox*>(luaL_checkudata(L, 1, "selenite.http.router"));
+            std::size_t path_len = 0;
+            const char* path = luaL_checklstring(L, 2, &path_len);
+            register_http_router_route(L, box->state, method, std::string(path != nullptr ? path : "", path_len), 3);
+            lua_pushvalue(L, 1);
+            return 1;
+        }
+
+        int http_router_route(lua_State* L)
+        {
+            HttpRouterBox* box = static_cast<HttpRouterBox*>(luaL_checkudata(L, 1, "selenite.http.router"));
+            std::size_t method_len = 0;
+            const char* method = luaL_checklstring(L, 2, &method_len);
+            std::size_t path_len = 0;
+            const char* path = luaL_checklstring(L, 3, &path_len);
+            register_http_router_route(
+                L, box->state, std::string(method != nullptr ? method : "", method_len), std::string(path != nullptr ? path : "", path_len), 4);
+            lua_pushvalue(L, 1);
+            return 1;
+        }
+
+        int http_router_index(lua_State* L)
+        {
+            const char* key = lua_tolstring(L, 2, nullptr);
+            lua_CFunction fn = nullptr;
+            if (key != nullptr)
+            {
+                if (std::strcmp(key, "use") == 0)
+                {
+                    fn = &http_router_use;
+                }
+                else if (std::strcmp(key, "route") == 0)
+                {
+                    fn = &http_router_route;
+                }
+                else if (std::strcmp(key, "get") == 0)
+                {
+                    fn = [](lua_State* L) { return http_router_add_route(L, "GET"); };
+                }
+                else if (std::strcmp(key, "post") == 0)
+                {
+                    fn = [](lua_State* L) { return http_router_add_route(L, "POST"); };
+                }
+                else if (std::strcmp(key, "put") == 0)
+                {
+                    fn = [](lua_State* L) { return http_router_add_route(L, "PUT"); };
+                }
+                else if (std::strcmp(key, "delete") == 0)
+                {
+                    fn = [](lua_State* L) { return http_router_add_route(L, "DELETE"); };
+                }
+                else if (std::strcmp(key, "patch") == 0)
+                {
+                    fn = [](lua_State* L) { return http_router_add_route(L, "PATCH"); };
+                }
+                else if (std::strcmp(key, "head") == 0)
+                {
+                    fn = [](lua_State* L) { return http_router_add_route(L, "HEAD"); };
+                }
+                else if (std::strcmp(key, "options") == 0)
+                {
+                    fn = [](lua_State* L) { return http_router_add_route(L, "OPTIONS"); };
                 }
             }
             if (fn != nullptr)
@@ -6377,6 +6745,15 @@ namespace selenite
         }
         lua_pop(L, 1);
 
+        if (luaL_newmetatable(L, "selenite.http.router") != 0)
+        {
+            lua_pushcclosure(L, &http_router_index, 0);
+            lua_setfield(L, -2, "__index");
+            lua_pushcclosure(L, &http_router_gc, 0);
+            lua_setfield(L, -2, "__gc");
+        }
+        lua_pop(L, 1);
+
         if (luaL_newmetatable(L, "selenite.ws.socket") != 0)
         {
             lua_pushcclosure(L, &ws_socket_index, 0);
@@ -6522,6 +6899,11 @@ namespace selenite
     int http_patch(lua_State* L)
     {
         return http_submit(L, "PATCH", 1);
+    }
+
+    int http_router(lua_State* L)
+    {
+        return http_router_new(L);
     }
 
     int http_serve(lua_State* L)

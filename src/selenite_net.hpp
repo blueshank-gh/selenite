@@ -15,6 +15,7 @@ namespace selenite
     int http_options(lua_State* L);
     int http_patch(lua_State* L);
     int http_serve(lua_State* L);
+    int http_router(lua_State* L);
     int http_stream(lua_State* L);
 
     int http_session_register_hook(lua_State* L);

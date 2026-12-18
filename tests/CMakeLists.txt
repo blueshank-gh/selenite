@@ -731,6 +731,12 @@ if(SELENITE_TEST_LUA)
             --module $<TARGET_FILE:selenite_vjit>
             --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http_middleware.lua"
     )
+    add_test(NAME e2e_http_router
+        COMMAND selenite_e2e_host
+            --lua "${SELENITE_TEST_LUA}"
+            --module $<TARGET_FILE:selenite_vjit>
+            --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http_router.lua"
+    )
     add_test(NAME e2e_http_body
         COMMAND selenite_e2e_host
             --lua "${SELENITE_TEST_LUA}"
@@ -828,7 +834,7 @@ if(SELENITE_TEST_LUA)
     set_tests_properties(e2e_ws_tls e2e_rpc_tls PROPERTIES
         ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
     )
-    set_tests_properties(e2e_http_async e2e_http_middleware PROPERTIES TIMEOUT 60)
+    set_tests_properties(e2e_http_async e2e_http_middleware e2e_http_router PROPERTIES TIMEOUT 60)
     if(SELENITE_ENABLE_SODIUM)
         add_test(NAME e2e_sodium
             COMMAND selenite_e2e_host
@@ -960,6 +966,7 @@ else()
     add_test(NAME e2e_http_protocol COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http_protocol.lua")
     add_test(NAME e2e_http_async COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http_async.lua")
     add_test(NAME e2e_http_middleware COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http_middleware.lua")
+    add_test(NAME e2e_http_router COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http_router.lua")
     add_test(NAME e2e_http_body COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http_body.lua")
     add_test(NAME e2e_http_compression COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http_compression.lua")
     set_tests_properties(e2e_http_compression PROPERTIES
@@ -1000,7 +1007,7 @@ else()
     set_tests_properties(e2e_ws_tls e2e_rpc_tls PROPERTIES
         ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
     )
-    set_tests_properties(e2e_http_async e2e_http_middleware PROPERTIES TIMEOUT 60)
+    set_tests_properties(e2e_http_async e2e_http_middleware e2e_http_router PROPERTIES TIMEOUT 60)
     if(SELENITE_ENABLE_SODIUM)
         add_test(NAME e2e_sodium COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_sodium.lua")
     endif()
@@ -1030,6 +1037,7 @@ if(WIN32)
         "http_protocol|e2e_http_protocol.lua|none"
         "http_async|e2e_http_async.lua|none"
         "http_middleware|e2e_http_middleware.lua|none"
+        "http_router|e2e_http_router.lua|none"
         "http_body|e2e_http_body.lua|none"
         "http_compression|e2e_http_compression.lua|none"
         "http_sessions|e2e_http_sessions.lua|none"
