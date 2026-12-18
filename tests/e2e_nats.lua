@@ -204,12 +204,13 @@ print("nats connect ok")
 
 local received = {}
 local subscription = client:subscribe("test.echo", {
-    on_message = function(sub, subject, payload, reply)
+    on_message = function(sub, msg)
         received[#received + 1] = {
             subscription = sub,
-            subject = subject,
-            payload = payload,
-            reply = reply,
+            subject = msg.subject,
+            payload = msg.data,
+            reply = msg.reply,
+            headers = msg.headers,
         }
     end,
 })
@@ -231,8 +232,8 @@ print("nats publish ok")
 
 local wildcard = {}
 local wildcard_sub = client:subscribe("test.*", {
-    on_message = function(_, subject, payload)
-        wildcard[#wildcard + 1] = { subject = subject, payload = payload }
+    on_message = function(_, msg)
+        wildcard[#wildcard + 1] = { subject = msg.subject, payload = msg.data }
     end,
 })
 assert(wildcard_sub ~= nil, "wildcard subscribe failed")
@@ -247,9 +248,9 @@ assert(wildcard[1].payload == "wild", "wildcard payload: " .. tostring(wildcard[
 print("nats wildcard ok")
 
 local service = client:subscribe("svc.echo", {
-    on_message = function(_, subject, payload, reply)
-        if reply then
-            client:publish(reply, "re:" .. payload)
+    on_message = function(_, msg)
+        if msg.reply then
+            client:publish(msg.reply, "re:" .. msg.data)
         end
     end,
 })

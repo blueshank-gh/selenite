@@ -353,6 +353,90 @@ local function handle_api(subject, reply, payload)
         return
     end
 
+    name = string.match(api, "^CONSUMER%.LIST%.(.+)$")
+    if name then
+        local stream = streams[name]
+        if not stream then
+            api_error(reply, "io.nats.jetstream.api.v1.consumer_list_response", 404, 10059, "stream not found")
+            return
+        end
+        local list = {}
+        for consumer_name, consumer in pairs(stream.consumers) do
+            list[#list + 1] = {
+                name = consumer_name,
+                stream_name = name,
+                config = consumer.config,
+                created = "2026-01-01T00:00:00Z",
+            }
+        end
+        respond(reply, {
+            type = "io.nats.jetstream.api.v1.consumer_list_response",
+            consumers = list,
+            total = #list,
+            offset = 0,
+            limit = 1024,
+        })
+        return
+    end
+
+    name = string.match(api, "^STREAM%.MSG%.GET%.(.+)$")
+    if name then
+        local stream = streams[name]
+        local message = nil
+        if stream then
+            if type(request.seq) == "number" then
+                for _, candidate in ipairs(stream.messages) do
+                    if candidate.seq == request.seq then
+                        message = candidate
+                        break
+                    end
+                end
+            elseif request.last_by_subj then
+                for _, candidate in ipairs(stream.messages) do
+                    if candidate.subject == request.last_by_subj then
+                        message = candidate
+                    end
+                end
+            end
+        end
+        if not message then
+            api_error(reply, "io.nats.jetstream.api.v1.stream_msg_get_response", 404, 10037, "message not found")
+            return
+        end
+        respond(reply, {
+            type = "io.nats.jetstream.api.v1.stream_msg_get_response",
+            message = {
+                subject = message.subject,
+                seq = message.seq,
+                data = selenite.codecs.base64.encode(message.payload),
+                time = "2026-01-01T00:00:00Z",
+            },
+        })
+        return
+    end
+
+    name = string.match(api, "^STREAM%.MSG%.DELETE%.(.+)$")
+    if name then
+        local stream = streams[name]
+        local removed = false
+        if stream and type(request.seq) == "number" then
+            local kept = {}
+            for _, message in ipairs(stream.messages) do
+                if message.seq == request.seq then
+                    removed = true
+                else
+                    kept[#kept + 1] = message
+                end
+            end
+            stream.messages = kept
+        end
+        respond(reply, {
+            type = "io.nats.jetstream.api.v1.stream_msg_delete_response",
+            success = removed,
+        })
+        return
+    end
+
     local consumer_stream = string.match(api, "^CONSUMER%.NAMES%.(.+)$")
     if consumer_stream then
         local stream = streams[consumer_stream]
@@ -540,6 +624,23 @@ local function handle_publish(subject, reply, payload, headers)
             stream.messages = kept
         end
         local message = store_message(stream, subject, payload, headers)
+        deliver(subject, nil, payload, headers)
+        for consumer_name, consumer in pairs(stream.consumers) do
+            local deliver_subject = consumer.config.deliver_subject
+            local filter = consumer.config.filter_subject
+            if deliver_subject and (not filter or subject_matches(filter, subject)) then
+                local delivered_headers = {}
+                for key, value in pairs(message.headers or {}) do
+                    delivered_headers[key] = value
+                end
+                delivered_headers["Nats-Stream"] = stream.config.name
+                delivered_headers["Nats-Sequence"] = tostring(message.seq)
+                delivered_headers["Nats-Subject"] = message.subject
+                delivered_headers["Nats-Time-Stamp"] = "2026-01-01T00:00:00Z"
+                local ack_subject = "$JS.ACK." .. stream.config.name .. "." .. consumer_name .. "." .. tostring(message.seq)
+                deliver_direct(deliver_subject, message.subject, ack_subject, message.payload, delivered_headers)
+            end
+        end
         if reply then
             respond(reply, { stream = stream.config.name, seq = message.seq, duplicate = false })
         end
@@ -682,6 +783,11 @@ assert(#client_errors == 0, "nats js connect error")
 assert(selenite.nats.jetstream ~= nil and selenite.nats.kv ~= nil, "jetstream/kv entry points missing")
 assert(client:jetstream() ~= nil, "client:jetstream missing")
 
+local watch_events = {}
+local watch_sub = nil
+local kv_handle = nil
+local obj_handle = nil
+
 local function run_workflow()
     local js = selenite.nats.jetstream(client, { timeout_ms = 3000 })
     assert(js ~= nil, "jetstream handle missing")
@@ -723,6 +829,17 @@ local function run_workflow()
     assert(type(ack.seq) == "number" and ack.seq >= 1, "puback seq")
     assert(ack.duplicate == false, "puback duplicate")
 
+    local direct_table = js:request("$JS.API.STREAM.NAMES", {})
+    assert(direct_table ~= nil and type(direct_table.streams) == "table", "js request generic failed")
+
+    local fetched = js:stream_get_message("JS_TEST", ack.seq)
+    assert(fetched ~= nil and fetched.message ~= nil and fetched.message.seq == ack.seq, "stream_get_message failed")
+
+    local second_ack = js:publish("js.test.two", "second", { timeout_ms = 3000 })
+    assert(second_ack ~= nil, "js second publish failed")
+    local deleted_message = js:stream_delete_message("JS_TEST", second_ack.seq)
+    assert(deleted_message ~= nil and deleted_message.success == true, "stream_delete_message failed")
+
     local consumer = js:consumer_create("JS_TEST", {
         name = "c1",
         durable_name = "c1",
@@ -745,6 +862,12 @@ local function run_workflow()
         end
     end
     assert(found_consumer, "consumer_names missing c1")
+
+    local consumer_list = js:consumer_list("JS_TEST")
+    assert(consumer_list ~= nil and consumer_list.total >= 1, "consumer_list failed")
+
+    local durable = js:durable("JS_TEST", "c_durable", { ack_policy = "explicit", filter_subject = "js.durable.>" })
+    assert(durable ~= nil and durable.name == "c_durable", "durable helper failed")
 
     local messages = js:pull("JS_TEST", "c1", { batch = 1, timeout_ms = 3000 })
     assert(messages ~= nil, "pull failed")
@@ -770,6 +893,17 @@ local function run_workflow()
     local kv = selenite.nats.kv(client, "test", { timeout_ms = 3000 })
     assert(kv ~= nil, "kv handle missing")
     assert(kv:bucket() == "test", "kv bucket")
+    kv_handle = kv
+
+    watch_sub = kv:watch("*", {
+        on_message = function(sub, entry)
+            watch_events[#watch_events + 1] = entry
+        end,
+    })
+    assert(watch_sub ~= nil and watch_sub:id() > 0, "kv watch failed")
+
+    local gamma_revision = kv:put("gamma1", "g1")
+    assert(type(gamma_revision) == "number", "kv gamma put")
 
     local put_revision = kv:put("alpha", "one")
     assert(type(put_revision) == "number" and put_revision >= 1, "kv put revision")
@@ -842,6 +976,71 @@ local function run_workflow()
         assert(key ~= "alpha", "kv keys still lists deleted key")
     end
 
+    local obj = selenite.nats.object_store(client, "objtest", { timeout_ms = 3000, chunk_size = 5 })
+    assert(obj ~= nil, "object_store handle missing")
+    obj_handle = obj
+    assert(obj:bucket() == "objtest", "object_store bucket")
+    assert(obj:id() > 0, "object_store id missing")
+    local obj_created = obj:create()
+    assert(obj_created ~= nil, "object store create failed")
+
+    local obj_info = obj:put("hello.txt", "hello world", {
+        description = "greeting",
+        headers = { ["X-Test"] = "yes" },
+        metadata = { owner = "e2e" },
+    })
+    assert(obj_info ~= nil, "object store put failed")
+    assert(obj_info.name == "hello.txt", "object store name")
+    assert(obj_info.size == 11, "object store size")
+    assert(obj_info.chunks == 3, "object store chunks")
+    assert(type(obj_info.digest) == "string" and string.sub(obj_info.digest, 1, 7) == "SHA-256", "object store digest")
+    assert(obj_info.description == "greeting", "object store description")
+    assert(type(obj_info.headers) == "table" and type(obj_info.headers["X-Test"]) == "table", "object store headers shape")
+    assert(obj_info.headers["X-Test"][1] == "yes", "object store header value")
+
+    local fetched_info = obj:info("hello.txt")
+    assert(fetched_info ~= nil and fetched_info.name == "hello.txt", "object store info failed")
+
+    local obj_value, get_info = obj:get("hello.txt")
+    assert(obj_value == "hello world", "object store get value: " .. tostring(obj_value))
+    assert(get_info ~= nil and get_info.chunks == 3, "object store get info")
+
+    local missing_object, missing_object_err = obj:get("missing")
+    assert(missing_object == nil and type(missing_object_err) == "table" and missing_object_err.code == "not_found", "object store missing error")
+
+    local second_info = obj:put("second", "abc")
+    assert(second_info ~= nil, "object store second put failed")
+    assert(second_info.chunks == 1, "object store second chunks")
+
+    local entries = obj:list()
+    assert(entries ~= nil and #entries >= 2, "object store list failed")
+    local listed_names = {}
+    for _, entry in ipairs(entries) do
+        listed_names[entry.name] = true
+    end
+    assert(listed_names["hello.txt"] and listed_names["second"], "object store list names")
+
+    local deleted_info = obj:delete("hello.txt")
+    assert(deleted_info ~= nil and deleted_info.deleted == true, "object store delete failed")
+    local deleted_value, deleted_err = obj:get("hello.txt")
+    assert(deleted_value == nil and type(deleted_err) == "table" and deleted_err.code == "not_found", "object store deleted get")
+    local shown_value, shown_info = obj:get("hello.txt", { show_deleted = true })
+    assert(shown_value == "" and type(shown_info) == "table" and shown_info.deleted == true, "object store show_deleted get")
+    local bad_ack = js:publish("$O.objtest.M.YmFk", "{\"deleted\":\"yes\"}", { timeout_ms = 3000 })
+    assert(bad_ack ~= nil, "object store malformed metadata publish failed")
+    local bad_info, bad_info_err = obj:info("bad")
+    assert(bad_info == nil and type(bad_info_err) == "table" and bad_info_err.code == "invalid_response", "malformed object metadata was not rejected")
+    local after_delete = obj:list()
+    assert(after_delete ~= nil, "object store list after delete failed")
+    for _, entry in ipairs(after_delete) do
+        assert(entry.name ~= "hello.txt", "object store list still has deleted object")
+        assert(entry.name ~= "bad", "object store list included malformed metadata")
+    end
+    print("nats object store ok")
+
+    local push_created = js:stream_create({ name = "JS_PUSH", subjects = { "js.push.>" } })
+    assert(push_created ~= nil, "push stream create failed")
+
     local stream_deleted = js:stream_delete("JS_TEST")
     assert(stream_deleted ~= nil and stream_deleted.success == true, "stream_delete failed")
     return true
@@ -852,6 +1051,97 @@ if not ok then
     error(tostring(workflow_err) .. "\n" .. tostring(traceback))
 end
 print("nats jetstream/kv api ok")
+
+local js = selenite.nats.jetstream(client, { timeout_ms = 3000 })
+local push_events = {}
+local push_sub, push_err = selenite.util.await(function()
+    return js:consume("JS_PUSH", "push_worker", {
+        config = { ack_policy = "explicit", filter_subject = "js.push.>" },
+        on_message = function(sub, msg)
+            push_events[#push_events + 1] = {
+                subscription = sub,
+                subject = msg.subject,
+                payload = msg.payload,
+                reply = msg.reply,
+                headers = msg.headers,
+                message = msg,
+            }
+        end,
+    })
+end, 5.0)
+assert(push_sub ~= nil, "js consume failed: " .. tostring(push_err and (push_err.code or push_err)))
+assert(client:publish("js.push.one", "pushed") == true, "push publish failed")
+assert(pump_until(function()
+    return #push_events >= 1
+end, 5.0), "push message timed out")
+assert(push_events[1].subject == "js.push.one", "push subject")
+assert(push_events[1].payload == "pushed", "push payload")
+assert(type(push_events[1].reply) == "string" and string.sub(push_events[1].reply, 1, 8) == "$JS.ACK.", "push ack reply: " .. tostring(push_events[1].reply))
+assert(push_events[1].message:ack() == true, "push message ack failed")
+assert(push_sub:close() == true, "push close failed")
+
+local bad_deliver, bad_deliver_err = js:consume("JS_PUSH", "push_bad", { deliver_subject = "bad\r\nPING" })
+assert(bad_deliver == nil and bad_deliver_err == "invalid_argument", "invalid deliver_subject accepted")
+
+local short_events = {}
+local short_sub, short_err = selenite.util.await(function()
+    return js:consume("JS_PUSH", "push_short", {
+        deliver_subject = "short",
+        config = { ack_policy = "explicit", filter_subject = "js.push.short" },
+        on_message = function(sub, msg)
+            short_events[#short_events + 1] = { payload = msg.payload, message = msg }
+        end,
+    })
+end, 5.0)
+assert(short_sub ~= nil, "short deliver_subject consume failed: " .. tostring(short_err and (short_err.code or short_err)))
+assert(client:publish("js.push.short", "short") == true, "short push publish failed")
+assert(pump_until(function()
+    return #short_events >= 1
+end, 5.0), "short push message timed out")
+assert(short_events[1].payload == "short", "short push payload")
+assert(short_sub:close() == true, "short push close failed")
+print("nats jetstream push consume ok")
+
+assert(pump_until(function()
+    return #watch_events >= 1
+end, 5.0), "kv watch put timed out")
+assert(watch_events[1].key == "gamma1", "kv watch key")
+assert(watch_events[1].value == "g1", "kv watch value")
+assert(watch_events[1].operation == "PUT", "kv watch put operation")
+local delete_result, delete_err = selenite.util.await(function()
+    return kv_handle:delete("gamma1")
+end, 5.0)
+assert(delete_result ~= nil, "kv watch delete failed: " .. tostring(delete_err and delete_err.code))
+assert(pump_until(function()
+    for index = #watch_events, 1, -1 do
+        local entry = watch_events[index]
+        if entry.key == "gamma1" and entry.operation == "DEL" then
+            return true
+        end
+    end
+    return false
+end, 5.0), "kv watch delete timed out")
+local last_watch = watch_events[#watch_events]
+assert(last_watch.key == "gamma1", "kv watch delete key")
+assert(last_watch.operation == "DEL", "kv watch delete operation")
+assert(watch_sub:close() == true, "kv watch close failed")
+print("nats kv watch ok")
+
+local function handle_count()
+    local runtime_stats = selenite.runtime()
+    return runtime_stats.handles
+end
+local baseline_handles = handle_count()
+for _ = 1, 3 do
+    local repeated_value = selenite.util.await(function()
+        return obj_handle:get("second")
+    end, 5.0)
+    assert(repeated_value == "abc", "repeated object get failed")
+end
+assert(pump_until(function()
+    return handle_count() <= baseline_handles
+end, 5.0), "object get leaked auxiliary handles")
+print("nats aux handles clean")
 
 assert(stats.api >= 8, "mock did not receive jetstream api calls: " .. tostring(stats.api))
 assert(stats.acks >= 1, "mock did not receive ack")

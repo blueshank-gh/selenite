@@ -111,10 +111,7 @@ namespace selenite
             lua_rawgeti(L, LUA_REGISTRYINDEX, resume_ref);
             luaL_unref(L, LUA_REGISTRYINDEX, resume_ref);
             lua_pushboolean(L, 1);
-            if (lua_pcall(L, 1, 0, 0) != 0)
-            {
-                lua_pop(L, 1);
-            }
+            pcall_callback(L, 1, 0, "http drain");
             lua_settop(L, top);
         }
 
@@ -971,12 +968,7 @@ namespace selenite
             int top = lua_gettop(L);
             lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
             int nargs = push_args ? push_args(L) : 0;
-            if (lua_pcall(L, nargs, 0, 0) != 0)
-            {
-                const char* message = lua_tolstring(L, -1, nullptr);
-                report_callback_error(L, "callback", message);
-                lua_pop(L, 1);
-            }
+            pcall_callback(L, nargs, 0, "callback");
             lua_settop(L, top);
         }
 
@@ -994,12 +986,7 @@ namespace selenite
                 return;
             }
             int nargs = 1 + (push_args ? push_args(L) : 0);
-            if (lua_pcall(L, nargs, 0, 0) != 0)
-            {
-                const char* message = lua_tolstring(L, -1, nullptr);
-                report_callback_error(L, "callback", message);
-                lua_pop(L, 1);
-            }
+            pcall_callback(L, nargs, 0, "callback");
             lua_settop(L, top);
         }
 
@@ -1613,7 +1600,8 @@ namespace selenite
             bool cancel = false;
             if (lua_pcall(L, 1, 1, 0) != 0)
             {
-                const char* message = lua_tolstring(L, -1, nullptr);
+                std::string message = lua_error_message(L, -1);
+                lua_pop(L, 1);
                 report_callback_error(L, "stream", message);
             }
             else if (lua_isboolean(L, -1) && lua_toboolean(L, -1) == 0)
@@ -1633,11 +1621,7 @@ namespace selenite
                 int top = lua_gettop(L);
                 lua_rawgeti(L, LUA_REGISTRYINDEX, state->callback_ref);
                 push_stream_update(L, status, reason, std::string(), true, &headers, state->url, http_version);
-                if (lua_pcall(L, 1, 0, 0) != 0)
-                {
-                    const char* message = lua_tolstring(L, -1, nullptr);
-                    report_callback_error(L, "stream", message);
-                }
+                pcall_callback(L, 1, 0, "stream");
                 lua_settop(L, top);
             }
             finish_http_stream(L, state);
@@ -5496,7 +5480,8 @@ namespace selenite
                         push_ws_handshake_userdata(L, flow);
                         if (lua_pcall(L, 1, 1, 0) != 0)
                         {
-                            const char* message = lua_tolstring(L, -1, nullptr);
+                            std::string message = lua_error_message(L, -1);
+                            lua_pop(L, 1);
                             report_callback_error(L, "ws handshake", message);
                             lua_settop(L, top);
                             if (!flow->is_settled())

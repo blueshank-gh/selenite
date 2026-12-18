@@ -270,13 +270,13 @@ assert(client:status() == "connected", "client status: " .. tostring(client:stat
 local header_events = {}
 local header_sub = client:subscribe("depth.headers", {
     queue = "workers",
-    on_message = function(_, subject, payload, reply, headers, status)
+    on_message = function(_, msg)
         header_events[#header_events + 1] = {
-            subject = subject,
-            payload = payload,
-            reply = reply,
-            headers = headers,
-            status = status,
+            subject = msg.subject,
+            payload = msg.data,
+            reply = msg.reply,
+            headers = msg.headers,
+            status = msg.status,
         }
     end,
 })
@@ -302,8 +302,8 @@ assert(bad_value == nil and bad_value_err == "invalid_argument", "crlf header va
 
 local legacy_events = {}
 local legacy_sub = client:subscribe("depth.legacy", {
-    on_message = function(_, subject, payload)
-        legacy_events[#legacy_events + 1] = { subject = subject, payload = payload }
+    on_message = function(_, msg)
+        legacy_events[#legacy_events + 1] = { subject = msg.subject, payload = msg.data }
     end,
 })
 assert(legacy_sub ~= nil, "legacy subscribe failed")
@@ -317,9 +317,9 @@ end, 5.0), "legacy delivery timed out")
 assert(legacy_events[1].payload == "four", "legacy payload")
 
 local service = client:subscribe("depth.request", {
-    on_message = function(_, subject, payload, reply)
-        if reply then
-            client:publish(reply, "re:" .. payload, { headers = { ["X-Reply"] = "yes" } })
+    on_message = function(_, msg)
+        if msg.reply then
+            client:publish(msg.reply, "re:" .. msg.data, { headers = { ["X-Reply"] = "yes" } })
         end
     end,
 })

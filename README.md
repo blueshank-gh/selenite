@@ -97,7 +97,7 @@ It owns a bounded event queue and dispatches callbacks on the Lua owner thread.
 | `selenite.codecs` | JSON, XML, hex, and base64 | Implemented |
 | `selenite.rpc` | JSON-RPC 2.0 over HTTP | Implemented |
 | `selenite.mq` | MQTT 3.1.1 client | Implemented |
-| `selenite.nats` | NATS core and JetStream subset | Implemented |
+| `selenite.nats` | NATS core, JetStream, KV, and object store subset | Implemented |
 | `selenite.sodium` | libsodium wrappers | Implemented, default on |
 | `selenite.rtc` | WebRTC data channels | Implemented, default on |
 

@@ -16,6 +16,7 @@ namespace selenite
 {
 #if SELENITE_ENABLE_TLS
     std::vector<std::string> server_alpn_protocols();
+    void configure_client_tls_trust(asio::ssl::context& context, const std::string& ca_pem, std::string& error_code);
     std::shared_ptr<asio::ssl::context> make_server_tls_context(
         const std::string& cert_pem, const std::string& key_pem, const std::vector<std::string>& alpn_protocols, std::string& error_code);
     std::shared_ptr<asio::ssl::context> make_client_tls_context(

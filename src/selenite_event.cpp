@@ -68,12 +68,7 @@ namespace selenite
                 if (push_self_reference(L, parent->self_ref))
                 {
                     lua_pushvalue(L, child_index);
-                    if (lua_pcall(L, 2, 0, 0) != 0)
-                    {
-                        const char* message = lua_tolstring(L, -1, nullptr);
-                        report_callback_error(L, "on_accept", message);
-                        lua_pop(L, 1);
-                    }
+                    pcall_callback(L, 2, 0, "on_accept");
                 }
                 lua_settop(L, call_top);
             }

@@ -301,6 +301,37 @@ namespace selenite
         std::string error_message;
     };
 
+    struct NatsConsumeResultEvent
+    {
+        EventTarget target;
+        bool ok = false;
+        std::string deliver_subject;
+        std::string error_code;
+        std::string error_message;
+    };
+
+    struct NatsObjectResultEvent
+    {
+        enum class kind
+        {
+            put,
+            get,
+            info,
+            delete_object,
+            list,
+            create,
+            error
+        };
+
+        EventTarget target;
+        kind type = kind::error;
+        bool ok = false;
+        std::string value;
+        std::string info_json;
+        std::string error_code;
+        std::string error_message;
+    };
+
     struct RtcChannelOpenEvent
     {
         EventTarget target;
@@ -374,9 +405,9 @@ namespace selenite
         RpcCompletionEvent, RpcNotifyCleanupEvent, RpcRequestDispatchEvent, RpcRequestCancelEvent, PromiseDeliveryEvent, PromiseTimeoutEvent,
         HttpChainCancelEvent, WsHandshakeTimeoutEvent, MqErrorEvent, MqConnectEvent, MqReconnectEvent, MqDisconnectEvent, MqPublishCompletionEvent,
         MqMessageEvent, NatsRequestCompletionEvent, NatsFlushCompletionEvent, NatsPullCompletionEvent, NatsClientErrorEvent,
-        NatsClientDisconnectEvent, NatsClientConnectEvent, NatsMessageEvent, NatsKvResultEvent, RtcChannelOpenEvent, RtcChannelMessageEvent,
-        RtcChannelCloseEvent, RtcChannelErrorEvent, RtcPeerLocalDescriptionEvent, RtcPeerLocalCandidateEvent, RtcPeerStateEvent, RtcPeerIceStateEvent,
-        RtcPeerGatheringStateEvent, RtcPeerDataChannelEvent, GenericEvent>;
+        NatsClientDisconnectEvent, NatsClientConnectEvent, NatsMessageEvent, NatsKvResultEvent, NatsConsumeResultEvent, NatsObjectResultEvent,
+        RtcChannelOpenEvent, RtcChannelMessageEvent, RtcChannelCloseEvent, RtcChannelErrorEvent, RtcPeerLocalDescriptionEvent,
+        RtcPeerLocalCandidateEvent, RtcPeerStateEvent, RtcPeerIceStateEvent, RtcPeerGatheringStateEvent, RtcPeerDataChannelEvent, GenericEvent>;
 
     struct EventTargetBase
     {

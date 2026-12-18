@@ -3,6 +3,21 @@
 #include <algorithm>
 #include <utility>
 
+#if SELENITE_ENABLE_TLS
+    #include <openssl/err.h>
+    #include <openssl/x509.h>
+    #ifdef _WIN32
+        #ifndef WIN32_LEAN_AND_MEAN
+            #define WIN32_LEAN_AND_MEAN
+        #endif
+        #ifndef NOMINMAX
+            #define NOMINMAX
+        #endif
+        #include <windows.h>
+        #include <wincrypt.h>
+    #endif
+#endif
+
 namespace selenite
 {
 #if SELENITE_ENABLE_TLS
@@ -120,6 +135,86 @@ namespace selenite
         }
     }
 
+    #ifdef _WIN32
+    namespace
+    {
+        bool add_windows_cert_store(asio::ssl::context& context, DWORD location, LPCWSTR store_name)
+        {
+            HCERTSTORE store = CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, location | CERT_STORE_READONLY_FLAG, store_name);
+            if (store == nullptr)
+            {
+                return false;
+            }
+            X509_STORE* x509_store = SSL_CTX_get_cert_store(context.native_handle());
+            if (x509_store == nullptr)
+            {
+                CertCloseStore(store, 0);
+                return false;
+            }
+            PCCERT_CONTEXT cert_context = nullptr;
+            while ((cert_context = CertEnumCertificatesInStore(store, cert_context)) != nullptr)
+            {
+                if (cert_context->pbCertEncoded == nullptr || cert_context->cbCertEncoded == 0)
+                {
+                    continue;
+                }
+                const unsigned char* der = cert_context->pbCertEncoded;
+                X509* cert = d2i_X509(nullptr, &der, static_cast<long>(cert_context->cbCertEncoded));
+                if (cert != nullptr)
+                {
+                    if (X509_STORE_add_cert(x509_store, cert) != 1)
+                    {
+                        ERR_clear_error();
+                    }
+                    X509_free(cert);
+                }
+                else
+                {
+                    ERR_clear_error();
+                }
+            }
+            CertCloseStore(store, 0);
+            ERR_clear_error();
+            return true;
+        }
+    } // namespace
+    #endif
+
+    void configure_client_tls_trust(asio::ssl::context& context, const std::string& ca_pem, std::string& error_code)
+    {
+        error_code.clear();
+        if (!ca_pem.empty())
+        {
+            asio::error_code ec;
+            context.add_certificate_authority(asio::buffer(ca_pem.data(), ca_pem.size()), ec);
+            if (ec)
+            {
+                error_code = "tls_error";
+            }
+            return;
+        }
+        asio::error_code ec;
+        context.set_default_verify_paths(ec);
+    #ifdef _WIN32
+        (void)ec;
+        bool loaded = false;
+        loaded = add_windows_cert_store(context, CERT_SYSTEM_STORE_CURRENT_USER, L"ROOT") || loaded;
+        loaded = add_windows_cert_store(context, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"ROOT") || loaded;
+        loaded = add_windows_cert_store(context, CERT_SYSTEM_STORE_CURRENT_USER, L"CA") || loaded;
+        loaded = add_windows_cert_store(context, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"CA") || loaded;
+        if (!loaded)
+        {
+            error_code = "tls_error";
+        }
+    #else
+        if (ec)
+        {
+            error_code = "tls_error";
+        }
+    #endif
+    }
+
     std::shared_ptr<asio::ssl::context> make_client_tls_context(
         bool verify_tls, const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem, std::string& error_code)
     {
@@ -141,13 +236,10 @@ namespace selenite
             else
             {
                 context->set_verify_mode(asio::ssl::verify_peer);
-                if (!ca_pem.empty())
+                configure_client_tls_trust(*context, ca_pem, error_code);
+                if (!error_code.empty())
                 {
-                    context->add_certificate_authority(asio::buffer(ca_pem.data(), ca_pem.size()));
-                }
-                else
-                {
-                    context->set_default_verify_paths();
+                    return nullptr;
                 }
             }
             if (!cert_pem.empty())

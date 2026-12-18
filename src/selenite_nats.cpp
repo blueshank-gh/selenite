@@ -1,4 +1,5 @@
 #include "selenite_nats.hpp"
+#include "selenite_socket_stream.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -35,6 +36,7 @@
 
 #if SELENITE_ENABLE_TLS
     #include <asio/ssl.hpp>
+    #include <openssl/evp.h>
 #endif
 
 namespace selenite
@@ -565,7 +567,7 @@ namespace selenite
                 }
             }
 
-            if (array_like)
+            if (array_like && !keys.empty())
             {
                 json array = json::array();
                 for (std::size_t i = 1; i <= keys.size(); ++i)
@@ -766,20 +768,66 @@ namespace selenite
             return out;
         }
 
+        bool has_control_or_space(const std::string& value)
+        {
+            for (unsigned char c : value)
+            {
+                if (c <= 0x20 || c == 0x7F)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         bool valid_subject_token(const std::string& subject)
         {
-            if (subject.empty())
+            return !subject.empty() && !has_control_or_space(subject);
+        }
+
+        bool valid_literal_token(const std::string& token)
+        {
+            if (!valid_subject_token(token))
             {
                 return false;
             }
-            for (char c : subject)
+            for (char c : token)
             {
-                if (c == ' ' || c == '\r' || c == '\n' || c == '\t')
+                if (c == '.' || c == '*' || c == '>')
                 {
                     return false;
                 }
             }
             return true;
+        }
+
+        bool valid_literal_subject(const std::string& subject)
+        {
+            if (!valid_subject_token(subject))
+            {
+                return false;
+            }
+            bool last_dot = true;
+            for (char c : subject)
+            {
+                if (c == '.')
+                {
+                    if (last_dot)
+                    {
+                        return false;
+                    }
+                    last_dot = true;
+                }
+                else
+                {
+                    if (c == '*' || c == '>')
+                    {
+                        return false;
+                    }
+                    last_dot = false;
+                }
+            }
+            return !last_dot;
         }
 
         bool fill_secure_random(unsigned char* out, std::size_t length)
@@ -821,6 +869,556 @@ namespace selenite
                 out.push_back(hex[byte & 0x0F]);
             }
             return out;
+        }
+
+        constexpr unsigned char k_nkey_seed_prefix = 18 << 3;
+        constexpr unsigned char k_nkey_user_prefix = 20 << 3;
+
+        std::uint16_t nkeys_crc16(const unsigned char* data, std::size_t length)
+        {
+            std::uint16_t crc = 0;
+            for (std::size_t i = 0; i < length; ++i)
+            {
+                crc ^= static_cast<std::uint16_t>(data[i]) << 8;
+                for (int bit = 0; bit < 8; ++bit)
+                {
+                    if ((crc & 0x8000) != 0)
+                    {
+                        crc = static_cast<std::uint16_t>((crc << 1) ^ 0x1021);
+                    }
+                    else
+                    {
+                        crc = static_cast<std::uint16_t>(crc << 1);
+                    }
+                }
+            }
+            return crc;
+        }
+
+        int nkeys_base32_value(char c)
+        {
+            if (c >= 'A' && c <= 'Z')
+            {
+                return c - 'A';
+            }
+            if (c >= '2' && c <= '7')
+            {
+                return c - '2' + 26;
+            }
+            return -1;
+        }
+
+        bool nkeys_base32_decode(const std::string& text, std::vector<unsigned char>& out)
+        {
+            out.clear();
+            out.reserve(text.size() * 5 / 8);
+            std::uint32_t buffer = 0;
+            int bits = 0;
+            for (char c : text)
+            {
+                if (c == '\r' || c == '\n' || c == ' ' || c == '\t')
+                {
+                    continue;
+                }
+                int value = nkeys_base32_value(c);
+                if (value < 0)
+                {
+                    return false;
+                }
+                buffer = (buffer << 5) | static_cast<std::uint32_t>(value);
+                bits += 5;
+                if (bits >= 8)
+                {
+                    bits -= 8;
+                    out.push_back(static_cast<unsigned char>((buffer >> bits) & 0xFF));
+                }
+            }
+            if (bits >= 5)
+            {
+                return false;
+            }
+            if (bits > 0)
+            {
+                std::uint32_t mask = (1u << bits) - 1u;
+                if ((buffer & mask) != 0)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        std::string nkeys_base32_encode(const unsigned char* data, std::size_t length)
+        {
+            static const char* alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+            std::string out;
+            out.reserve((length * 8 + 4) / 5);
+            std::uint32_t buffer = 0;
+            int bits = 0;
+            for (std::size_t i = 0; i < length; ++i)
+            {
+                buffer = (buffer << 8) | data[i];
+                bits += 8;
+                while (bits >= 5)
+                {
+                    bits -= 5;
+                    out.push_back(alphabet[(buffer >> bits) & 31u]);
+                }
+            }
+            if (bits > 0)
+            {
+                out.push_back(alphabet[(buffer << (5 - bits)) & 31u]);
+            }
+            return out;
+        }
+
+        std::string nkeys_encode_public(unsigned char prefix, const std::array<unsigned char, 32>& key)
+        {
+            std::vector<unsigned char> raw;
+            raw.reserve(35);
+            raw.push_back(prefix);
+            raw.insert(raw.end(), key.begin(), key.end());
+            std::uint16_t crc = nkeys_crc16(raw.data(), raw.size());
+            raw.push_back(static_cast<unsigned char>(crc & 0xFF));
+            raw.push_back(static_cast<unsigned char>((crc >> 8) & 0xFF));
+            return nkeys_base32_encode(raw.data(), raw.size());
+        }
+
+        bool nkeys_validate_public(const std::string& text)
+        {
+            std::vector<unsigned char> raw;
+            if (!nkeys_base32_decode(text, raw) || raw.size() != 35)
+            {
+                return false;
+            }
+            std::uint16_t expected = static_cast<std::uint16_t>(raw[33]) | (static_cast<std::uint16_t>(raw[34]) << 8);
+            if (nkeys_crc16(raw.data(), 33) != expected)
+            {
+                return false;
+            }
+            return raw[0] == k_nkey_user_prefix;
+        }
+
+        bool ed25519_public_from_seed(const std::array<unsigned char, 32>& seed, std::array<unsigned char, 32>& public_key)
+        {
+#if SELENITE_ENABLE_SODIUM
+            std::array<unsigned char, 64> secret_key{};
+            if (crypto_sign_seed_keypair(public_key.data(), secret_key.data(), seed.data()) != 0)
+            {
+                sodium_memzero(secret_key.data(), secret_key.size());
+                return false;
+            }
+            sodium_memzero(secret_key.data(), secret_key.size());
+            return true;
+#elif SELENITE_ENABLE_TLS
+            EVP_PKEY* key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed.data(), seed.size());
+            if (key == nullptr)
+            {
+                return false;
+            }
+            std::size_t length = public_key.size();
+            bool ok = EVP_PKEY_get_raw_public_key(key, public_key.data(), &length) == 1 && length == public_key.size();
+            EVP_PKEY_free(key);
+            return ok;
+#else
+            (void)seed;
+            (void)public_key;
+            return false;
+#endif
+        }
+
+        bool ed25519_sign(const std::array<unsigned char, 32>& seed, const std::string& message, std::array<unsigned char, 64>& signature)
+        {
+#if SELENITE_ENABLE_SODIUM
+            std::array<unsigned char, 32> public_key{};
+            std::array<unsigned char, 64> secret_key{};
+            if (crypto_sign_seed_keypair(public_key.data(), secret_key.data(), seed.data()) != 0)
+            {
+                sodium_memzero(secret_key.data(), secret_key.size());
+                return false;
+            }
+            unsigned long long written = 0;
+            bool ok = crypto_sign_detached(
+                          signature.data(), &written, reinterpret_cast<const unsigned char*>(message.data()),
+                          static_cast<unsigned long long>(message.size()), secret_key.data())
+                    == 0
+                && written == signature.size();
+            sodium_memzero(secret_key.data(), secret_key.size());
+            return ok;
+#elif SELENITE_ENABLE_TLS
+            EVP_PKEY* key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed.data(), seed.size());
+            if (key == nullptr)
+            {
+                return false;
+            }
+            EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+            bool ok = false;
+            if (ctx != nullptr)
+            {
+                std::size_t length = signature.size();
+                if (EVP_DigestSignInit(ctx, nullptr, nullptr, nullptr, key) == 1
+                    && EVP_DigestSign(ctx, signature.data(), &length, reinterpret_cast<const unsigned char*>(message.data()), message.size()) == 1)
+                {
+                    ok = length == signature.size();
+                }
+                EVP_MD_CTX_free(ctx);
+            }
+            EVP_PKEY_free(key);
+            return ok;
+#else
+            (void)seed;
+            (void)message;
+            (void)signature;
+            return false;
+#endif
+        }
+
+        std::string base64url_encode_nopad(const unsigned char* data, std::size_t length)
+        {
+            static const char* alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            std::string out;
+            out.reserve((length * 4 + 2) / 3);
+            std::size_t i = 0;
+            while (i + 3 <= length)
+            {
+                std::uint32_t value = (static_cast<std::uint32_t>(data[i]) << 16) | (static_cast<std::uint32_t>(data[i + 1]) << 8) | data[i + 2];
+                out.push_back(alphabet[(value >> 18) & 63u]);
+                out.push_back(alphabet[(value >> 12) & 63u]);
+                out.push_back(alphabet[(value >> 6) & 63u]);
+                out.push_back(alphabet[value & 63u]);
+                i += 3;
+            }
+            if (i < length)
+            {
+                std::uint32_t value = static_cast<std::uint32_t>(data[i]) << 16;
+                bool second = i + 1 < length;
+                if (second)
+                {
+                    value |= static_cast<std::uint32_t>(data[i + 1]) << 8;
+                }
+                out.push_back(alphabet[(value >> 18) & 63u]);
+                out.push_back(alphabet[(value >> 12) & 63u]);
+                if (second)
+                {
+                    out.push_back(alphabet[(value >> 6) & 63u]);
+                }
+            }
+            return out;
+        }
+
+        std::string base64url_encode_padded(const unsigned char* data, std::size_t length)
+        {
+            std::string out = base64url_encode_nopad(data, length);
+            while ((out.size() & 3u) != 0)
+            {
+                out.push_back('=');
+            }
+            return out;
+        }
+
+        int base64_any_value(char c)
+        {
+            if (c >= 'A' && c <= 'Z')
+            {
+                return c - 'A';
+            }
+            if (c >= 'a' && c <= 'z')
+            {
+                return c - 'a' + 26;
+            }
+            if (c >= '0' && c <= '9')
+            {
+                return c - '0' + 52;
+            }
+            if (c == '+' || c == '-')
+            {
+                return 62;
+            }
+            if (c == '/' || c == '_')
+            {
+                return 63;
+            }
+            return -1;
+        }
+
+        bool base64_decode_any(const std::string& text, std::string& out)
+        {
+            out.clear();
+            out.reserve(text.size() * 3 / 4);
+            std::uint32_t buffer = 0;
+            int bits = 0;
+            for (char c : text)
+            {
+                if (c == '=' || c == '\r' || c == '\n' || c == ' ' || c == '\t')
+                {
+                    continue;
+                }
+                int value = base64_any_value(c);
+                if (value < 0)
+                {
+                    return false;
+                }
+                buffer = (buffer << 6) | static_cast<std::uint32_t>(value);
+                bits += 6;
+                if (bits >= 8)
+                {
+                    bits -= 8;
+                    out.push_back(static_cast<char>((buffer >> bits) & 0xFF));
+                }
+            }
+            return true;
+        }
+
+        std::array<unsigned char, 32> sha256_digest(const unsigned char* data, std::size_t length)
+        {
+            static const std::uint32_t k[64] = {
+                0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u,
+                0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+                0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+                0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+                0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u, 0x1e376c08u,
+                0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+                0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+            };
+            auto rotr = [](std::uint32_t value, unsigned bits) { return (value >> bits) | (value << (32 - bits)); };
+            std::uint32_t h[8] = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u };
+            auto process_block = [&](const unsigned char* block) {
+                std::uint32_t w[64] = {};
+                for (int i = 0; i < 16; ++i)
+                {
+                    const unsigned char* p = block + i * 4;
+                    w[i] = (static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16)
+                        | (static_cast<std::uint32_t>(p[2]) << 8) | static_cast<std::uint32_t>(p[3]);
+                }
+                for (int i = 16; i < 64; ++i)
+                {
+                    std::uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+                    std::uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+                    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+                }
+                std::uint32_t a = h[0];
+                std::uint32_t b = h[1];
+                std::uint32_t c = h[2];
+                std::uint32_t d = h[3];
+                std::uint32_t e = h[4];
+                std::uint32_t f = h[5];
+                std::uint32_t g = h[6];
+                std::uint32_t hh = h[7];
+                for (int i = 0; i < 64; ++i)
+                {
+                    std::uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+                    std::uint32_t ch = (e & f) ^ ((~e) & g);
+                    std::uint32_t temp1 = hh + s1 + ch + k[i] + w[i];
+                    std::uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+                    std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+                    std::uint32_t temp2 = s0 + maj;
+                    hh = g;
+                    g = f;
+                    f = e;
+                    e = d + temp1;
+                    d = c;
+                    c = b;
+                    b = a;
+                    a = temp1 + temp2;
+                }
+                h[0] += a;
+                h[1] += b;
+                h[2] += c;
+                h[3] += d;
+                h[4] += e;
+                h[5] += f;
+                h[6] += g;
+                h[7] += hh;
+            };
+            std::size_t offset = 0;
+            while (length - offset >= 64)
+            {
+                process_block(data + offset);
+                offset += 64;
+            }
+            unsigned char tail[128] = {};
+            const std::size_t remaining = length - offset;
+            if (remaining > 0)
+            {
+                std::memcpy(tail, data + offset, remaining);
+            }
+            tail[remaining] = 0x80;
+            const std::size_t tail_size = remaining < 56 ? 64 : 128;
+            const std::uint64_t bits = static_cast<std::uint64_t>(length) * 8u;
+            for (int i = 0; i < 8; ++i)
+            {
+                tail[tail_size - 1 - static_cast<std::size_t>(i)] = static_cast<unsigned char>((bits >> (i * 8)) & 0xFF);
+            }
+            process_block(tail);
+            if (tail_size == 128)
+            {
+                process_block(tail + 64);
+            }
+            std::array<unsigned char, 32> digest{};
+            for (int i = 0; i < 8; ++i)
+            {
+                digest[i * 4] = static_cast<unsigned char>((h[i] >> 24) & 0xFF);
+                digest[i * 4 + 1] = static_cast<unsigned char>((h[i] >> 16) & 0xFF);
+                digest[i * 4 + 2] = static_cast<unsigned char>((h[i] >> 8) & 0xFF);
+                digest[i * 4 + 3] = static_cast<unsigned char>(h[i] & 0xFF);
+            }
+            return digest;
+        }
+
+        std::string trim_ascii(const std::string& value)
+        {
+            std::size_t start = 0;
+            while (start < value.size() && (value[start] == ' ' || value[start] == '\t' || value[start] == '\r' || value[start] == '\n'))
+            {
+                ++start;
+            }
+            std::size_t end = value.size();
+            while (end > start && (value[end - 1] == ' ' || value[end - 1] == '\t' || value[end - 1] == '\r' || value[end - 1] == '\n'))
+            {
+                --end;
+            }
+            return value.substr(start, end - start);
+        }
+
+        void secure_zero_memory(void* data, std::size_t length)
+        {
+            if (data == nullptr || length == 0)
+            {
+                return;
+            }
+            volatile unsigned char* bytes = static_cast<volatile unsigned char*>(data);
+            for (std::size_t i = 0; i < length; ++i)
+            {
+                bytes[i] = 0;
+            }
+        }
+
+        void secure_zero_string(std::string& value)
+        {
+            if (!value.empty())
+            {
+                secure_zero_memory(&value[0], value.size());
+            }
+            value.clear();
+        }
+
+        struct SecretWipe
+        {
+            std::string* values[6] = {};
+
+            ~SecretWipe()
+            {
+                for (std::string* value : values)
+                {
+                    if (value != nullptr)
+                    {
+                        secure_zero_string(*value);
+                    }
+                }
+            }
+        };
+
+        struct SecureVectorWipe
+        {
+            std::vector<unsigned char>& data;
+
+            ~SecureVectorWipe()
+            {
+                if (!data.empty())
+                {
+                    secure_zero_memory(data.data(), data.size());
+                }
+            }
+        };
+
+        bool creds_marker_line(const std::string& line, const std::string& marker)
+        {
+            return line.size() >= marker.size() + 10 && line.compare(0, 5, "-----") == 0 && line.compare(line.size() - 5, 5, "-----") == 0
+                && line.find(marker) != std::string::npos;
+        }
+
+        bool extract_creds_block(const std::string& text, const std::string& begin_marker, const std::string& end_marker, std::string& out)
+        {
+            out.clear();
+            std::size_t offset = 0;
+            bool in_block = false;
+            while (offset <= text.size())
+            {
+                std::size_t line_end = text.find('\n', offset);
+                std::string line = text.substr(offset, line_end == std::string::npos ? std::string::npos : line_end - offset);
+                line = trim_ascii(line);
+                if (!in_block)
+                {
+                    if (creds_marker_line(line, begin_marker))
+                    {
+                        in_block = true;
+                    }
+                }
+                else if (creds_marker_line(line, end_marker))
+                {
+                    return !out.empty();
+                }
+                else if (!line.empty())
+                {
+                    for (char c : line)
+                    {
+                        if (c != ' ' && c != '\t' && c != '\r')
+                        {
+                            out.push_back(c);
+                        }
+                    }
+                }
+                if (line_end == std::string::npos)
+                {
+                    break;
+                }
+                offset = line_end + 1;
+            }
+            out.clear();
+            return false;
+        }
+
+        bool parse_nats_creds(const std::string& creds, std::string& jwt_out, std::string& seed_out)
+        {
+            return extract_creds_block(creds, "BEGIN NATS USER JWT", "END NATS USER JWT", jwt_out)
+                && extract_creds_block(creds, "BEGIN USER NKEY SEED", "END USER NKEY SEED", seed_out);
+        }
+
+        bool nkeys_decode_seed(const std::string& text, std::array<unsigned char, 32>& seed, std::string& public_key)
+        {
+            std::vector<unsigned char> raw;
+            if (!nkeys_base32_decode(text, raw) || raw.size() != 36)
+            {
+                return false;
+            }
+            SecureVectorWipe raw_wipe{ raw };
+            std::uint16_t expected = static_cast<std::uint16_t>(raw[34]) | (static_cast<std::uint16_t>(raw[35]) << 8);
+            if (nkeys_crc16(raw.data(), 34) != expected)
+            {
+                return false;
+            }
+            if ((raw[0] & 0xF8) != k_nkey_seed_prefix || (raw[1] & 0x07) != 0)
+            {
+                return false;
+            }
+            unsigned char prefix = static_cast<unsigned char>(((raw[0] & 0x07) << 5) | ((raw[1] & 0xF8) >> 3));
+            if (prefix != k_nkey_user_prefix || raw[0] != (k_nkey_seed_prefix | (prefix >> 5)))
+            {
+                return false;
+            }
+            std::copy(raw.begin() + 2, raw.begin() + 34, seed.begin());
+            std::array<unsigned char, 32> derived{};
+            if (!ed25519_public_from_seed(seed, derived))
+            {
+                return false;
+            }
+            public_key = nkeys_encode_public(k_nkey_user_prefix, derived);
+            return true;
+        }
+
+        bool ed25519_available()
+        {
+            return SELENITE_ENABLE_SODIUM || SELENITE_ENABLE_TLS;
         }
 
         template<typename T> void push_state_userdata(lua_State* L, const std::shared_ptr<T>& state, const char* metatable, bool weak = true)
@@ -865,6 +1463,8 @@ namespace selenite
             int on_message_ref = LUA_NOREF;
             int self_ref = LUA_NOREF;
             bool active = true;
+            bool jetstream = false;
+            std::string kv_prefix;
             std::weak_ptr<NatsClientState> client;
         };
 
@@ -985,6 +1585,18 @@ namespace selenite
             void release_refs(lua_State* L) override;
         };
 
+        struct NatsObjectState : AuxHandle, std::enable_shared_from_this<NatsObjectState>
+        {
+            std::weak_ptr<NatsClientState> client;
+            std::string bucket;
+            std::string stream;
+            long timeout_ms = k_nats_default_request_timeout_ms;
+            std::size_t chunk_size = 128 * 1024;
+
+            void stop_transport() override;
+            void release_refs(lua_State* L) override;
+        };
+
         struct NatsJsMessage
         {
             std::string subject;
@@ -1041,6 +1653,119 @@ namespace selenite
             std::shared_ptr<NatsKvOp> op;
         };
 
+        struct NatsConsumeOp : std::enable_shared_from_this<NatsConsumeOp>, EventTargetBase
+        {
+            std::shared_ptr<NatsClientState> client;
+            std::shared_ptr<Runtime> runtime;
+            std::string stream;
+            std::string consumer;
+            std::string queue;
+            std::string deliver_subject;
+            long timeout_ms = k_nats_default_request_timeout_ms;
+            bool create_consumer = false;
+            json config;
+            int on_message_ref = LUA_NOREF;
+            int self_ref = LUA_NOREF;
+            int resume_ref = LUA_NOREF;
+            std::shared_ptr<NatsRequest> request;
+            std::atomic<bool> finished{ false };
+
+            void start();
+            void on_request(const NatsCompletion& completion);
+            void finish(bool ok, const std::string& subject, const std::string& code, const std::string& message);
+            void release(lua_State* L);
+            bool dispatch_event(Runtime& runtime, const std::shared_ptr<EventTargetBase>& self, EventPayload& payload, lua_State* L) override;
+        };
+
+        struct NatsConsumeOpBox
+        {
+            std::shared_ptr<NatsConsumeOp> op;
+        };
+
+        struct NatsObjectOp : std::enable_shared_from_this<NatsObjectOp>, EventTargetBase
+        {
+            enum class kind
+            {
+                create,
+                put,
+                get,
+                info,
+                delete_object,
+                list
+            };
+
+            enum class stage
+            {
+                none,
+                create,
+                put_chunk,
+                put_meta,
+                meta_get_info,
+                meta_get_get,
+                meta_get_delete,
+                delete_meta,
+                delete_purge,
+                get_consumer,
+                get_pull,
+                list_consumer,
+                list_pull
+            };
+
+            std::shared_ptr<NatsClientState> client;
+            std::shared_ptr<Runtime> runtime;
+            kind type = kind::info;
+            stage current = stage::none;
+            std::string bucket;
+            std::string stream;
+            std::string name;
+            std::string meta_subject;
+            std::string chunk_subject;
+            std::string nuid;
+            std::string value;
+            std::string consumer;
+            long timeout_ms = k_nats_default_request_timeout_ms;
+            std::size_t chunk_size = 128 * 1024;
+            bool show_deleted = false;
+            json config;
+            json meta;
+            std::size_t chunk_index = 0;
+            std::size_t chunks_total = 0;
+            std::size_t remaining_chunks = 0;
+            std::size_t pull_batch = 0;
+            std::size_t expected_size = 0;
+            std::string expected_digest;
+            std::shared_ptr<NatsRequest> request;
+            std::shared_ptr<NatsPull> pull;
+            int self_ref = LUA_NOREF;
+            int resume_ref = LUA_NOREF;
+            std::atomic<bool> finished{ false };
+
+            void start();
+            void send_request(
+                const std::string& subject, const std::string& payload, const std::string& headers,
+                std::function<void(const NatsCompletion&)> callback);
+            void check_completion(const NatsCompletion& completion, bool& ok, std::string& code, std::string& message);
+            void begin_meta_fetch(stage next_stage);
+            void handle_meta_response(const NatsCompletion& completion);
+            void cleanup_consumer();
+            void send_next_chunk();
+            void send_put_meta();
+            void send_get_consumer();
+            void start_get_pull();
+            void on_get_pull(const std::vector<NatsPull::Message>& result, bool has_error, const std::string& code, const std::string& message);
+            void send_list_consumer();
+            void finish(
+                kind result_type, bool ok, const std::string& value, const std::string& info_json, const std::string& code,
+                const std::string& message);
+            void release(lua_State* L);
+            bool dispatch_event(Runtime& runtime, const std::shared_ptr<EventTargetBase>& self, EventPayload& payload, lua_State* L) override;
+        };
+
+        struct NatsObjectOpBox
+        {
+            std::shared_ptr<NatsObjectOp> op;
+        };
+
         struct NatsClientState : AuxHandle, std::enable_shared_from_this<NatsClientState>
         {
             explicit NatsClientState(asio::io_context& io)
@@ -1064,6 +1789,12 @@ namespace selenite
             bool has_pass = false;
             std::string token;
             bool has_token = false;
+            std::array<unsigned char, 32> auth_seed{};
+            bool has_auth_seed = false;
+            std::string auth_public_key;
+            std::string auth_jwt;
+            bool has_auth_jwt = false;
+            std::string info_nonce;
             std::string inbox_prefix = "_INBOX";
             long connect_timeout_ms = k_nats_default_connect_timeout_ms;
             bool reconnect_enabled = true;
@@ -1177,6 +1908,7 @@ namespace selenite
 
             void stop_transport() override;
             void release_refs(lua_State* L) override;
+            void clear_secrets();
             bool dispatch_event(Runtime& runtime, const std::shared_ptr<AuxHandle>& self, EventPayload& payload, lua_State* L) override;
             ~NatsClientState() override;
         };
@@ -1195,17 +1927,27 @@ namespace selenite
                 return;
             }
             int nargs = 1 + (push_args ? push_args(L) : 0);
-            if (lua_pcall(L, nargs, 0, 0) != 0)
-            {
-                const char* message = lua_tolstring(L, -1, nullptr);
-                report_callback_error(L, "nats callback", message);
-                lua_pop(L, 1);
-            }
+            pcall_callback(L, nargs, 0, "nats callback");
             lua_settop(L, top);
         }
 
+        struct NatsAuxGuard
+        {
+            std::weak_ptr<Runtime> runtime;
+            std::uint64_t id = 0;
+
+            ~NatsAuxGuard()
+            {
+                if (auto rt = runtime.lock())
+                {
+                    rt->remove_aux_handle(id);
+                }
+            }
+        };
+
         void dispatch_request_completion(lua_State* L, const std::shared_ptr<NatsRequest>& request)
         {
+            NatsAuxGuard aux_guard{ request->runtime, request->id };
             auto cleanup = [&]() {
                 unref_ref(L, request->on_response_ref);
                 unref_ref(L, request->on_error_ref);
@@ -1251,12 +1993,7 @@ namespace selenite
                     int top = lua_gettop(L);
                     lua_rawgeti(L, LUA_REGISTRYINDEX, request->on_response_ref);
                     push_nats_response(L, completion);
-                    if (lua_pcall(L, 1, 0, 0) != 0)
-                    {
-                        const char* message = lua_tolstring(L, -1, nullptr);
-                        report_callback_error(L, "nats request response", message);
-                        lua_pop(L, 1);
-                    }
+                    pcall_callback(L, 1, 0, "nats request response");
                     lua_settop(L, top);
                 }
                 cleanup();
@@ -1268,12 +2005,7 @@ namespace selenite
                 int top = lua_gettop(L);
                 lua_rawgeti(L, LUA_REGISTRYINDEX, request->on_error_ref);
                 push_nats_error(L, completion.error_code, completion.error_message, request->id);
-                if (lua_pcall(L, 1, 0, 0) != 0)
-                {
-                    const char* message = lua_tolstring(L, -1, nullptr);
-                    report_callback_error(L, "nats request error", message);
-                    lua_pop(L, 1);
-                }
+                pcall_callback(L, 1, 0, "nats request error");
                 lua_settop(L, top);
             }
             else if (request->on_response_ref != LUA_NOREF && request->on_response_ref != LUA_REFNIL)
@@ -1282,12 +2014,7 @@ namespace selenite
                 lua_rawgeti(L, LUA_REGISTRYINDEX, request->on_response_ref);
                 lua_pushnil(L);
                 push_nats_error(L, completion.error_code, completion.error_message, request->id);
-                if (lua_pcall(L, 2, 0, 0) != 0)
-                {
-                    const char* message = lua_tolstring(L, -1, nullptr);
-                    report_callback_error(L, "nats request", message);
-                    lua_pop(L, 1);
-                }
+                pcall_callback(L, 2, 0, "nats request");
                 lua_settop(L, top);
             }
             cleanup();
@@ -1307,6 +2034,7 @@ namespace selenite
 
         void dispatch_pull_completion(lua_State* L, const std::shared_ptr<NatsPull>& pull)
         {
+            NatsAuxGuard aux_guard{ pull->runtime, pull->id };
             if (pull->closed.load())
             {
                 return;
@@ -1318,7 +2046,8 @@ namespace selenite
             std::function<void(const std::vector<NatsPull::Message>&, bool, const std::string&, const std::string&)> native;
             {
                 std::lock_guard<std::mutex> lock(pull->mutex);
-                messages = pull->messages;
+                messages = std::move(pull->messages);
+                pull->messages.clear();
                 has_error = pull->has_error;
                 error_code = pull->error_code;
                 error_message = pull->error_message;
@@ -1341,12 +2070,7 @@ namespace selenite
             {
                 lua_pushnil(L);
                 push_nats_error(L, error_code, error_message, pull->id);
-                if (lua_pcall(L, 2, 0, 0) != 0)
-                {
-                    const char* message = lua_tolstring(L, -1, nullptr);
-                    report_callback_error(L, "nats pull", message);
-                    lua_pop(L, 1);
-                }
+                pcall_callback(L, 2, 0, "nats pull");
             }
             else
             {
@@ -1364,12 +2088,7 @@ namespace selenite
                     push_js_message_userdata(L, message);
                     lua_rawseti(L, table, position++);
                 }
-                if (lua_pcall(L, 1, 0, 0) != 0)
-                {
-                    const char* message = lua_tolstring(L, -1, nullptr);
-                    report_callback_error(L, "nats pull response", message);
-                    lua_pop(L, 1);
-                }
+                pcall_callback(L, 1, 0, "nats pull response");
             }
             lua_settop(L, top);
             unref_ref(L, pull->on_done_ref);
@@ -1468,6 +2187,7 @@ namespace selenite
 
         void dispatch_flush_completion(lua_State* L, const std::shared_ptr<NatsFlush>& flush)
         {
+            NatsAuxGuard aux_guard{ flush->runtime, flush->id };
             if (flush->closed.load())
             {
                 return;
@@ -1494,12 +2214,7 @@ namespace selenite
                     int top = lua_gettop(L);
                     lua_rawgeti(L, LUA_REGISTRYINDEX, flush->on_response_ref);
                     lua_pushboolean(L, 1);
-                    if (lua_pcall(L, 1, 0, 0) != 0)
-                    {
-                        const char* message = lua_tolstring(L, -1, nullptr);
-                        report_callback_error(L, "nats flush response", message);
-                        lua_pop(L, 1);
-                    }
+                    pcall_callback(L, 1, 0, "nats flush response");
                     lua_settop(L, top);
                 }
                 cleanup();
@@ -1511,12 +2226,7 @@ namespace selenite
                 int top = lua_gettop(L);
                 lua_rawgeti(L, LUA_REGISTRYINDEX, flush->on_error_ref);
                 push_nats_error(L, completion.error_code, completion.error_message, flush->id);
-                if (lua_pcall(L, 1, 0, 0) != 0)
-                {
-                    const char* message = lua_tolstring(L, -1, nullptr);
-                    report_callback_error(L, "nats flush error", message);
-                    lua_pop(L, 1);
-                }
+                pcall_callback(L, 1, 0, "nats flush error");
                 lua_settop(L, top);
             }
             else if (flush->on_response_ref != LUA_NOREF && flush->on_response_ref != LUA_REFNIL)
@@ -1525,12 +2235,7 @@ namespace selenite
                 lua_rawgeti(L, LUA_REGISTRYINDEX, flush->on_response_ref);
                 lua_pushnil(L);
                 push_nats_error(L, completion.error_code, completion.error_message, flush->id);
-                if (lua_pcall(L, 2, 0, 0) != 0)
-                {
-                    const char* message = lua_tolstring(L, -1, nullptr);
-                    report_callback_error(L, "nats flush", message);
-                    lua_pop(L, 1);
-                }
+                pcall_callback(L, 2, 0, "nats flush");
                 lua_settop(L, top);
             }
             cleanup();
@@ -1762,6 +2467,15 @@ namespace selenite
             unref_self_reference(L, self_ref);
         }
 
+        void NatsObjectState::stop_transport()
+        {
+        }
+
+        void NatsObjectState::release_refs(lua_State* L)
+        {
+            unref_self_reference(L, self_ref);
+        }
+
         bool NatsClientState::dispatch_event(Runtime& runtime, const std::shared_ptr<AuxHandle>& self, EventPayload& payload, lua_State* L)
         {
             if (closed.load())
@@ -1783,12 +2497,7 @@ namespace selenite
                     return true;
                 }
                 push_nats_error(L, event->code, event->message, client->id);
-                if (lua_pcall(L, 2, 0, 0) != 0)
-                {
-                    const char* text = lua_tolstring(L, -1, nullptr);
-                    report_callback_error(L, "nats error callback", text);
-                    lua_pop(L, 1);
-                }
+                pcall_callback(L, 2, 0, "nats error callback");
                 lua_settop(L, top);
                 return true;
             }
@@ -2156,6 +2865,7 @@ namespace selenite
             link_status.store(2);
             close_socket();
             fail_all_requests("connection_closed", "client closed");
+            clear_secrets();
         }
 
         void NatsClientState::stop_transport()
@@ -2185,10 +2895,25 @@ namespace selenite
             unref_ref(L, on_error_ref);
         }
 
+        void NatsClientState::clear_secrets()
+        {
+            has_auth_seed = false;
+            secure_zero_memory(auth_seed.data(), auth_seed.size());
+            auth_seed.fill(0);
+            auth_public_key.clear();
+            has_auth_jwt = false;
+            secure_zero_string(auth_jwt);
+            has_pass = false;
+            secure_zero_string(pass);
+            has_token = false;
+            secure_zero_string(token);
+        }
+
         NatsClientState::~NatsClientState()
         {
             io_closed.store(true);
             close_socket();
+            clear_secrets();
         }
 
         void NatsClientState::cancel_request(const std::shared_ptr<NatsRequest>& request)
@@ -2439,6 +3164,14 @@ namespace selenite
                     {
                         max_payload = info["max_payload"].get<std::size_t>();
                     }
+                    if (info.contains("nonce") && info["nonce"].is_string())
+                    {
+                        info_nonce = info["nonce"].get<std::string>();
+                    }
+                    else
+                    {
+                        info_nonce.clear();
+                    }
                 }
             }
             catch (const std::exception&)
@@ -2463,7 +3196,35 @@ namespace selenite
             {
                 options["name"] = name;
             }
-            if (has_token)
+            if (has_auth_jwt)
+            {
+                options["jwt"] = auth_jwt;
+                if (!info_nonce.empty() && has_auth_seed)
+                {
+                    std::array<unsigned char, 64> signature{};
+                    if (!ed25519_sign(auth_seed, info_nonce, signature))
+                    {
+                        terminate("internal", "could not sign server nonce", false);
+                        return;
+                    }
+                    options["sig"] = base64url_encode_nopad(signature.data(), signature.size());
+                }
+            }
+            else if (has_auth_seed)
+            {
+                options["nkey"] = auth_public_key;
+                if (!info_nonce.empty())
+                {
+                    std::array<unsigned char, 64> signature{};
+                    if (!ed25519_sign(auth_seed, info_nonce, signature))
+                    {
+                        terminate("internal", "could not sign server nonce", false);
+                        return;
+                    }
+                    options["sig"] = base64url_encode_nopad(signature.data(), signature.size());
+                }
+            }
+            else if (has_token)
             {
                 options["auth_token"] = token;
             }
@@ -2609,24 +3370,61 @@ namespace selenite
                 lua_settop(L, top);
                 return;
             }
-            push_string(L, subject);
-            push_string(L, payload);
-            if (reply.empty())
+            if (!sub->kv_prefix.empty())
             {
-                lua_pushnil(L);
+                std::string key = subject;
+                if (key.size() > sub->kv_prefix.size() && key.compare(0, sub->kv_prefix.size(), sub->kv_prefix) == 0)
+                {
+                    key = key.substr(sub->kv_prefix.size());
+                }
+                long long revision = std::strtoll(header_value(headers, "Nats-Sequence").c_str(), nullptr, 10);
+                std::string operation = header_value(headers, "KV-Operation");
+                if (operation.empty())
+                {
+                    operation = "PUT";
+                }
+                lua_createtable(L, 0, 4);
+                push_string(L, key);
+                lua_setfield(L, -2, "key");
+                push_string(L, payload);
+                lua_setfield(L, -2, "value");
+                lua_pushinteger(L, static_cast<lua_Integer>(revision));
+                lua_setfield(L, -2, "revision");
+                push_string(L, operation);
+                lua_setfield(L, -2, "operation");
+            }
+            else if (sub->jetstream)
+            {
+                auto message = std::make_shared<NatsJsMessage>();
+                message->subject = subject;
+                message->reply = reply;
+                message->payload = payload;
+                message->headers = headers;
+                message->client = sub->client;
+                push_js_message_userdata(L, message);
             }
             else
             {
-                push_string(L, reply);
+                lua_createtable(L, 0, 5);
+                push_string(L, subject);
+                lua_setfield(L, -2, "subject");
+                if (reply.empty())
+                {
+                    lua_pushnil(L);
+                }
+                else
+                {
+                    push_string(L, reply);
+                }
+                lua_setfield(L, -2, "reply");
+                push_string(L, payload);
+                lua_setfield(L, -2, "data");
+                push_header_table(L, headers);
+                lua_setfield(L, -2, "headers");
+                lua_pushinteger(L, static_cast<lua_Integer>(status));
+                lua_setfield(L, -2, "status");
             }
-            push_header_table(L, headers);
-            lua_pushinteger(L, static_cast<lua_Integer>(status));
-            if (lua_pcall(L, 6, 0, 0) != 0)
-            {
-                const char* message = lua_tolstring(L, -1, nullptr);
-                report_callback_error(L, "nats on_message", message);
-                lua_pop(L, 1);
-            }
+            pcall_callback(L, 2, 0, "nats on_message");
             lua_settop(L, top);
         }
 
@@ -2927,6 +3725,39 @@ namespace selenite
             return 1;
         }
 
+        std::shared_ptr<NatsSubscription> nats_subscribe_internal(
+            const std::shared_ptr<NatsClientState>& state, const std::shared_ptr<Runtime>& rt, const std::string& subject, const std::string& queue,
+            int on_message_ref, bool jetstream, const std::string& kv_prefix = std::string())
+        {
+            auto sub = std::make_shared<NatsSubscription>();
+            sub->id = rt->next_id.fetch_add(1);
+            sub->sid = state->next_sid.fetch_add(1);
+            sub->subject = subject;
+            sub->queue = queue;
+            sub->on_message_ref = on_message_ref;
+            sub->jetstream = jetstream;
+            sub->kv_prefix = kv_prefix;
+            sub->client = state;
+            sub->active = true;
+            state->subscriptions_by_sid[sub->sid] = sub;
+
+            std::string line = "SUB " + subject;
+            if (!queue.empty())
+            {
+                line += " " + queue;
+            }
+            line += " " + std::to_string(sub->sid) + "\r\n";
+            auto self = state;
+            std::uint64_t sid = sub->sid;
+            asio::post(rt->io, [self, sid, line = std::move(line)]() mutable {
+                NatsIoRoute route;
+                route.is_request = false;
+                self->routes[sid] = route;
+                self->queue_raw(std::make_shared<std::string>(std::move(line)));
+            });
+            return sub;
+        }
+
         int nats_client_subscribe(lua_State* L)
         {
             auto state = static_cast<StateBox<NatsClientState>*>(luaL_checkudata(L, 1, "selenite.nats.client"))->state;
@@ -2977,31 +3808,7 @@ namespace selenite
                 return 2;
             }
 
-            auto sub = std::make_shared<NatsSubscription>();
-            sub->id = rt->next_id.fetch_add(1);
-            sub->sid = state->next_sid.fetch_add(1);
-            sub->subject = subject;
-            sub->queue = queue;
-            sub->on_message_ref = on_message_ref;
-            sub->client = state;
-            sub->active = true;
-            state->subscriptions_by_sid[sub->sid] = sub;
-
-            std::string line = "SUB " + subject;
-            if (!queue.empty())
-            {
-                line += " " + queue;
-            }
-            line += " " + std::to_string(sub->sid) + "\r\n";
-            auto self = state;
-            std::uint64_t sid = sub->sid;
-            asio::post(rt->io, [self, sid, line = std::move(line)]() mutable {
-                NatsIoRoute route;
-                route.is_request = false;
-                self->routes[sid] = route;
-                self->queue_raw(std::make_shared<std::string>(std::move(line)));
-            });
-
+            auto sub = nats_subscribe_internal(state, rt, subject, queue, on_message_ref, false);
             push_subscription_userdata(L, sub);
             return 1;
         }
@@ -3086,6 +3893,220 @@ namespace selenite
                 }
             });
             return request;
+        }
+
+        void NatsConsumeOp::start()
+        {
+            if (!client || client->closed.load() || client->io_closed.load())
+            {
+                finish(false, std::string(), "closed", "client is closed");
+                return;
+            }
+            if (!client->connected.load())
+            {
+                finish(false, std::string(), "not_connected", "client is not connected");
+                return;
+            }
+            if (!create_consumer && !deliver_subject.empty())
+            {
+                finish(true, deliver_subject, std::string(), std::string());
+                return;
+            }
+            std::string subject;
+            std::string payload;
+            if (create_consumer)
+            {
+                if (deliver_subject.empty())
+                {
+                    deliver_subject = client->inbox_prefix + "." + random_token();
+                    if (deliver_subject.size() <= client->inbox_prefix.size() + 1)
+                    {
+                        finish(false, std::string(), "internal", "could not generate a deliver subject");
+                        return;
+                    }
+                }
+                if (!valid_literal_subject(deliver_subject))
+                {
+                    finish(false, std::string(), "invalid_argument", "invalid deliver_subject");
+                    return;
+                }
+                config["deliver_subject"] = deliver_subject;
+                subject = "$JS.API.CONSUMER.CREATE." + stream + "." + consumer;
+                payload = config.dump();
+            }
+            else
+            {
+                if (!deliver_subject.empty() && !valid_literal_subject(deliver_subject))
+                {
+                    finish(false, std::string(), "invalid_argument", "invalid deliver_subject");
+                    return;
+                }
+                subject = "$JS.API.CONSUMER.INFO." + stream + "." + consumer;
+            }
+            request = nats_start_request(client, runtime, subject, payload, timeout_ms, std::string());
+            request->internal = true;
+            auto self = shared_from_this();
+            request->native_completion = [self](const NatsCompletion& completion) { self->on_request(completion); };
+        }
+
+        void NatsConsumeOp::on_request(const NatsCompletion& completion)
+        {
+            if (completion.type != NatsCompletion::kind::response)
+            {
+                finish(false, std::string(), completion.error_code.empty() ? "connection_closed" : completion.error_code, completion.error_message);
+                return;
+            }
+            json parsed = json::parse(completion.payload, nullptr, false);
+            if (completion.status >= 300)
+            {
+                std::string message = "jetstream api status " + std::to_string(completion.status);
+                if (parsed.is_object())
+                {
+                    auto error = parsed.find("error");
+                    if (error != parsed.end() && error->is_object())
+                    {
+                        auto description = error->find("description");
+                        if (description != error->end() && description->is_string())
+                        {
+                            message = description->get<std::string>();
+                        }
+                    }
+                }
+                finish(false, std::string(), "api_error", message);
+                return;
+            }
+            if (parsed.is_discarded() || !parsed.is_object())
+            {
+                finish(false, std::string(), "invalid_response", "jetstream response is not valid json");
+                return;
+            }
+            auto error = parsed.find("error");
+            if (error != parsed.end() && !error->is_null())
+            {
+                std::string message = "jetstream api error";
+                if (error->is_object())
+                {
+                    auto description = error->find("description");
+                    if (description != error->end() && description->is_string())
+                    {
+                        message = description->get<std::string>();
+                    }
+                }
+                finish(false, std::string(), "api_error", message);
+                return;
+            }
+            std::string subject;
+            if (create_consumer)
+            {
+                auto config_it = parsed.find("config");
+                if (config_it != parsed.end() && config_it->is_object())
+                {
+                    auto deliver = config_it->find("deliver_subject");
+                    if (deliver != config_it->end() && deliver->is_string())
+                    {
+                        subject = deliver->get<std::string>();
+                    }
+                }
+                if (subject.empty())
+                {
+                    subject = deliver_subject;
+                }
+            }
+            else
+            {
+                auto config_it = parsed.find("config");
+                if (config_it != parsed.end() && config_it->is_object())
+                {
+                    auto deliver = config_it->find("deliver_subject");
+                    if (deliver != config_it->end() && deliver->is_string())
+                    {
+                        subject = deliver->get<std::string>();
+                    }
+                }
+            }
+            if (subject.empty() || !valid_literal_subject(subject))
+            {
+                finish(false, std::string(), "invalid_argument", "consumer has no deliver_subject");
+                return;
+            }
+            finish(true, subject, std::string(), std::string());
+        }
+
+        void NatsConsumeOp::finish(bool ok, const std::string& subject, const std::string& code, const std::string& message)
+        {
+            if (finished.exchange(true))
+            {
+                return;
+            }
+            std::shared_ptr<Runtime> rt = runtime;
+            if (!rt || rt->closed.load())
+            {
+                return;
+            }
+            NatsConsumeResultEvent event;
+            event.target = make_event_target(*this);
+            event.ok = ok;
+            event.deliver_subject = subject;
+            event.error_code = code;
+            event.error_message = message;
+            rt->post_event(make_stabilized_event(std::move(event)));
+        }
+
+        void NatsConsumeOp::release(lua_State* L)
+        {
+            finished.store(true);
+            if (runtime)
+            {
+                if (auto self = weak_from_this().lock())
+                {
+                    runtime->retire_event_target(self);
+                }
+            }
+            else
+            {
+                closed.store(true);
+            }
+            unref_ref(L, resume_ref);
+            unref_ref(L, on_message_ref);
+            unref_self_reference(L, self_ref);
+        }
+
+        bool NatsConsumeOp::dispatch_event(Runtime& runtime, const std::shared_ptr<EventTargetBase>& self, EventPayload& payload, lua_State* L)
+        {
+            auto* event = std::get_if<NatsConsumeResultEvent>(&payload);
+            if (!event)
+            {
+                return false;
+            }
+            std::shared_ptr<NatsConsumeOp> op = std::static_pointer_cast<NatsConsumeOp>(self);
+            int resume = op->resume_ref;
+            op->resume_ref = LUA_NOREF;
+            if (resume != LUA_NOREF && resume != LUA_REFNIL)
+            {
+                int top = lua_gettop(L);
+                lua_rawgeti(L, LUA_REGISTRYINDEX, resume);
+                if (event->ok)
+                {
+                    auto sub = nats_subscribe_internal(op->client, op->runtime, event->deliver_subject, op->queue, op->on_message_ref, true);
+                    op->on_message_ref = LUA_NOREF;
+                    push_subscription_userdata(L, sub);
+                }
+                else
+                {
+                    lua_pushnil(L);
+                    push_nats_error(L, event->error_code, event->error_message, 0);
+                }
+                pcall_callback(L, event->ok ? 1 : 2, 0, "nats consume");
+                lua_settop(L, top);
+                luaL_unref(L, LUA_REGISTRYINDEX, resume);
+            }
+            unref_ref(L, op->on_message_ref);
+            unref_self_reference(L, op->self_ref);
+            if (auto rt = op->runtime)
+            {
+                rt->retire_event_target(op);
+            }
+            return true;
         }
 
         bool nats_publish_raw(const std::shared_ptr<NatsClientState>& state, const std::string& subject, const std::string& payload)
@@ -3237,6 +4258,8 @@ namespace selenite
 
         int js_handle_new(lua_State* L);
         int kv_handle_new(lua_State* L);
+        int object_handle_new(lua_State* L);
+        bool valid_bucket_name(const std::string& bucket);
 
         int nats_client_index(lua_State* L)
         {
@@ -3267,6 +4290,10 @@ namespace selenite
                 else if (std::strcmp(key, "kv") == 0)
                 {
                     fn = &kv_handle_new;
+                }
+                else if (std::strcmp(key, "object_store") == 0)
+                {
+                    fn = &object_handle_new;
                 }
                 else if (std::strcmp(key, "close") == 0)
                 {
@@ -3618,7 +4645,7 @@ namespace selenite
                 return 2;
             }
             auto name = config.find("name");
-            if (name == config.end() || !name->is_string() || name->get<std::string>().empty())
+            if (name == config.end() || !name->is_string() || !valid_literal_token(name->get<std::string>()))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
@@ -3634,7 +4661,7 @@ namespace selenite
             std::size_t length = 0;
             const char* value = luaL_checklstring(L, 2, &length);
             std::string name(value, length);
-            if (name.empty() || !valid_subject_token(name))
+            if (!valid_literal_token(name))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
@@ -3649,7 +4676,7 @@ namespace selenite
             std::size_t length = 0;
             const char* value = luaL_checklstring(L, 2, &length);
             std::string name(value, length);
-            if (name.empty() || !valid_subject_token(name))
+            if (!valid_literal_token(name))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
@@ -3681,7 +4708,7 @@ namespace selenite
                 return 2;
             }
             auto name = config.find("name");
-            if (name == config.end() || !name->is_string() || name->get<std::string>().empty())
+            if (name == config.end() || !name->is_string() || !valid_literal_token(name->get<std::string>()))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
@@ -3703,7 +4730,7 @@ namespace selenite
             std::size_t stream_len = 0;
             const char* stream_value = luaL_checklstring(L, 2, &stream_len);
             std::string stream(stream_value, stream_len);
-            if (stream.empty() || !valid_subject_token(stream))
+            if (!valid_literal_token(stream))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
@@ -3718,7 +4745,7 @@ namespace selenite
             std::size_t name_len = 0;
             const char* name_value = luaL_checklstring(L, 2, &name_len);
             std::string name(name_value, name_len);
-            if (name.empty() || !valid_subject_token(name))
+            if (!valid_literal_token(name))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
@@ -3762,7 +4789,7 @@ namespace selenite
             std::size_t stream_len = 0;
             const char* stream_value = luaL_checklstring(L, 2, &stream_len);
             std::string stream(stream_value, stream_len);
-            if (stream.empty() || !valid_subject_token(stream) || !lua_istable(L, 3))
+            if (!valid_literal_token(stream) || !lua_istable(L, 3))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
@@ -3792,7 +4819,7 @@ namespace selenite
             std::string subject = "$JS.API.CONSUMER.CREATE." + stream;
             if (!name.empty())
             {
-                if (!valid_subject_token(name))
+                if (!valid_literal_token(name))
                 {
                     lua_pushnil(L);
                     lua_pushstring(L, "invalid_argument");
@@ -3812,7 +4839,7 @@ namespace selenite
             std::size_t name_len = 0;
             const char* name_value = luaL_checklstring(L, 3, &name_len);
             std::string name(name_value, name_len);
-            if (stream.empty() || name.empty() || !valid_subject_token(stream) || !valid_subject_token(name))
+            if (!valid_literal_token(stream) || !valid_literal_token(name))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
@@ -3830,13 +4857,176 @@ namespace selenite
             std::size_t name_len = 0;
             const char* name_value = luaL_checklstring(L, 3, &name_len);
             std::string name(name_value, name_len);
-            if (stream.empty() || name.empty() || !valid_subject_token(stream) || !valid_subject_token(name))
+            if (!valid_literal_token(stream) || !valid_literal_token(name))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
                 return 2;
             }
             return js_queue_request(L, js, "$JS.API.CONSUMER.DELETE." + stream + "." + name, std::string(), js->timeout_ms, 1, std::string());
+        }
+
+        int js_consumer_list(lua_State* L)
+        {
+            auto js = check_js(L, 1);
+            std::size_t stream_len = 0;
+            const char* stream_value = luaL_checklstring(L, 2, &stream_len);
+            std::string stream(stream_value, stream_len);
+            if (!valid_literal_token(stream))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            return js_queue_request(L, js, "$JS.API.CONSUMER.LIST." + stream, "{}", js->timeout_ms, 1, std::string());
+        }
+
+        int js_stream_get_message(lua_State* L)
+        {
+            auto js = check_js(L, 1);
+            std::size_t stream_len = 0;
+            const char* stream_value = luaL_checklstring(L, 2, &stream_len);
+            std::string stream(stream_value, stream_len);
+            if (!valid_literal_token(stream))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            json payload = json::object();
+            if (lua_type(L, 3) == LUA_TNUMBER)
+            {
+                payload["seq"] = static_cast<long long>(lua_tointeger(L, 3));
+            }
+            else if (lua_istable(L, 3))
+            {
+                if (!read_table_json(L, 3, payload) || !payload.is_object())
+                {
+                    lua_pushnil(L);
+                    lua_pushstring(L, "invalid_argument");
+                    return 2;
+                }
+            }
+            else
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            if (payload.empty())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            long timeout_ms = js->timeout_ms;
+            if (lua_istable(L, 4))
+            {
+                timeout_ms = table_integer(L, 4, "timeout_ms", js->timeout_ms);
+            }
+            return js_queue_request(L, js, "$JS.API.STREAM.MSG.GET." + stream, payload.dump(), timeout_ms, 1, std::string());
+        }
+
+        int js_stream_delete_message(lua_State* L)
+        {
+            auto js = check_js(L, 1);
+            std::size_t stream_len = 0;
+            const char* stream_value = luaL_checklstring(L, 2, &stream_len);
+            std::string stream(stream_value, stream_len);
+            if (!valid_literal_token(stream) || lua_type(L, 3) != LUA_TNUMBER)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            long long seq = static_cast<long long>(lua_tointeger(L, 3));
+            if (seq < 0)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            json payload = json::object();
+            payload["seq"] = seq;
+            if (lua_istable(L, 4))
+            {
+                payload["no_erase"] = table_bool(L, 4, "no_erase", false);
+            }
+            return js_queue_request(L, js, "$JS.API.STREAM.MSG.DELETE." + stream, payload.dump(), js->timeout_ms, 1, std::string());
+        }
+
+        int js_durable(lua_State* L)
+        {
+            auto js = check_js(L, 1);
+            std::size_t stream_len = 0;
+            const char* stream_value = luaL_checklstring(L, 2, &stream_len);
+            std::string stream(stream_value, stream_len);
+            std::size_t name_len = 0;
+            const char* name_value = luaL_checklstring(L, 3, &name_len);
+            std::string name(name_value, name_len);
+            if (!valid_literal_token(stream) || !valid_literal_token(name))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            json config = json::object();
+            if (lua_istable(L, 4))
+            {
+                if (!read_table_json(L, 4, config) || !config.is_object())
+                {
+                    lua_pushnil(L);
+                    lua_pushstring(L, "invalid_argument");
+                    return 2;
+                }
+            }
+            config["durable_name"] = name;
+            config["name"] = name;
+            return js_queue_request(L, js, "$JS.API.CONSUMER.CREATE." + stream + "." + name, config.dump(), js->timeout_ms, 1, std::string());
+        }
+
+        int js_request(lua_State* L)
+        {
+            auto js = check_js(L, 1);
+            std::size_t subject_len = 0;
+            const char* subject_value = luaL_checklstring(L, 2, &subject_len);
+            std::string subject(subject_value, subject_len);
+            if (!valid_literal_subject(subject))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            std::string payload;
+            if (lua_type(L, 3) == LUA_TTABLE)
+            {
+                json value;
+                if (!read_table_json(L, 3, value))
+                {
+                    lua_pushnil(L);
+                    lua_pushstring(L, "invalid_argument");
+                    return 2;
+                }
+                payload = value.dump();
+            }
+            else if (lua_type(L, 3) == LUA_TSTRING)
+            {
+                std::size_t length = 0;
+                const char* value = lua_tolstring(L, 3, &length);
+                payload.assign(value != nullptr ? value : "", length);
+            }
+            else if (!lua_isnoneornil(L, 3))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            long timeout_ms = js->timeout_ms;
+            if (lua_istable(L, 4))
+            {
+                timeout_ms = table_integer(L, 4, "timeout_ms", js->timeout_ms);
+            }
+            return js_queue_request(L, js, subject, payload, timeout_ms, 1, std::string());
         }
 
         int js_pull_await_on_done(lua_State* L)
@@ -3891,6 +5081,18 @@ namespace selenite
             pull->inbox = client->inbox_prefix + "." + random_token();
             rt->add_aux_handle(pull);
             pull->batch = batch;
+            if (!valid_literal_token(stream) || !valid_literal_token(consumer))
+            {
+                if (rt->io.stopped())
+                {
+                    pull->settle_error("invalid_argument", "invalid stream or consumer");
+                }
+                else
+                {
+                    asio::post(rt->io, [pull]() { pull->settle_error("invalid_argument", "invalid stream or consumer"); });
+                }
+                return pull;
+            }
             if (client->closed.load() || !client->connected.load() || client->io_closed.load()
                 || pull->inbox.size() <= client->inbox_prefix.size() + 1)
             {
@@ -3953,6 +5155,686 @@ namespace selenite
                 }
             });
             return pull;
+        }
+
+        void NatsObjectOp::send_request(
+            const std::string& subject, const std::string& payload, const std::string& headers, std::function<void(const NatsCompletion&)> callback)
+        {
+            request = nats_start_request(client, runtime, subject, payload, timeout_ms, headers);
+            request->internal = true;
+            request->native_completion = std::move(callback);
+        }
+
+        void NatsObjectOp::check_completion(const NatsCompletion& completion, bool& ok, std::string& code, std::string& message)
+        {
+            ok = false;
+            if (completion.type != NatsCompletion::kind::response)
+            {
+                code = completion.error_code.empty() ? "connection_closed" : completion.error_code;
+                message = completion.error_message;
+                return;
+            }
+            if (completion.status >= 300)
+            {
+                code = "api_error";
+                message = "jetstream api status " + std::to_string(completion.status);
+                json parsed = json::parse(completion.payload, nullptr, false);
+                if (parsed.is_object())
+                {
+                    auto error = parsed.find("error");
+                    if (error != parsed.end() && error->is_object())
+                    {
+                        auto description = error->find("description");
+                        if (description != error->end() && description->is_string())
+                        {
+                            message = description->get<std::string>();
+                        }
+                    }
+                }
+                return;
+            }
+            if (!completion.payload.empty())
+            {
+                json parsed = json::parse(completion.payload, nullptr, false);
+                if (!parsed.is_discarded() && parsed.is_object())
+                {
+                    auto error = parsed.find("error");
+                    if (error != parsed.end() && !error->is_null())
+                    {
+                        code = "api_error";
+                        message = "jetstream api error";
+                        if (error->is_object())
+                        {
+                            auto description = error->find("description");
+                            if (description != error->end() && description->is_string())
+                            {
+                                message = description->get<std::string>();
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            ok = true;
+        }
+
+        void NatsObjectOp::start()
+        {
+            if (!client || client->closed.load() || client->io_closed.load())
+            {
+                finish(type, false, std::string(), std::string(), "closed", "client is closed");
+                return;
+            }
+            if (!client->connected.load())
+            {
+                finish(type, false, std::string(), std::string(), "not_connected", "client is not connected");
+                return;
+            }
+            if (type == kind::create)
+            {
+                auto self = shared_from_this();
+                send_request("$JS.API.STREAM.CREATE." + stream, config.dump(), std::string(), [self](const NatsCompletion& completion) {
+                    bool ok = false;
+                    std::string code;
+                    std::string message;
+                    self->check_completion(completion, ok, code, message);
+                    if (!ok)
+                    {
+                        self->finish(kind::create, false, std::string(), std::string(), code, message);
+                        return;
+                    }
+                    self->finish(kind::create, true, std::string(), completion.payload, std::string(), std::string());
+                });
+                return;
+            }
+            if (type == kind::put)
+            {
+                if (chunks_total == 0)
+                {
+                    send_put_meta();
+                }
+                else
+                {
+                    chunk_index = 0;
+                    send_next_chunk();
+                }
+                return;
+            }
+            if (type == kind::list)
+            {
+                send_list_consumer();
+                return;
+            }
+            begin_meta_fetch(type == kind::get ? stage::meta_get_get : (type == kind::delete_object ? stage::meta_get_delete : stage::meta_get_info));
+        }
+
+        void NatsObjectOp::begin_meta_fetch(stage next_stage)
+        {
+            current = next_stage;
+            json payload;
+            payload["last_by_subj"] = meta_subject;
+            auto self = shared_from_this();
+            send_request("$JS.API.STREAM.MSG.GET." + stream, payload.dump(), std::string(), [self](const NatsCompletion& completion) {
+                self->handle_meta_response(completion);
+            });
+        }
+
+        void NatsObjectOp::handle_meta_response(const NatsCompletion& completion)
+        {
+            if (completion.type != NatsCompletion::kind::response)
+            {
+                finish(
+                    type, false, std::string(), std::string(), completion.error_code.empty() ? "connection_closed" : completion.error_code,
+                    completion.error_message);
+                return;
+            }
+            if (completion.status == 404)
+            {
+                finish(type, false, std::string(), std::string(), "not_found", "object not found");
+                return;
+            }
+            if (completion.status >= 300)
+            {
+                finish(type, false, std::string(), std::string(), "api_error", "jetstream api status " + std::to_string(completion.status));
+                return;
+            }
+            json parsed = json::parse(completion.payload, nullptr, false);
+            if (parsed.is_discarded() || !parsed.is_object())
+            {
+                finish(type, false, std::string(), std::string(), "invalid_response", "object metadata response is not valid json");
+                return;
+            }
+            auto error = parsed.find("error");
+            if (error != parsed.end() && !error->is_null())
+            {
+                long long api_code = 0;
+                std::string description = "object not found";
+                if (error->is_object())
+                {
+                    auto code = error->find("code");
+                    if (code != error->end() && code->is_number())
+                    {
+                        api_code = code->get<long long>();
+                    }
+                    auto text = error->find("description");
+                    if (text != error->end() && text->is_string())
+                    {
+                        description = text->get<std::string>();
+                    }
+                }
+                if (api_code == 404 || api_code == 10037 || api_code == 10059 || description.find("not found") != std::string::npos)
+                {
+                    finish(type, false, std::string(), std::string(), "not_found", description);
+                }
+                else
+                {
+                    finish(type, false, std::string(), std::string(), "api_error", description);
+                }
+                return;
+            }
+            auto message = parsed.find("message");
+            if (message == parsed.end() || !message->is_object())
+            {
+                finish(type, false, std::string(), std::string(), "not_found", "object not found");
+                return;
+            }
+            std::string encoded_data;
+            auto data = message->find("data");
+            if (data != message->end() && data->is_string())
+            {
+                encoded_data = data->get<std::string>();
+            }
+            std::string metadata_text;
+            if (!base64_decode_any(encoded_data, metadata_text))
+            {
+                finish(type, false, std::string(), std::string(), "invalid_response", "object metadata is not valid base64");
+                return;
+            }
+            json parsed_meta = json::parse(metadata_text, nullptr, false);
+            if (parsed_meta.is_discarded() || !parsed_meta.is_object())
+            {
+                finish(type, false, std::string(), std::string(), "invalid_response", "object metadata is not valid json");
+                return;
+            }
+            meta = std::move(parsed_meta);
+            auto time = message->find("time");
+            if (time != message->end() && time->is_string())
+            {
+                meta["mtime"] = time->get<std::string>();
+            }
+            bool deleted = false;
+            auto deleted_it = meta.find("deleted");
+            if (deleted_it != meta.end())
+            {
+                if (!deleted_it->is_boolean())
+                {
+                    finish(type, false, std::string(), std::string(), "invalid_response", "object metadata deleted field is invalid");
+                    return;
+                }
+                deleted = deleted_it->get<bool>();
+            }
+            if (deleted && !show_deleted && type != kind::delete_object)
+            {
+                finish(type, false, std::string(), std::string(), "not_found", "object not found");
+                return;
+            }
+            if (type == kind::info)
+            {
+                finish(kind::info, true, std::string(), meta.dump(), std::string(), std::string());
+                return;
+            }
+            constexpr std::size_t k_max_object_chunks = 100000;
+            constexpr std::size_t k_max_object_size = 512ULL * 1024 * 1024;
+            auto read_size_field = [&](const char* field, std::size_t& out) -> bool {
+                auto it = meta.find(field);
+                if (it == meta.end())
+                {
+                    return false;
+                }
+                if (it->is_number_unsigned())
+                {
+                    unsigned long long value = it->get<unsigned long long>();
+                    if (value > static_cast<unsigned long long>(k_max_object_size))
+                    {
+                        return false;
+                    }
+                    out = static_cast<std::size_t>(value);
+                    return true;
+                }
+                if (it->is_number_integer())
+                {
+                    long long value = it->get<long long>();
+                    if (value < 0 || static_cast<unsigned long long>(value) > static_cast<unsigned long long>(k_max_object_size))
+                    {
+                        return false;
+                    }
+                    out = static_cast<std::size_t>(value);
+                    return true;
+                }
+                return false;
+            };
+            auto read_nuid = [&](std::string& out) -> bool {
+                auto it = meta.find("nuid");
+                if (it == meta.end())
+                {
+                    out.clear();
+                    return true;
+                }
+                if (!it->is_string() || !valid_literal_token(it->get<std::string>()))
+                {
+                    return false;
+                }
+                out = it->get<std::string>();
+                return true;
+            };
+            if (type == kind::get)
+            {
+                if (!read_nuid(nuid))
+                {
+                    finish(kind::get, false, std::string(), std::string(), "invalid_response", "object metadata nuid is invalid");
+                    return;
+                }
+                if (!read_size_field("size", expected_size) || !read_size_field("chunks", chunks_total) || chunks_total > k_max_object_chunks)
+                {
+                    finish(kind::get, false, std::string(), std::string(), "invalid_response", "object metadata size is invalid");
+                    return;
+                }
+                value.clear();
+                remaining_chunks = chunks_total;
+                if (chunks_total == 0 || expected_size == 0)
+                {
+                    finish(kind::get, true, std::string(), meta.dump(), std::string(), std::string());
+                    return;
+                }
+                auto digest_it = meta.find("digest");
+                if (nuid.empty() || digest_it == meta.end() || !digest_it->is_string())
+                {
+                    finish(kind::get, false, std::string(), std::string(), "invalid_response", "object metadata digest is invalid");
+                    return;
+                }
+                expected_digest = digest_it->get<std::string>();
+                chunk_subject = "$O." + bucket + ".C." + nuid;
+                send_get_consumer();
+                return;
+            }
+            if (type == kind::delete_object)
+            {
+                if (!read_nuid(nuid))
+                {
+                    finish(kind::delete_object, false, std::string(), std::string(), "invalid_response", "object metadata nuid is invalid");
+                    return;
+                }
+                chunk_subject = nuid.empty() ? std::string() : "$O." + bucket + ".C." + nuid;
+                meta["deleted"] = true;
+                meta["size"] = 0;
+                meta["chunks"] = 0;
+                meta["digest"] = "";
+                auto self = shared_from_this();
+                send_request(meta_subject, meta.dump(), "NATS/1.0\r\nNats-Rollup: sub\r\n\r\n", [self](const NatsCompletion& ack) {
+                    bool ok = false;
+                    std::string code;
+                    std::string message;
+                    self->check_completion(ack, ok, code, message);
+                    if (!ok)
+                    {
+                        self->finish(kind::delete_object, false, std::string(), std::string(), code, message);
+                        return;
+                    }
+                    if (self->chunk_subject.empty())
+                    {
+                        self->finish(kind::delete_object, true, std::string(), self->meta.dump(), std::string(), std::string());
+                        return;
+                    }
+                    json purge;
+                    purge["subject"] = self->chunk_subject;
+                    self->send_request("$JS.API.STREAM.PURGE." + self->stream, purge.dump(), std::string(), [self](const NatsCompletion& purge_ack) {
+                        bool purge_ok = false;
+                        std::string purge_code;
+                        std::string purge_message;
+                        self->check_completion(purge_ack, purge_ok, purge_code, purge_message);
+                        if (!purge_ok)
+                        {
+                            self->finish(kind::delete_object, false, std::string(), std::string(), purge_code, purge_message);
+                            return;
+                        }
+                        self->finish(kind::delete_object, true, std::string(), self->meta.dump(), std::string(), std::string());
+                    });
+                });
+            }
+        }
+
+        void NatsObjectOp::send_next_chunk()
+        {
+            std::size_t start = chunk_index * chunk_size;
+            std::size_t length = start < value.size() ? std::min(chunk_size, value.size() - start) : 0;
+            std::string chunk = value.substr(start, length);
+            auto self = shared_from_this();
+            send_request(chunk_subject, chunk, std::string(), [self](const NatsCompletion& completion) {
+                bool ok = false;
+                std::string code;
+                std::string message;
+                self->check_completion(completion, ok, code, message);
+                if (!ok)
+                {
+                    self->finish(kind::put, false, std::string(), std::string(), code, message);
+                    return;
+                }
+                ++self->chunk_index;
+                if (self->chunk_index >= self->chunks_total)
+                {
+                    self->send_put_meta();
+                }
+                else
+                {
+                    self->send_next_chunk();
+                }
+            });
+        }
+
+        void NatsObjectOp::send_put_meta()
+        {
+            auto self = shared_from_this();
+            send_request(meta_subject, meta.dump(), "NATS/1.0\r\nNats-Rollup: sub\r\n\r\n", [self](const NatsCompletion& completion) {
+                bool ok = false;
+                std::string code;
+                std::string message;
+                self->check_completion(completion, ok, code, message);
+                if (!ok)
+                {
+                    self->finish(kind::put, false, std::string(), std::string(), code, message);
+                    return;
+                }
+                self->value.clear();
+                self->value.shrink_to_fit();
+                self->finish(kind::put, true, std::string(), self->meta.dump(), std::string(), std::string());
+            });
+        }
+
+        void NatsObjectOp::send_get_consumer()
+        {
+            json consumer_config;
+            consumer_config["ack_policy"] = "none";
+            consumer_config["deliver_policy"] = "all";
+            consumer_config["filter_subject"] = chunk_subject;
+            auto self = shared_from_this();
+            send_request("$JS.API.CONSUMER.CREATE." + stream, consumer_config.dump(), std::string(), [self](const NatsCompletion& completion) {
+                bool ok = false;
+                std::string code;
+                std::string message;
+                self->check_completion(completion, ok, code, message);
+                if (!ok)
+                {
+                    self->finish(kind::get, false, std::string(), std::string(), code, message);
+                    return;
+                }
+                json parsed = json::parse(completion.payload, nullptr, false);
+                if (parsed.is_object() && parsed.contains("name") && parsed["name"].is_string())
+                {
+                    self->consumer = parsed["name"].get<std::string>();
+                }
+                if (self->consumer.empty())
+                {
+                    self->finish(kind::get, false, std::string(), std::string(), "invalid_response", "consumer response has no name");
+                    return;
+                }
+                self->current = stage::get_pull;
+                self->start_get_pull();
+            });
+        }
+
+        void NatsObjectOp::start_get_pull()
+        {
+            std::size_t next_batch = std::min<std::size_t>(remaining_chunks, 1000);
+            pull_batch = std::max<std::size_t>(next_batch, 1);
+            pull = nats_start_pull(client, runtime, stream, consumer, pull_batch, timeout_ms, 0, true);
+            auto self = shared_from_this();
+            pull->native_completion =
+                [self](const std::vector<NatsPull::Message>& result, bool has_error, const std::string& code, const std::string& message) {
+                    self->on_get_pull(result, has_error, code, message);
+                };
+        }
+
+        void NatsObjectOp::on_get_pull(
+            const std::vector<NatsPull::Message>& result, bool has_error, const std::string& code, const std::string& message)
+        {
+            if (has_error)
+            {
+                finish(kind::get, false, std::string(), std::string(), code.empty() ? "connection_closed" : code, message);
+                return;
+            }
+            if (result.size() < pull_batch)
+            {
+                finish(kind::get, false, std::string(), std::string(), "timeout", "object chunks incomplete");
+                return;
+            }
+            for (const auto& entry : result)
+            {
+                value += entry.payload;
+            }
+            remaining_chunks -= pull_batch;
+            if (remaining_chunks > 0)
+            {
+                start_get_pull();
+                return;
+            }
+            auto digest = sha256_digest(reinterpret_cast<const unsigned char*>(value.data()), value.size());
+            const std::string actual_digest = "SHA-256=" + base64url_encode_padded(digest.data(), digest.size());
+            if (value.size() != expected_size || actual_digest != expected_digest)
+            {
+                finish(kind::get, false, std::string(), std::string(), "invalid_response", "object size or digest mismatch");
+                return;
+            }
+            finish(kind::get, true, value, meta.dump(), std::string(), std::string());
+        }
+
+        void NatsObjectOp::send_list_consumer()
+        {
+            json consumer_config;
+            consumer_config["ack_policy"] = "none";
+            consumer_config["deliver_policy"] = "last_per_subject";
+            consumer_config["filter_subject"] = "$O." + bucket + ".M.>";
+            auto self = shared_from_this();
+            send_request("$JS.API.CONSUMER.CREATE." + stream, consumer_config.dump(), std::string(), [self](const NatsCompletion& completion) {
+                bool ok = false;
+                std::string code;
+                std::string message;
+                self->check_completion(completion, ok, code, message);
+                if (!ok)
+                {
+                    self->finish(kind::list, false, std::string(), std::string(), code, message);
+                    return;
+                }
+                json parsed = json::parse(completion.payload, nullptr, false);
+                if (parsed.is_object() && parsed.contains("name") && parsed["name"].is_string())
+                {
+                    self->consumer = parsed["name"].get<std::string>();
+                }
+                if (self->consumer.empty())
+                {
+                    self->finish(kind::list, false, std::string(), std::string(), "invalid_response", "consumer response has no name");
+                    return;
+                }
+                self->current = stage::list_pull;
+                self->pull = nats_start_pull(self->client, self->runtime, self->stream, self->consumer, 1000, self->timeout_ms, 0, true);
+                auto op = self;
+                self->pull->native_completion = [op](
+                                                    const std::vector<NatsPull::Message>& result, bool has_error, const std::string& pull_code,
+                                                    const std::string& pull_message) {
+                    if (has_error)
+                    {
+                        op->finish(
+                            kind::list, false, std::string(), std::string(), pull_code.empty() ? "connection_closed" : pull_code, pull_message);
+                        return;
+                    }
+                    json list = json::array();
+                    for (const auto& entry : result)
+                    {
+                        json info = json::parse(entry.payload, nullptr, false);
+                        if (info.is_discarded() || !info.is_object())
+                        {
+                            continue;
+                        }
+                        bool deleted = false;
+                        auto deleted_it = info.find("deleted");
+                        if (deleted_it != info.end())
+                        {
+                            if (!deleted_it->is_boolean())
+                            {
+                                continue;
+                            }
+                            deleted = deleted_it->get<bool>();
+                        }
+                        if (deleted && !op->show_deleted)
+                        {
+                            continue;
+                        }
+                        list.push_back(std::move(info));
+                    }
+                    op->finish(kind::list, true, std::string(), list.dump(), std::string(), std::string());
+                };
+            });
+        }
+
+        void NatsObjectOp::cleanup_consumer()
+        {
+            if (consumer.empty())
+            {
+                return;
+            }
+            std::string name = std::move(consumer);
+            consumer.clear();
+            if (!client || client->closed.load() || !client->connected.load() || !runtime)
+            {
+                return;
+            }
+            auto cleanup = nats_start_request(
+                client, runtime, "$JS.API.CONSUMER.DELETE." + stream + "." + name, std::string(), timeout_ms, std::string());
+            cleanup->internal = true;
+            cleanup->native_completion = [](const NatsCompletion&) {};
+        }
+
+        void NatsObjectOp::finish(
+            kind result_type, bool ok, const std::string& result_value, const std::string& result_info, const std::string& code,
+            const std::string& message)
+        {
+            if (finished.exchange(true))
+            {
+                return;
+            }
+            cleanup_consumer();
+            std::shared_ptr<Runtime> rt = runtime;
+            if (!rt || rt->closed.load())
+            {
+                return;
+            }
+            NatsObjectResultEvent event;
+            event.target = make_event_target(*this);
+            event.type = result_type == kind::put    ? NatsObjectResultEvent::kind::put
+                : result_type == kind::get           ? NatsObjectResultEvent::kind::get
+                : result_type == kind::info          ? NatsObjectResultEvent::kind::info
+                : result_type == kind::delete_object ? NatsObjectResultEvent::kind::delete_object
+                : result_type == kind::list          ? NatsObjectResultEvent::kind::list
+                : result_type == kind::create        ? NatsObjectResultEvent::kind::create
+                                                     : NatsObjectResultEvent::kind::error;
+            event.ok = ok;
+            event.value = result_value;
+            event.info_json = result_info;
+            event.error_code = code;
+            event.error_message = message;
+            rt->post_event(make_stabilized_event(std::move(event)));
+        }
+
+        void NatsObjectOp::release(lua_State* L)
+        {
+            finished.store(true);
+            if (runtime)
+            {
+                if (auto self = weak_from_this().lock())
+                {
+                    runtime->retire_event_target(self);
+                }
+            }
+            else
+            {
+                closed.store(true);
+            }
+            unref_ref(L, resume_ref);
+            unref_self_reference(L, self_ref);
+        }
+
+        bool NatsObjectOp::dispatch_event(Runtime& runtime, const std::shared_ptr<EventTargetBase>& self, EventPayload& payload, lua_State* L)
+        {
+            auto* event = std::get_if<NatsObjectResultEvent>(&payload);
+            if (!event)
+            {
+                return false;
+            }
+            std::shared_ptr<NatsObjectOp> op = std::static_pointer_cast<NatsObjectOp>(self);
+            int resume = op->resume_ref;
+            op->resume_ref = LUA_NOREF;
+            if (resume != LUA_NOREF && resume != LUA_REFNIL)
+            {
+                int top = lua_gettop(L);
+                lua_rawgeti(L, LUA_REGISTRYINDEX, resume);
+                int nargs = 0;
+                if (event->ok)
+                {
+                    json parsed = json::parse(event->info_json, nullptr, false);
+                    if (event->type == NatsObjectResultEvent::kind::get)
+                    {
+                        push_string(L, event->value);
+                        std::string error;
+                        if (parsed.is_discarded() || !json_to_lua_value(L, parsed, 0, error))
+                        {
+                            lua_pop(L, 1);
+                            lua_pushnil(L);
+                            push_nats_error(L, "invalid_response", error.empty() ? "invalid object metadata" : error, 0);
+                            nargs = 2;
+                        }
+                        else
+                        {
+                            nargs = 2;
+                        }
+                    }
+                    else
+                    {
+                        std::string error;
+                        if (parsed.is_discarded() || !json_to_lua_value(L, parsed, 0, error))
+                        {
+                            lua_pushnil(L);
+                            push_nats_error(L, "invalid_response", error.empty() ? "invalid object response" : error, 0);
+                            nargs = 2;
+                        }
+                        else if (event->type == NatsObjectResultEvent::kind::list && !parsed.is_array())
+                        {
+                            lua_pop(L, 1);
+                            lua_createtable(L, 0, 0);
+                            nargs = 1;
+                        }
+                        else
+                        {
+                            nargs = 1;
+                        }
+                    }
+                }
+                else
+                {
+                    lua_pushnil(L);
+                    push_nats_error(L, event->error_code, event->error_message, 0);
+                    nargs = 2;
+                }
+                pcall_callback(L, nargs, 0, "nats object store");
+                lua_settop(L, top);
+                luaL_unref(L, LUA_REGISTRYINDEX, resume);
+            }
+            op->value.clear();
+            op->value.shrink_to_fit();
+            unref_self_reference(L, op->self_ref);
+            if (auto rt = op->runtime)
+            {
+                rt->retire_event_target(op);
+            }
+            return true;
         }
 
         void NatsKvOp::start()
@@ -4206,12 +6088,7 @@ namespace selenite
                     push_nats_error(L, event->error_code, event->error_message, 0);
                     nargs = 2;
                 }
-                if (lua_pcall(L, nargs, 0, 0) != 0)
-                {
-                    const char* message = lua_tolstring(L, -1, nullptr);
-                    report_callback_error(L, "nats kv operation", message);
-                    lua_pop(L, 1);
-                }
+                pcall_callback(L, nargs, 0, "nats kv operation");
                 lua_settop(L, top);
                 luaL_unref(L, LUA_REGISTRYINDEX, resume);
             }
@@ -4286,6 +6163,180 @@ namespace selenite
             return 0;
         }
 
+        void push_consumeop_userdata(lua_State* L, const std::shared_ptr<NatsConsumeOp>& op)
+        {
+#if defined(DYN_SOL_USE_LUA54)
+            void* memory = lua_newuserdatauv(L, sizeof(NatsConsumeOpBox), 0);
+#else
+            void* memory = lua_newuserdata(L, sizeof(NatsConsumeOpBox));
+#endif
+            new (memory) NatsConsumeOpBox{ op };
+            lua_getfield(L, LUA_REGISTRYINDEX, "selenite.nats.consumeop");
+            lua_setmetatable(L, -2);
+            op->self_ref = register_self_reference(L, -1, true);
+        }
+
+        int nats_consumeop_gc(lua_State* L)
+        {
+            NatsConsumeOpBox* box = static_cast<NatsConsumeOpBox*>(luaL_checkudata(L, 1, "selenite.nats.consumeop"));
+            if (box != nullptr)
+            {
+                if (box->op)
+                {
+                    box->op->release(L);
+                }
+                box->~NatsConsumeOpBox();
+            }
+            return 0;
+        }
+
+        int nats_consumeop_await_thunk(lua_State* L)
+        {
+            NatsConsumeOpBox* box = static_cast<NatsConsumeOpBox*>(luaL_checkudata(L, lua_upvalueindex(1), "selenite.nats.consumeop"));
+            if (!box->op || box->op->finished.load())
+            {
+                return 0;
+            }
+            luaL_checktype(L, 1, LUA_TFUNCTION);
+            lua_pushvalue(L, 1);
+            box->op->resume_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            box->op->start();
+            return 0;
+        }
+
+        int js_consume(lua_State* L)
+        {
+            auto js = check_js(L, 1);
+            std::size_t stream_len = 0;
+            const char* stream_value = luaL_checklstring(L, 2, &stream_len);
+            std::string stream(stream_value, stream_len);
+            std::size_t consumer_len = 0;
+            const char* consumer_value = luaL_checklstring(L, 3, &consumer_len);
+            std::string consumer(consumer_value, consumer_len);
+            if (!valid_literal_token(stream) || !valid_literal_token(consumer))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            if (!lua_isnoneornil(L, 4) && !lua_istable(L, 4))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+
+            std::string queue;
+            std::string deliver_subject;
+            int on_message_ref = LUA_NOREF;
+            long timeout_ms = js->timeout_ms;
+            bool create_consumer = false;
+            json config = json::object();
+            if (lua_istable(L, 4))
+            {
+                table_string(L, 4, "queue", queue);
+                table_string(L, 4, "deliver_subject", deliver_subject);
+                timeout_ms = table_integer(L, 4, "timeout_ms", js->timeout_ms);
+                on_message_ref = take_handler(L, 4, "on_message");
+                lua_getfield(L, 4, "config");
+                if (!lua_isnil(L, -1))
+                {
+                    if (!lua_istable(L, -1) || !read_table_json(L, -1, config) || !config.is_object())
+                    {
+                        lua_pop(L, 1);
+                        unref_ref(L, on_message_ref);
+                        lua_pushnil(L);
+                        lua_pushstring(L, "invalid_argument");
+                        return 2;
+                    }
+                    create_consumer = true;
+                }
+                lua_pop(L, 1);
+            }
+            if (!queue.empty() && !valid_subject_token(queue))
+            {
+                unref_ref(L, on_message_ref);
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            if (create_consumer)
+            {
+                if (config.contains("name") && config["name"].is_string() && config["name"].get<std::string>() != consumer)
+                {
+                    unref_ref(L, on_message_ref);
+                    lua_pushnil(L);
+                    lua_pushstring(L, "invalid_argument");
+                    return 2;
+                }
+                if (config.contains("durable_name") && config["durable_name"].is_string() && config["durable_name"].get<std::string>() != consumer)
+                {
+                    unref_ref(L, on_message_ref);
+                    lua_pushnil(L);
+                    lua_pushstring(L, "invalid_argument");
+                    return 2;
+                }
+                config["name"] = consumer;
+                if (deliver_subject.empty() && config.contains("deliver_subject"))
+                {
+                    if (!config["deliver_subject"].is_string())
+                    {
+                        unref_ref(L, on_message_ref);
+                        lua_pushnil(L);
+                        lua_pushstring(L, "invalid_argument");
+                        return 2;
+                    }
+                    deliver_subject = config["deliver_subject"].get<std::string>();
+                }
+            }
+            if (!deliver_subject.empty() && !valid_literal_subject(deliver_subject))
+            {
+                unref_ref(L, on_message_ref);
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            if (timeout_ms < 0)
+            {
+                timeout_ms = 0;
+            }
+            auto client = js->client.lock();
+            if (!client_ready(L, client))
+            {
+                unref_ref(L, on_message_ref);
+                return 2;
+            }
+            std::shared_ptr<Runtime> rt = js->runtime.lock();
+            if (!rt)
+            {
+                unref_ref(L, on_message_ref);
+                lua_pushnil(L);
+                lua_pushstring(L, "no runtime");
+                return 2;
+            }
+            auto op = std::make_shared<NatsConsumeOp>();
+            op->runtime = rt;
+            op->client = client;
+            op->stream = stream;
+            op->consumer = consumer;
+            op->queue = queue;
+            op->deliver_subject = deliver_subject;
+            op->timeout_ms = timeout_ms;
+            op->create_consumer = create_consumer;
+            op->config = std::move(config);
+            op->on_message_ref = on_message_ref;
+            if (!rt->add_event_target(op))
+            {
+                unref_ref(L, on_message_ref);
+                lua_pushnil(L);
+                lua_pushstring(L, "no runtime");
+                return 2;
+            }
+            push_consumeop_userdata(L, op);
+            lua_pushcclosure(L, &nats_consumeop_await_thunk, 1);
+            return lua_yield(L, 1);
+        }
+
         int js_pull(lua_State* L)
         {
             auto js = check_js(L, 1);
@@ -4295,7 +6346,7 @@ namespace selenite
             std::size_t consumer_len = 0;
             const char* consumer_value = luaL_checklstring(L, 3, &consumer_len);
             std::string consumer(consumer_value, consumer_len);
-            if (stream.empty() || consumer.empty() || !valid_subject_token(stream) || !valid_subject_token(consumer))
+            if (!valid_literal_token(stream) || !valid_literal_token(consumer))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
@@ -4350,6 +6401,56 @@ namespace selenite
             lua_pushvalue(L, -1);
             lua_pushcclosure(L, &js_pull_await_thunk, 1);
             return lua_yield(L, 1);
+        }
+
+        int kv_watch(lua_State* L)
+        {
+            auto kv = check_kv(L, 1);
+            std::string pattern = ">";
+            if (!lua_isnoneornil(L, 2))
+            {
+                std::size_t length = 0;
+                const char* value = luaL_checklstring(L, 2, &length);
+                pattern.assign(value, length);
+            }
+            if (pattern.empty() || !valid_subject_token(pattern))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            std::string queue;
+            int on_message_ref = LUA_NOREF;
+            if (lua_istable(L, 3))
+            {
+                table_string(L, 3, "queue", queue);
+                on_message_ref = take_handler(L, 3, "on_message");
+            }
+            if (!queue.empty() && !valid_subject_token(queue))
+            {
+                unref_ref(L, on_message_ref);
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            auto client = kv->client.lock();
+            if (!client_ready(L, client))
+            {
+                unref_ref(L, on_message_ref);
+                return 2;
+            }
+            std::shared_ptr<Runtime> rt = kv->runtime.lock();
+            if (!rt)
+            {
+                unref_ref(L, on_message_ref);
+                lua_pushnil(L);
+                lua_pushstring(L, "no runtime");
+                return 2;
+            }
+            std::string prefix = "$KV." + kv->bucket + ".";
+            auto sub = nats_subscribe_internal(client, rt, prefix + pattern, queue, on_message_ref, false, prefix);
+            push_subscription_userdata(L, sub);
+            return 1;
         }
 
         int kv_put(lua_State* L)
@@ -4809,18 +6910,7 @@ namespace selenite
 
         bool valid_bucket_name(const std::string& bucket)
         {
-            if (bucket.empty())
-            {
-                return false;
-            }
-            for (char c : bucket)
-            {
-                if (c == ' ' || c == '\r' || c == '\n' || c == '\t' || c == '.' || c == '*' || c == '>')
-                {
-                    return false;
-                }
-            }
-            return true;
+            return valid_literal_token(bucket);
         }
 
         int kv_handle_new(lua_State* L)
@@ -4915,6 +7005,30 @@ namespace selenite
                 {
                     fn = &js_consumer_delete;
                 }
+                else if (std::strcmp(key, "consumer_list") == 0)
+                {
+                    fn = &js_consumer_list;
+                }
+                else if (std::strcmp(key, "stream_get_message") == 0)
+                {
+                    fn = &js_stream_get_message;
+                }
+                else if (std::strcmp(key, "stream_delete_message") == 0)
+                {
+                    fn = &js_stream_delete_message;
+                }
+                else if (std::strcmp(key, "durable") == 0)
+                {
+                    fn = &js_durable;
+                }
+                else if (std::strcmp(key, "request") == 0)
+                {
+                    fn = &js_request;
+                }
+                else if (std::strcmp(key, "consume") == 0)
+                {
+                    fn = &js_consume;
+                }
                 else if (std::strcmp(key, "pull") == 0)
                 {
                     fn = &js_pull;
@@ -4977,6 +7091,10 @@ namespace selenite
                 {
                     fn = &kv_history;
                 }
+                else if (std::strcmp(key, "watch") == 0)
+                {
+                    fn = &kv_watch;
+                }
                 else if (std::strcmp(key, "bucket") == 0)
                 {
                     fn = [](lua_State* L) {
@@ -5003,6 +7121,566 @@ namespace selenite
                 lua_pushnil(L);
             }
             return 1;
+        }
+
+        std::shared_ptr<NatsObjectState> check_object(lua_State* L, int index)
+        {
+            return static_cast<StateBox<NatsObjectState>*>(luaL_checkudata(L, index, "selenite.nats.object_store"))->state;
+        }
+
+        void push_objectop_userdata(lua_State* L, const std::shared_ptr<NatsObjectOp>& op)
+        {
+#if defined(DYN_SOL_USE_LUA54)
+            void* memory = lua_newuserdatauv(L, sizeof(NatsObjectOpBox), 0);
+#else
+            void* memory = lua_newuserdata(L, sizeof(NatsObjectOpBox));
+#endif
+            new (memory) NatsObjectOpBox{ op };
+            lua_getfield(L, LUA_REGISTRYINDEX, "selenite.nats.objectop");
+            lua_setmetatable(L, -2);
+            op->self_ref = register_self_reference(L, -1, true);
+        }
+
+        int nats_objectop_gc(lua_State* L)
+        {
+            NatsObjectOpBox* box = static_cast<NatsObjectOpBox*>(luaL_checkudata(L, 1, "selenite.nats.objectop"));
+            if (box != nullptr)
+            {
+                if (box->op)
+                {
+                    box->op->release(L);
+                }
+                box->~NatsObjectOpBox();
+            }
+            return 0;
+        }
+
+        int nats_objectop_await_thunk(lua_State* L)
+        {
+            NatsObjectOpBox* box = static_cast<NatsObjectOpBox*>(luaL_checkudata(L, lua_upvalueindex(1), "selenite.nats.objectop"));
+            if (!box->op || box->op->finished.load())
+            {
+                return 0;
+            }
+            luaL_checktype(L, 1, LUA_TFUNCTION);
+            lua_pushvalue(L, 1);
+            box->op->resume_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            box->op->start();
+            return 0;
+        }
+
+        int object_yield(lua_State* L, const std::shared_ptr<NatsObjectOp>& op)
+        {
+            std::shared_ptr<Runtime> rt = op->runtime;
+            if (!rt || !rt->add_event_target(op))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "no runtime");
+                return 2;
+            }
+            push_objectop_userdata(L, op);
+            lua_pushcclosure(L, &nats_objectop_await_thunk, 1);
+            return lua_yield(L, 1);
+        }
+
+        int object_create(lua_State* L)
+        {
+            auto obj = check_object(L, 1);
+            json config = json::object();
+            if (!lua_isnoneornil(L, 2))
+            {
+                if (!lua_istable(L, 2) || !read_table_json(L, 2, config) || !config.is_object())
+                {
+                    lua_pushnil(L);
+                    lua_pushstring(L, "invalid_argument");
+                    return 2;
+                }
+            }
+            config["name"] = obj->stream;
+            if (!config.contains("subjects"))
+            {
+                config["subjects"] = json::array({ "$O." + obj->bucket + ".C.>", "$O." + obj->bucket + ".M.>" });
+            }
+            if (!config.contains("allow_rollup_hdrs"))
+            {
+                config["allow_rollup_hdrs"] = true;
+            }
+            if (!config.contains("allow_direct"))
+            {
+                config["allow_direct"] = true;
+            }
+            if (!config.contains("discard"))
+            {
+                config["discard"] = "new";
+            }
+            auto client = obj->client.lock();
+            if (!client_ready(L, client))
+            {
+                return 2;
+            }
+            std::shared_ptr<Runtime> rt = obj->runtime.lock();
+            if (!rt)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "no runtime");
+                return 2;
+            }
+            auto op = std::make_shared<NatsObjectOp>();
+            op->runtime = rt;
+            op->client = client;
+            op->type = NatsObjectOp::kind::create;
+            op->bucket = obj->bucket;
+            op->stream = obj->stream;
+            op->timeout_ms = obj->timeout_ms;
+            op->config = std::move(config);
+            return object_yield(L, op);
+        }
+
+        int object_put(lua_State* L)
+        {
+            auto obj = check_object(L, 1);
+            std::size_t name_len = 0;
+            const char* name_value = luaL_checklstring(L, 2, &name_len);
+            std::string name(name_value, name_len);
+            if (name.empty())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            std::size_t data_len = 0;
+            const char* data_value = luaL_checklstring(L, 3, &data_len);
+            std::string data(data_value, data_len);
+            std::size_t chunk_size = obj->chunk_size;
+            json meta = json::object();
+            bool options_ok = true;
+            if (!lua_isnoneornil(L, 4) && !lua_istable(L, 4))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            if (lua_istable(L, 4))
+            {
+                long configured = table_integer(L, 4, "chunk_size", static_cast<long>(obj->chunk_size));
+                if (configured > 0)
+                {
+                    chunk_size = static_cast<std::size_t>(configured);
+                }
+                std::string description;
+                if (table_string(L, 4, "description", description))
+                {
+                    meta["description"] = description;
+                }
+                lua_getfield(L, 4, "headers");
+                if (!lua_isnil(L, -1))
+                {
+                    if (!lua_istable(L, -1))
+                    {
+                        options_ok = false;
+                        lua_pop(L, 1);
+                    }
+                    else
+                    {
+                        json headers = json::object();
+                        bool headers_ok = true;
+                        lua_pushnil(L);
+                        while (lua_next(L, -2) != 0)
+                        {
+                            if (lua_type(L, -2) != LUA_TSTRING)
+                            {
+                                headers_ok = false;
+                                lua_pop(L, 2);
+                                break;
+                            }
+                            std::size_t key_len = 0;
+                            const char* key_value = lua_tolstring(L, -2, &key_len);
+                            if (key_value == nullptr || !valid_header_name(key_value, key_len))
+                            {
+                                headers_ok = false;
+                                lua_pop(L, 2);
+                                break;
+                            }
+                            json values = json::array();
+                            if (lua_type(L, -1) == LUA_TSTRING)
+                            {
+                                std::size_t value_len = 0;
+                                const char* value_text = lua_tolstring(L, -1, &value_len);
+                                values.push_back(std::string(value_text != nullptr ? value_text : "", value_len));
+                            }
+                            else if (lua_istable(L, -1))
+                            {
+#if defined(DYN_SOL_USE_LUA52) || defined(DYN_SOL_USE_LUA53) || defined(DYN_SOL_USE_LUA54)
+                                int count = static_cast<int>(lua_rawlen(L, -1));
+#else
+                                int count = static_cast<int>(lua_objlen(L, -1));
+#endif
+                                for (int index = 1; index <= count; ++index)
+                                {
+                                    lua_rawgeti(L, -1, index);
+                                    if (lua_type(L, -1) != LUA_TSTRING)
+                                    {
+                                        headers_ok = false;
+                                        lua_pop(L, 1);
+                                        break;
+                                    }
+                                    std::size_t value_len = 0;
+                                    const char* value_text = lua_tolstring(L, -1, &value_len);
+                                    values.push_back(std::string(value_text != nullptr ? value_text : "", value_len));
+                                    lua_pop(L, 1);
+                                }
+                            }
+                            else
+                            {
+                                headers_ok = false;
+                            }
+                            if (!headers_ok)
+                            {
+                                lua_pop(L, 2);
+                                break;
+                            }
+                            headers[std::string(key_value, key_len)] = std::move(values);
+                            lua_pop(L, 1);
+                        }
+                        lua_pop(L, 1);
+                        if (!headers_ok)
+                        {
+                            options_ok = false;
+                        }
+                        else
+                        {
+                            meta["headers"] = std::move(headers);
+                        }
+                    }
+                }
+                else
+                {
+                    lua_pop(L, 1);
+                }
+                lua_getfield(L, 4, "metadata");
+                if (lua_istable(L, -1))
+                {
+                    json value;
+                    std::string error;
+                    if (!json_lua_to_json(L, -1, value, 0, error))
+                    {
+                        options_ok = false;
+                    }
+                    else
+                    {
+                        meta["metadata"] = std::move(value);
+                    }
+                }
+                lua_pop(L, 1);
+            }
+            if (!options_ok || chunk_size == 0 || data.size() > 512ULL * 1024 * 1024)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            auto client = obj->client.lock();
+            if (!client_ready(L, client))
+            {
+                return 2;
+            }
+            std::shared_ptr<Runtime> rt = obj->runtime.lock();
+            if (!rt)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "no runtime");
+                return 2;
+            }
+            auto op = std::make_shared<NatsObjectOp>();
+            op->runtime = rt;
+            op->client = client;
+            op->type = NatsObjectOp::kind::put;
+            op->bucket = obj->bucket;
+            op->stream = obj->stream;
+            op->name = name;
+            op->timeout_ms = obj->timeout_ms;
+            op->chunk_size = chunk_size;
+            op->value = std::move(data);
+            op->nuid = random_token();
+            if (op->nuid.empty())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "internal");
+                return 2;
+            }
+            op->chunks_total = op->value.empty() ? 0 : op->value.size() / chunk_size + (op->value.size() % chunk_size != 0 ? 1 : 0);
+            if (op->chunks_total > 100000)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            op->chunk_subject = "$O." + obj->bucket + ".C." + op->nuid;
+            op->meta_subject = "$O." + obj->bucket + ".M."
+                + base64url_encode_padded(reinterpret_cast<const unsigned char*>(name.data()), name.size());
+            auto digest = sha256_digest(reinterpret_cast<const unsigned char*>(op->value.data()), op->value.size());
+            op->meta = std::move(meta);
+            op->meta["name"] = name;
+            op->meta["bucket"] = obj->bucket;
+            op->meta["nuid"] = op->nuid;
+            op->meta["size"] = static_cast<unsigned long long>(op->value.size());
+            op->meta["chunks"] = static_cast<unsigned long long>(op->chunks_total);
+            op->meta["digest"] = "SHA-256=" + base64url_encode_padded(digest.data(), digest.size());
+            return object_yield(L, op);
+        }
+
+        int object_get(lua_State* L)
+        {
+            auto obj = check_object(L, 1);
+            std::size_t name_len = 0;
+            const char* name_value = luaL_checklstring(L, 2, &name_len);
+            std::string name(name_value, name_len);
+            if (name.empty())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            auto client = obj->client.lock();
+            if (!client_ready(L, client))
+            {
+                return 2;
+            }
+            std::shared_ptr<Runtime> rt = obj->runtime.lock();
+            if (!rt)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "no runtime");
+                return 2;
+            }
+            auto op = std::make_shared<NatsObjectOp>();
+            op->runtime = rt;
+            op->client = client;
+            op->type = NatsObjectOp::kind::get;
+            op->bucket = obj->bucket;
+            op->stream = obj->stream;
+            op->name = name;
+            op->timeout_ms = obj->timeout_ms;
+            op->meta_subject = "$O." + obj->bucket + ".M."
+                + base64url_encode_padded(reinterpret_cast<const unsigned char*>(name.data()), name.size());
+            if (lua_istable(L, 3))
+            {
+                op->show_deleted = table_bool(L, 3, "show_deleted", false);
+            }
+            return object_yield(L, op);
+        }
+
+        int object_info(lua_State* L)
+        {
+            auto obj = check_object(L, 1);
+            std::size_t name_len = 0;
+            const char* name_value = luaL_checklstring(L, 2, &name_len);
+            std::string name(name_value, name_len);
+            if (name.empty())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            auto client = obj->client.lock();
+            if (!client_ready(L, client))
+            {
+                return 2;
+            }
+            std::shared_ptr<Runtime> rt = obj->runtime.lock();
+            if (!rt)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "no runtime");
+                return 2;
+            }
+            auto op = std::make_shared<NatsObjectOp>();
+            op->runtime = rt;
+            op->client = client;
+            op->type = NatsObjectOp::kind::info;
+            op->bucket = obj->bucket;
+            op->stream = obj->stream;
+            op->name = name;
+            op->timeout_ms = obj->timeout_ms;
+            op->meta_subject = "$O." + obj->bucket + ".M."
+                + base64url_encode_padded(reinterpret_cast<const unsigned char*>(name.data()), name.size());
+            if (lua_istable(L, 3))
+            {
+                op->show_deleted = table_bool(L, 3, "show_deleted", false);
+            }
+            return object_yield(L, op);
+        }
+
+        int object_delete(lua_State* L)
+        {
+            auto obj = check_object(L, 1);
+            std::size_t name_len = 0;
+            const char* name_value = luaL_checklstring(L, 2, &name_len);
+            std::string name(name_value, name_len);
+            if (name.empty())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            auto client = obj->client.lock();
+            if (!client_ready(L, client))
+            {
+                return 2;
+            }
+            std::shared_ptr<Runtime> rt = obj->runtime.lock();
+            if (!rt)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "no runtime");
+                return 2;
+            }
+            auto op = std::make_shared<NatsObjectOp>();
+            op->runtime = rt;
+            op->client = client;
+            op->type = NatsObjectOp::kind::delete_object;
+            op->bucket = obj->bucket;
+            op->stream = obj->stream;
+            op->name = name;
+            op->timeout_ms = obj->timeout_ms;
+            op->meta_subject = "$O." + obj->bucket + ".M."
+                + base64url_encode_padded(reinterpret_cast<const unsigned char*>(name.data()), name.size());
+            return object_yield(L, op);
+        }
+
+        int object_list(lua_State* L)
+        {
+            auto obj = check_object(L, 1);
+            auto client = obj->client.lock();
+            if (!client_ready(L, client))
+            {
+                return 2;
+            }
+            std::shared_ptr<Runtime> rt = obj->runtime.lock();
+            if (!rt)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "no runtime");
+                return 2;
+            }
+            auto op = std::make_shared<NatsObjectOp>();
+            op->runtime = rt;
+            op->client = client;
+            op->type = NatsObjectOp::kind::list;
+            op->bucket = obj->bucket;
+            op->stream = obj->stream;
+            op->timeout_ms = obj->timeout_ms;
+            if (lua_istable(L, 2))
+            {
+                op->show_deleted = table_bool(L, 2, "show_deleted", false);
+            }
+            return object_yield(L, op);
+        }
+
+        int object_handle_new(lua_State* L)
+        {
+            auto client = static_cast<StateBox<NatsClientState>*>(luaL_checkudata(L, 1, "selenite.nats.client"))->state;
+            std::size_t bucket_len = 0;
+            const char* bucket_value = luaL_checklstring(L, 2, &bucket_len);
+            std::string bucket(bucket_value, bucket_len);
+            if (!valid_bucket_name(bucket))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            if (!client_ready(L, client))
+            {
+                return 2;
+            }
+            std::shared_ptr<Runtime> rt = client->runtime.lock();
+            if (!rt)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "no runtime");
+                return 2;
+            }
+            auto obj = std::make_shared<NatsObjectState>();
+            obj->id = rt->next_id.fetch_add(1);
+            obj->runtime = rt;
+            obj->client = client;
+            obj->bucket = bucket;
+            obj->stream = "OBJ_" + bucket;
+            if (lua_istable(L, 3))
+            {
+                obj->timeout_ms = table_integer(L, 3, "timeout_ms", k_nats_default_request_timeout_ms);
+                long configured_chunk = table_integer(L, 3, "chunk_size", 128 * 1024);
+                if (configured_chunk > 0)
+                {
+                    obj->chunk_size = static_cast<std::size_t>(configured_chunk);
+                }
+            }
+            push_state_userdata(L, obj, "selenite.nats.object_store");
+            unref_self_reference(L, obj->self_ref);
+            return 1;
+        }
+
+        int nats_object_index(lua_State* L)
+        {
+            const char* key = lua_tolstring(L, 2, nullptr);
+            lua_CFunction fn = nullptr;
+            if (key != nullptr)
+            {
+                if (std::strcmp(key, "create") == 0)
+                {
+                    fn = &object_create;
+                }
+                else if (std::strcmp(key, "put") == 0)
+                {
+                    fn = &object_put;
+                }
+                else if (std::strcmp(key, "get") == 0)
+                {
+                    fn = &object_get;
+                }
+                else if (std::strcmp(key, "info") == 0)
+                {
+                    fn = &object_info;
+                }
+                else if (std::strcmp(key, "delete") == 0)
+                {
+                    fn = &object_delete;
+                }
+                else if (std::strcmp(key, "list") == 0)
+                {
+                    fn = &object_list;
+                }
+                else if (std::strcmp(key, "bucket") == 0)
+                {
+                    fn = [](lua_State* L) {
+                        auto obj = check_object(L, 1);
+                        push_string(L, obj->bucket);
+                        return 1;
+                    };
+                }
+                else if (std::strcmp(key, "id") == 0)
+                {
+                    fn = [](lua_State* L) {
+                        auto obj = check_object(L, 1);
+                        lua_pushinteger(L, static_cast<lua_Integer>(obj->id));
+                        return 1;
+                    };
+                }
+            }
+            if (fn != nullptr)
+            {
+                lua_pushcclosure(L, fn, 0);
+            }
+            else
+            {
+                lua_pushnil(L);
+            }
+            return 1;
+        }
+
+        int nats_object_gc(lua_State* L)
+        {
+            return state_gc<NatsObjectState>(L);
         }
 
         int nats_js_gc(lua_State* L)
@@ -5701,7 +8379,7 @@ namespace selenite
 
 #if SELENITE_ENABLE_TLS
         std::shared_ptr<asio::ssl::context> make_nats_client_context(
-            const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem)
+            bool verify_tls, const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem)
         {
             auto context = std::make_shared<asio::ssl::context>(asio::ssl::context::tls_client);
             context->set_options(
@@ -5716,18 +8394,14 @@ namespace selenite
                 context->use_certificate_chain(asio::buffer(cert_pem.data(), cert_pem.size()));
                 context->use_private_key(asio::buffer(key_pem.data(), key_pem.size()), asio::ssl::context::pem);
             }
-            asio::error_code ec;
-            if (!ca_pem.empty())
+            if (verify_tls)
             {
-                context->add_certificate_authority(asio::buffer(ca_pem.data(), ca_pem.size()), ec);
-                if (ec)
+                std::string trust_error;
+                configure_client_tls_trust(*context, ca_pem, trust_error);
+                if (!trust_error.empty())
                 {
-                    throw std::runtime_error("could not load ca_pem: " + ec.message());
+                    throw std::runtime_error("could not configure tls trust");
                 }
-            }
-            else
-            {
-                context->set_default_verify_paths(ec);
             }
             return context;
         }
@@ -5808,9 +8482,32 @@ namespace selenite
         }
         lua_pop(L, 1);
 
+        if (luaL_newmetatable(L, "selenite.nats.object_store") != 0)
+        {
+            lua_pushcclosure(L, &nats_object_index, 0);
+            lua_setfield(L, -2, "__index");
+            lua_pushcclosure(L, &nats_object_gc, 0);
+            lua_setfield(L, -2, "__gc");
+        }
+        lua_pop(L, 1);
+
         if (luaL_newmetatable(L, "selenite.nats.kvop") != 0)
         {
             lua_pushcclosure(L, &nats_kvop_gc, 0);
+            lua_setfield(L, -2, "__gc");
+        }
+        lua_pop(L, 1);
+
+        if (luaL_newmetatable(L, "selenite.nats.consumeop") != 0)
+        {
+            lua_pushcclosure(L, &nats_consumeop_gc, 0);
+            lua_setfield(L, -2, "__gc");
+        }
+        lua_pop(L, 1);
+
+        if (luaL_newmetatable(L, "selenite.nats.objectop") != 0)
+        {
+            lua_pushcclosure(L, &nats_objectop_gc, 0);
             lua_setfield(L, -2, "__gc");
         }
         lua_pop(L, 1);
@@ -5858,12 +8555,23 @@ namespace selenite
         std::string ca_pem;
         std::string cert_pem;
         std::string key_pem;
+        std::string seed_text;
+        std::string nkey_text;
+        std::string jwt_text;
+        std::string creds_text;
+        std::string creds_jwt;
+        std::string creds_seed;
+        SecretWipe secret_wipe{ { &key_pem, &seed_text, &jwt_text, &creds_text, &creds_jwt, &creds_seed } };
         if (options_index > 0)
         {
             state->has_name = table_string(L, options_index, "name", state->name);
             state->has_user = table_string(L, options_index, "user", state->user);
             state->has_pass = table_string(L, options_index, "pass", state->pass);
             state->has_token = table_string(L, options_index, "token", state->token);
+            table_string(L, options_index, "seed", seed_text);
+            table_string(L, options_index, "nkey", nkey_text);
+            table_string(L, options_index, "jwt", jwt_text);
+            table_string(L, options_index, "creds", creds_text);
             table_string(L, options_index, "inbox_prefix", state->inbox_prefix);
             state->verify_tls = table_bool(L, options_index, "verify_tls", true);
             table_string(L, options_index, "server_name", state->server_name);
@@ -5890,6 +8598,76 @@ namespace selenite
             state->server_name = state->host;
         }
 
+        seed_text = trim_ascii(seed_text);
+        nkey_text = trim_ascii(nkey_text);
+        jwt_text = trim_ascii(jwt_text);
+        if (!creds_text.empty())
+        {
+            if (!parse_nats_creds(creds_text, creds_jwt, creds_seed))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            if (jwt_text.empty())
+            {
+                jwt_text = creds_jwt;
+            }
+            if (seed_text.empty())
+            {
+                seed_text = creds_seed;
+            }
+        }
+        if (!seed_text.empty() && !ed25519_available())
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "crypto_unavailable");
+            return 2;
+        }
+        if (!seed_text.empty())
+        {
+            std::array<unsigned char, 32> decoded_seed{};
+            std::string derived_public;
+            if (!nkeys_decode_seed(seed_text, decoded_seed, derived_public))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            if (!nkey_text.empty() && nkey_text != derived_public)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            state->auth_seed = decoded_seed;
+            state->has_auth_seed = true;
+            state->auth_public_key = std::move(derived_public);
+        }
+        else if (!nkey_text.empty())
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "invalid_argument");
+            return 2;
+        }
+        if (!jwt_text.empty())
+        {
+            state->auth_jwt = std::move(jwt_text);
+            state->has_auth_jwt = true;
+            if (!state->has_auth_seed)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+        }
+        if (!nkey_text.empty() && !nkeys_validate_public(nkey_text))
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "invalid_argument");
+            return 2;
+        }
+
         if (!ca_pem.empty() || !cert_pem.empty() || !key_pem.empty())
         {
             if (!tls || cert_pem.empty() != key_pem.empty())
@@ -5905,7 +8683,7 @@ namespace selenite
         {
             try
             {
-                state->tls_context = make_nats_client_context(ca_pem, cert_pem, key_pem);
+                state->tls_context = make_nats_client_context(state->verify_tls, ca_pem, cert_pem, key_pem);
             }
             catch (const std::exception&)
             {
@@ -5938,5 +8716,10 @@ namespace selenite
     int nats_kv(lua_State* L)
     {
         return kv_handle_new(L);
+    }
+
+    int nats_object_store(lua_State* L)
+    {
+        return object_handle_new(L);
     }
 } // namespace selenite

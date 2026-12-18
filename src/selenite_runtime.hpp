@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -34,6 +35,10 @@ namespace selenite
     constexpr std::size_t k_buffer_size = 65536;
     constexpr std::size_t k_default_max_events = 512;
     constexpr std::size_t k_default_max_tasks = 128;
+    constexpr std::size_t k_default_max_callback_errors = 256;
+    constexpr std::size_t k_limit_max_callback_errors = 65536;
+    constexpr std::size_t k_default_max_callback_error_bytes = 1024 * 1024;
+    constexpr std::size_t k_limit_max_callback_error_bytes = 64 * 1024 * 1024;
 
     enum class handle_kind
     {
@@ -58,6 +63,9 @@ namespace selenite
         bool last_error_queue_full = false;
         std::size_t max_events = k_default_max_events;
         std::size_t max_tasks = k_default_max_tasks;
+        std::size_t errors_pending = 0;
+        std::size_t errors_dropped = 0;
+        std::size_t errors_total = 0;
         std::size_t io_workers = 1;
         std::size_t cpu_budget = 1;
         std::size_t cpu_workers = 0;
@@ -247,6 +255,13 @@ namespace selenite
 
         std::mutex errors_mutex;
         std::vector<CallbackError> errors;
+        std::size_t errors_bytes = 0;
+        std::size_t max_callback_errors = k_default_max_callback_errors;
+        std::size_t max_callback_error_bytes = k_default_max_callback_error_bytes;
+        std::atomic<std::size_t> errors_pending{ 0 };
+        std::atomic<std::size_t> errors_dropped{ 0 };
+        std::atomic<std::size_t> errors_total{ 0 };
+        std::condition_variable queue_cv;
         int on_error_ref = LUA_NOREF;
 
         std::mutex handles_mutex;
@@ -313,8 +328,12 @@ namespace selenite
         std::size_t queued_count();
         void configure(std::size_t capacity, queue_overflow_mode mode);
         void configure_pump(std::size_t max_events, std::size_t max_tasks);
+        void configure_errors(std::size_t max_entries, std::size_t max_bytes);
         std::size_t pump_max_events() const;
         std::size_t pump_max_tasks() const;
+        std::size_t error_max_entries();
+        std::size_t error_max_bytes();
+        bool wait_for_work(bool has_timeout, std::chrono::steady_clock::time_point deadline, bool include_errors = true);
         bool configure_io_threads(std::size_t count, std::string* error = nullptr);
         bool configure_io_threads_auto(std::string* error = nullptr);
         bool configure_io_threads(const std::string& value, std::string* error = nullptr);
@@ -331,8 +350,9 @@ namespace selenite
         std::size_t capacity();
         queue_overflow_mode overflow_mode_value();
         RuntimeStats stats();
-        void push_error(CallbackError error);
+        bool push_error(CallbackError error);
         std::vector<CallbackError> take_errors();
+        void requeue_errors(std::vector<CallbackError>& batch, std::size_t start);
     };
 
     std::string make_endpoint_key(const char* kind, const std::string& host, uint16_t port);
@@ -348,6 +368,8 @@ namespace selenite
     void unref_all(lua_State* L, Handle& h);
     void invoke_self(lua_State* L, const std::shared_ptr<Handle>& h, int ref, const std::function<int(lua_State*)>& push_args);
     void push_error_table(lua_State* L, const char* code, const std::string& message);
+    std::string lua_error_message(lua_State* L, int index);
+    bool pcall_callback(lua_State* L, int nargs, int nresults, const char* source);
     void report_callback_error(lua_State* L, const char* source, const char* message);
     void report_callback_error(lua_State* L, const char* source, const std::string& message);
     void report_callback_error(lua_State* L, const char* source);
@@ -361,8 +383,11 @@ namespace selenite
 
     int selenite_runtime(lua_State* L);
     int selenite_runtime_call(lua_State* L);
+    int selenite_runtime_poll(lua_State* L);
+    int selenite_runtime_errors(lua_State* L);
     int selenite_runtime_configure(lua_State* L);
     int selenite_runtime_stats(lua_State* L);
+    int selenite_runtime_wait(lua_State* L);
     int selenite_runtime_on_error(lua_State* L);
     int util_now(lua_State* L);
     int util_sleep(lua_State* L);

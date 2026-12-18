@@ -60,9 +60,12 @@ namespace selenite
         lua_createtable(L, 0, 8);
         lua_pushstring(L, SELENITE_VERSION);
         lua_setfield(L, -2, "version");
-        lua_createtable(L, 0, 3);
+        lua_createtable(L, 0, 6);
+        set_function(L, "poll", &selenite_runtime_poll);
+        set_function(L, "errors", &selenite_runtime_errors);
         set_function(L, "configure", &selenite_runtime_configure);
         set_function(L, "stats", &selenite_runtime_stats);
+        set_function(L, "wait", &selenite_runtime_wait);
         set_function(L, "on_error", &selenite_runtime_on_error);
         lua_createtable(L, 0, 1);
         lua_pushcclosure(L, &selenite_runtime_call, 0);
@@ -127,6 +130,7 @@ namespace selenite
         set_function(L, "connect", &nats_connect);
         set_function(L, "jetstream", &nats_jetstream);
         set_function(L, "kv", &nats_kv);
+        set_function(L, "object_store", &nats_object_store);
         lua_setfield(L, -2, "nats");
 
         lua_createtable(L, 0, 1);

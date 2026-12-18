@@ -1,4 +1,5 @@
 #include "selenite_mq.hpp"
+#include "selenite_socket_stream.hpp"
 
 #include <algorithm>
 #include <array>
@@ -610,12 +611,7 @@ namespace selenite
                 return;
             }
             int nargs = 1 + (push_args ? push_args(L) : 0);
-            if (lua_pcall(L, nargs, 0, 0) != 0)
-            {
-                const char* message = lua_tolstring(L, -1, nullptr);
-                report_callback_error(L, "callback", message);
-                lua_pop(L, 1);
-            }
+            pcall_callback(L, nargs, 0, "callback");
             lua_settop(L, top);
         }
 
@@ -758,12 +754,7 @@ namespace selenite
                     return true;
                 }
                 push_mq_error_table(L, event->code, event->message, client->id, event->mqtt_code, event->has_mqtt_code, event->reason_code);
-                if (lua_pcall(L, 2, 0, 0) != 0)
-                {
-                    const char* text = lua_tolstring(L, -1, nullptr);
-                    report_callback_error(L, "mq error callback", text);
-                    lua_pop(L, 1);
-                }
+                pcall_callback(L, 2, 0, "mq error callback");
                 lua_settop(L, top);
                 return true;
             }
@@ -859,12 +850,7 @@ namespace selenite
                     lua_setfield(L, -2, "retain");
                     lua_pushboolean(L, event->dup ? 1 : 0);
                     lua_setfield(L, -2, "dup");
-                    if (lua_pcall(L, 4, 0, 0) != 0)
-                    {
-                        const char* message = lua_tolstring(L, -1, nullptr);
-                        report_callback_error(L, "mq on_message", message);
-                        lua_pop(L, 1);
-                    }
+                    pcall_callback(L, 4, 0, "mq on_message");
                     lua_settop(L, top);
                 }
                 return true;
@@ -2526,7 +2512,8 @@ namespace selenite
         }
 
 #if SELENITE_ENABLE_TLS
-        std::shared_ptr<asio::ssl::context> make_mq_client_context(const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem)
+        std::shared_ptr<asio::ssl::context> make_mq_client_context(
+            bool verify_tls, const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem)
         {
             auto context = std::make_shared<asio::ssl::context>(asio::ssl::context::tls_client);
             context->set_options(
@@ -2541,18 +2528,14 @@ namespace selenite
                 context->use_certificate_chain(asio::buffer(cert_pem.data(), cert_pem.size()));
                 context->use_private_key(asio::buffer(key_pem.data(), key_pem.size()), asio::ssl::context::pem);
             }
-            asio::error_code ec;
-            if (!ca_pem.empty())
+            if (verify_tls)
             {
-                context->add_certificate_authority(asio::buffer(ca_pem.data(), ca_pem.size()), ec);
-                if (ec)
+                std::string trust_error;
+                configure_client_tls_trust(*context, ca_pem, trust_error);
+                if (!trust_error.empty())
                 {
-                    throw std::runtime_error("could not load ca_pem: " + ec.message());
+                    throw std::runtime_error("could not configure tls trust");
                 }
-            }
-            else
-            {
-                context->set_default_verify_paths(ec);
             }
             return context;
         }
@@ -2757,7 +2740,7 @@ namespace selenite
         {
             try
             {
-                state->tls_context = make_mq_client_context(ca_pem, cert_pem, key_pem);
+                state->tls_context = make_mq_client_context(state->verify_tls, ca_pem, cert_pem, key_pem);
             }
             catch (const std::exception&)
             {

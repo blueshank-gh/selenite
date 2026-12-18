@@ -327,12 +327,7 @@ namespace selenite
                 return;
             }
             int nargs = 1 + (push_args ? push_args(L) : 0);
-            if (lua_pcall(L, nargs, 0, 0) != 0)
-            {
-                const char* message = lua_tolstring(L, -1, nullptr);
-                report_callback_error(L, "rtc callback", message);
-                lua_pop(L, 1);
-            }
+            pcall_callback(L, nargs, 0, "rtc callback");
             lua_settop(L, top);
         }
 
@@ -351,12 +346,7 @@ namespace selenite
                 return;
             }
             int nargs = 1 + (push_args ? push_args(L) : 0);
-            if (lua_pcall(L, nargs, 0, 0) != 0)
-            {
-                const char* message = lua_tolstring(L, -1, nullptr);
-                report_callback_error(L, "rtc callback", message);
-                lua_pop(L, 1);
-            }
+            pcall_callback(L, nargs, 0, "rtc callback");
             lua_settop(L, top);
         }
 
@@ -588,12 +578,7 @@ namespace selenite
                     if (push_self_reference(L, peer->self_ref))
                     {
                         push_rtc_userdata(L, channel, "selenite.rtc.data_channel");
-                        if (lua_pcall(L, 2, 0, 0) != 0)
-                        {
-                            const char* message = lua_tolstring(L, -1, nullptr);
-                            report_callback_error(L, "rtc callback", message);
-                            lua_pop(L, 1);
-                        }
+                        pcall_callback(L, 2, 0, "rtc callback");
                     }
                 }
                 else

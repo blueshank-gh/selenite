@@ -1,5 +1,7 @@
 #include "selenite_runtime.hpp"
+#include "selenite_socket_stream.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -240,17 +242,6 @@ namespace selenite
         }
 
 #if SELENITE_ENABLE_TLS
-        std::shared_ptr<asio::ssl::context> make_client_context()
-        {
-            auto context = std::make_shared<asio::ssl::context>(asio::ssl::context::tls_client);
-            context->set_options(
-                asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 | asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1
-                | asio::ssl::context::no_tlsv1_1);
-            asio::error_code ec;
-            context->set_default_verify_paths(ec);
-            return context;
-        }
-
         std::shared_ptr<asio::ssl::context> make_server_context(const std::string& cert_pem, const std::string& key_pem)
         {
             auto context = std::make_shared<asio::ssl::context>(asio::ssl::context::tls_server);
@@ -948,7 +939,19 @@ namespace selenite
         bool tls_requested = table_bool(L, options, "tls", false);
         bool verify_tls = table_bool(L, options, "verify_tls", true);
         std::string server_name;
+        std::string ca_pem;
+        std::string cert_pem;
+        std::string key_pem;
         table_string(L, options, "server_name", server_name);
+        table_string(L, options, "ca_pem", ca_pem);
+        table_string(L, options, "cert_pem", cert_pem);
+        table_string(L, options, "key_pem", key_pem);
+        if ((!ca_pem.empty() || !cert_pem.empty() || !key_pem.empty()) && (!tls_requested || cert_pem.empty() != key_pem.empty()))
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "tls_config");
+            return 2;
+        }
 
 #if !SELENITE_ENABLE_TLS
         if (tls_requested)
@@ -971,17 +974,16 @@ namespace selenite
         std::shared_ptr<asio::ssl::context> tls_context;
         if (tls_requested)
         {
-            try
-            {
-                tls_context = make_client_context();
-            }
-            catch (const std::exception&)
+            std::string tls_error;
+            tls_context = make_client_tls_context(verify_tls, ca_pem, cert_pem, key_pem, tls_error);
+            if (!tls_context)
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "tls_config");
                 return 2;
             }
         }
+        std::fill(key_pem.begin(), key_pem.end(), '\0');
 #endif
 
         std::shared_ptr<Handle> h = make_handle(*rt, handle_kind::tcp_socket);

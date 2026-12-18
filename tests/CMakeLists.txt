@@ -668,6 +668,12 @@ if(SELENITE_TEST_LUA)
             --module $<TARGET_FILE:selenite_vjit>
             --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_nats_reconnect.lua"
     )
+    add_test(NAME e2e_nats_auth
+        COMMAND selenite_e2e_host
+            --lua "${SELENITE_TEST_LUA}"
+            --module $<TARGET_FILE:selenite_vjit>
+            --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_nats_auth.lua"
+    )
     add_test(NAME e2e_buffer
         COMMAND selenite_e2e_host
             --lua "${SELENITE_TEST_LUA}"
@@ -941,6 +947,7 @@ else()
     add_test(NAME e2e_nats COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_nats.lua")
     add_test(NAME e2e_nats_js COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_nats_js.lua")
     add_test(NAME e2e_nats_reconnect COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_nats_reconnect.lua")
+    add_test(NAME e2e_nats_auth COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_nats_auth.lua")
     add_test(NAME e2e_buffer COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_buffer.lua")
     add_test(NAME e2e_codecs COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_codecs.lua")
     add_test(NAME e2e_util COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_util.lua")

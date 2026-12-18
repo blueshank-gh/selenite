@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 
 namespace selenite
@@ -23,7 +24,16 @@ namespace selenite
 
         constexpr int k_weak_self_base = -3;
         constexpr const char* k_self_registry_key = "selenite.self.weak";
-        constexpr std::size_t k_max_callback_errors = 256;
+        constexpr std::size_t k_max_callback_error_message_bytes = 16384;
+
+        std::string clamp_callback_message(std::string text)
+        {
+            if (text.size() > k_max_callback_error_message_bytes)
+            {
+                text.resize(k_max_callback_error_message_bytes);
+            }
+            return text;
+        }
 
         void ensure_self_registry(lua_State* L)
         {
@@ -419,6 +429,7 @@ namespace selenite
         {
             return;
         }
+        queue_cv.notify_all();
         io_pool.begin_shutdown();
 
         std::vector<std::shared_ptr<Handle>> live;
@@ -613,6 +624,14 @@ namespace selenite
             http_client.reset();
         }
 
+        {
+            std::lock_guard<std::mutex> lock(errors_mutex);
+            errors.clear();
+            errors_bytes = 0;
+            errors_pending.store(0, std::memory_order_release);
+        }
+        queue_cv.notify_all();
+
         if (on_error_ref != LUA_NOREF && L != nullptr)
         {
             luaL_unref(L, LUA_REGISTRYINDEX, on_error_ref);
@@ -643,6 +662,7 @@ namespace selenite
             return false;
         }
         queue.push_back(std::move(fn));
+        queue_cv.notify_all();
         return true;
     }
 
@@ -668,6 +688,7 @@ namespace selenite
             return false;
         }
         event_queue.push_back(std::move(event));
+        queue_cv.notify_all();
         return true;
     }
 
@@ -679,6 +700,7 @@ namespace selenite
             return false;
         }
         completion_queue.push_back(std::move(fn));
+        queue_cv.notify_all();
         return true;
     }
 
@@ -695,6 +717,7 @@ namespace selenite
             return false;
         }
         completion_event_queue.push_back(std::move(event));
+        queue_cv.notify_all();
         return true;
     }
 
@@ -1145,6 +1168,59 @@ namespace selenite
         pump_max_tasks_.store(max_tasks, std::memory_order_relaxed);
     }
 
+    void Runtime::configure_errors(std::size_t max_entries, std::size_t max_bytes)
+    {
+        std::lock_guard<std::mutex> lock(errors_mutex);
+        max_callback_errors = max_entries;
+        max_callback_error_bytes = max_bytes;
+    }
+
+    std::size_t Runtime::error_max_entries()
+    {
+        std::lock_guard<std::mutex> lock(errors_mutex);
+        return max_callback_errors;
+    }
+
+    std::size_t Runtime::error_max_bytes()
+    {
+        std::lock_guard<std::mutex> lock(errors_mutex);
+        return max_callback_error_bytes;
+    }
+
+    bool Runtime::wait_for_work(bool has_timeout, std::chrono::steady_clock::time_point deadline, bool include_errors)
+    {
+        assert_owner_thread();
+        std::unique_lock<std::mutex> lock(queue_mutex);
+        auto has_work = [this, include_errors]() {
+            return !queue.empty()
+                || !completion_queue.empty()
+                || !event_queue.empty()
+                || !completion_event_queue.empty()
+                || !ready_tasks.empty()
+                || (include_errors && errors_pending.load(std::memory_order_acquire) > 0);
+        };
+        if (closed.load())
+        {
+            return false;
+        }
+        if (has_work())
+        {
+            return true;
+        }
+        auto ready = [&]() {
+            return closed.load() || has_work();
+        };
+        if (has_timeout)
+        {
+            queue_cv.wait_until(lock, deadline, ready);
+        }
+        else
+        {
+            queue_cv.wait(lock, ready);
+        }
+        return !closed.load() && has_work();
+    }
+
     std::size_t Runtime::pump_max_events() const
     {
         return pump_max_events_.load(std::memory_order_relaxed);
@@ -1181,6 +1257,9 @@ namespace selenite
         }
         out.dropped = dropped.load();
         out.last_error_queue_full = last_error_queue_full.load();
+        out.errors_pending = errors_pending.load(std::memory_order_acquire);
+        out.errors_dropped = errors_dropped.load(std::memory_order_acquire);
+        out.errors_total = errors_total.load(std::memory_order_acquire);
         out.io_workers = io_pool.worker_count();
         out.cpu_budget = io_pool.cpu_budget();
         const RuntimeCpuPoolDiagnostics cpu = cpu_pool.diagnostics();
@@ -1195,14 +1274,31 @@ namespace selenite
         return out;
     }
 
-    void Runtime::push_error(CallbackError error)
+    bool Runtime::push_error(CallbackError error)
     {
-        std::lock_guard<std::mutex> lock(errors_mutex);
-        if (errors.size() >= k_max_callback_errors)
+        error.message = clamp_callback_message(std::move(error.message));
+        bool accepted = false;
         {
-            return;
+            std::lock_guard<std::mutex> lock(errors_mutex);
+            ++errors_total;
+            const std::size_t bytes = error.source.size() + error.message.size();
+            if (errors.size() >= max_callback_errors || bytes > max_callback_error_bytes || errors_bytes + bytes > max_callback_error_bytes)
+            {
+                ++errors_dropped;
+            }
+            else
+            {
+                errors.push_back(std::move(error));
+                errors_bytes += bytes;
+                errors_pending.store(errors.size(), std::memory_order_release);
+                accepted = true;
+            }
         }
-        errors.push_back(std::move(error));
+        if (accepted)
+        {
+            queue_cv.notify_all();
+        }
+        return accepted;
     }
 
     std::vector<CallbackError> Runtime::take_errors()
@@ -1210,7 +1306,32 @@ namespace selenite
         std::lock_guard<std::mutex> lock(errors_mutex);
         std::vector<CallbackError> out;
         out.swap(errors);
+        errors_bytes = 0;
+        errors_pending.store(0, std::memory_order_release);
         return out;
+    }
+
+    void Runtime::requeue_errors(std::vector<CallbackError>& batch, std::size_t start)
+    {
+        if (start >= batch.size())
+        {
+            return;
+        }
+        std::vector<CallbackError> remaining;
+        remaining.reserve(batch.size() - start);
+        std::size_t bytes = 0;
+        for (std::size_t i = start; i < batch.size(); ++i)
+        {
+            bytes += batch[i].source.size() + batch[i].message.size();
+            remaining.push_back(std::move(batch[i]));
+        }
+        {
+            std::lock_guard<std::mutex> lock(errors_mutex);
+            errors.insert(errors.begin(), std::make_move_iterator(remaining.begin()), std::make_move_iterator(remaining.end()));
+            errors_bytes += bytes;
+            errors_pending.store(errors.size(), std::memory_order_release);
+        }
+        queue_cv.notify_all();
     }
 
     std::shared_ptr<Runtime> ensure_runtime(lua_State* L)
@@ -1369,27 +1490,76 @@ namespace selenite
         lua_setfield(L, -2, "message");
     }
 
+    std::string lua_error_message(lua_State* L, int index)
+    {
+        if (index < 0)
+        {
+            index = lua_gettop(L) + index + 1;
+        }
+        if (lua_type(L, index) == LUA_TSTRING || lua_type(L, index) == LUA_TNUMBER)
+        {
+            std::size_t length = 0;
+            const char* text = lua_tolstring(L, index, &length);
+            if (text != nullptr)
+            {
+                return std::string(text, length);
+            }
+        }
+        switch (lua_type(L, index))
+        {
+            case LUA_TNIL:
+                return "nil";
+            case LUA_TBOOLEAN:
+                return lua_toboolean(L, index) ? "true" : "false";
+            case LUA_TTABLE:
+                return "<table error>";
+            case LUA_TFUNCTION:
+                return "<function error>";
+            case LUA_TUSERDATA:
+            case LUA_TLIGHTUSERDATA:
+                return "<userdata error>";
+            case LUA_TTHREAD:
+                return "<thread error>";
+            default:
+                return "<non-string error>";
+        }
+    }
+
+    bool pcall_callback(lua_State* L, int nargs, int nresults, const char* source)
+    {
+        if (lua_pcall(L, nargs, nresults, 0) == 0)
+        {
+            return true;
+        }
+        std::string message = lua_error_message(L, -1);
+        lua_pop(L, 1);
+        report_callback_error(L, source, message);
+        return false;
+    }
+
     void report_callback_error(lua_State* L, const char* source, const char* message)
     {
-        const char* label = source != nullptr ? source : "callback";
-        std::string text = message != nullptr ? message : "<non-string error>";
-        std::fprintf(stderr, "selenite: %s: %s\n", label, text.c_str());
-        Runtime* rt = fetch_runtime_pointer(L);
-        if (rt != nullptr && !rt->closed.load())
-        {
-            rt->push_error(CallbackError{ std::string(label), std::move(text) });
-        }
+        report_callback_error(L, source, std::string(message != nullptr ? message : "<non-string error>"));
     }
 
     void report_callback_error(lua_State* L, const char* source, const std::string& message)
     {
-        report_callback_error(L, source, message.c_str());
+        const char* label = source != nullptr ? source : "callback";
+        std::string text = clamp_callback_message(message);
+        Runtime* rt = fetch_runtime_pointer(L);
+        if (rt != nullptr && !rt->closed.load())
+        {
+            if (!rt->push_error(CallbackError{ std::string(label), text }))
+            {
+                return;
+            }
+        }
+        std::fprintf(stderr, "selenite: %s: %s\n", label, text.c_str());
     }
 
     void report_callback_error(lua_State* L, const char* source)
     {
-        const char* message = lua_tolstring(L, -1, nullptr);
-        report_callback_error(L, source, message);
+        report_callback_error(L, source, lua_error_message(L, -1));
     }
 
     void invoke_self(lua_State* L, const std::shared_ptr<Handle>& h, int ref, const std::function<int(lua_State*)>& push_args)
@@ -1407,14 +1577,138 @@ namespace selenite
             return;
         }
         int nargs = 1 + (push_args ? push_args(L) : 0);
-        int status = lua_pcall(L, nargs, 0, 0);
-        if (status != 0)
-        {
-            const char* message = lua_tolstring(L, -1, nullptr);
-            report_callback_error(L, "callback", message);
-            lua_pop(L, 1);
-        }
+        pcall_callback(L, nargs, 0, "callback");
         lua_settop(L, top);
+    }
+
+    static void dispatch_runtime_errors(lua_State* L, Runtime& rt, std::vector<CallbackError>& errors, bool requeue_remaining)
+    {
+        int handler_ref = rt.on_error_ref;
+        if (handler_ref == LUA_NOREF || handler_ref == LUA_REFNIL)
+        {
+            if (requeue_remaining)
+            {
+                rt.requeue_errors(errors, 0);
+            }
+            return;
+        }
+        for (std::size_t i = 0; i < errors.size(); ++i)
+        {
+            if (rt.on_error_ref != handler_ref)
+            {
+                if (requeue_remaining)
+                {
+                    rt.requeue_errors(errors, i);
+                }
+                break;
+            }
+            const CallbackError& error = errors[i];
+            int top = lua_gettop(L);
+            lua_rawgeti(L, LUA_REGISTRYINDEX, handler_ref);
+            lua_createtable(L, 0, 2);
+            lua_pushlstring(L, error.source.data(), error.source.size());
+            lua_setfield(L, -2, "source");
+            lua_pushlstring(L, error.message.data(), error.message.size());
+            lua_setfield(L, -2, "message");
+            if (lua_pcall(L, 1, 0, 0) != 0)
+            {
+                std::string failure = lua_error_message(L, -1);
+                lua_pop(L, 1);
+                report_callback_error(L, "on_error", failure);
+            }
+            lua_settop(L, top);
+        }
+    }
+
+    namespace
+    {
+        struct RuntimePumpOptions
+        {
+            std::size_t max_events = k_default_max_events;
+            std::size_t max_tasks = k_default_max_tasks;
+        };
+
+        RuntimePumpOptions read_runtime_pump_options(lua_State* L, Runtime& rt, int options_index)
+        {
+            RuntimePumpOptions options{ rt.pump_max_events(), rt.pump_max_tasks() };
+            if (options_index > 0 && lua_gettop(L) >= options_index && lua_type(L, options_index) == LUA_TTABLE)
+            {
+                lua_getfield(L, options_index, "max_events");
+                if (lua_type(L, -1) == LUA_TNUMBER)
+                {
+                    long long value = static_cast<long long>(lua_tointeger(L, -1));
+                    if (value > 0)
+                    {
+                        options.max_events = static_cast<std::size_t>(value);
+                    }
+                }
+                lua_pop(L, 1);
+                lua_getfield(L, options_index, "max_tasks");
+                if (lua_type(L, -1) == LUA_TNUMBER)
+                {
+                    long long value = static_cast<long long>(lua_tointeger(L, -1));
+                    if (value > 0)
+                    {
+                        options.max_tasks = static_cast<std::size_t>(value);
+                    }
+                }
+                lua_pop(L, 1);
+            }
+            return options;
+        }
+
+        void push_runtime_stats(lua_State* L, const RuntimeStats& stats);
+
+        void push_runtime_pump_stats(lua_State* L, const RuntimeStats& stats, std::size_t drained, std::size_t handles)
+        {
+            push_runtime_stats(L, stats);
+            lua_pushinteger(L, static_cast<lua_Integer>(drained));
+            lua_setfield(L, -2, "drained");
+            lua_pushinteger(L, static_cast<lua_Integer>(handles));
+            lua_setfield(L, -2, "handles");
+        }
+
+        void push_runtime_errors_table(lua_State* L, const std::vector<CallbackError>& errors)
+        {
+            lua_createtable(L, static_cast<int>(errors.size()), 0);
+            for (std::size_t i = 0; i < errors.size(); ++i)
+            {
+                lua_createtable(L, 0, 2);
+                lua_pushlstring(L, errors[i].source.data(), errors[i].source.size());
+                lua_setfield(L, -2, "source");
+                lua_pushlstring(L, errors[i].message.data(), errors[i].message.size());
+                lua_setfield(L, -2, "message");
+                lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+            }
+        }
+    } // namespace
+
+    static int selenite_runtime_poll_impl(lua_State* L, int options_index)
+    {
+        if (g_in_runtime)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "reentrant");
+            return 2;
+        }
+
+        std::shared_ptr<Runtime> rt = get_runtime(L);
+        if (!rt)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "no runtime");
+            return 2;
+        }
+        rt->assert_owner_thread();
+
+        RuntimePumpOptions options = read_runtime_pump_options(L, *rt, options_index);
+        g_in_runtime = true;
+        std::size_t drained = rt->drain(options.max_events);
+        rt->resume_ready_tasks(L, options.max_tasks);
+        g_in_runtime = false;
+
+        push_runtime_pump_stats(L, rt->stats(), drained, rt->handle_count());
+        return 1;
     }
 
     static int selenite_runtime_impl(lua_State* L, int options_index)
@@ -1435,115 +1729,16 @@ namespace selenite
         }
         rt->assert_owner_thread();
 
-        std::size_t max_events = rt->pump_max_events();
-        std::size_t max_tasks = rt->pump_max_tasks();
-        if (options_index > 0 && lua_gettop(L) >= options_index && lua_type(L, options_index) == LUA_TTABLE)
-        {
-            lua_getfield(L, options_index, "max_events");
-            if (lua_type(L, -1) == LUA_TNUMBER)
-            {
-                long long value = static_cast<long long>(lua_tointeger(L, -1));
-                if (value > 0)
-                {
-                    max_events = static_cast<std::size_t>(value);
-                }
-            }
-            lua_pop(L, 1);
-            lua_getfield(L, options_index, "max_tasks");
-            if (lua_type(L, -1) == LUA_TNUMBER)
-            {
-                long long value = static_cast<long long>(lua_tointeger(L, -1));
-                if (value > 0)
-                {
-                    max_tasks = static_cast<std::size_t>(value);
-                }
-            }
-            lua_pop(L, 1);
-        }
-
+        RuntimePumpOptions options = read_runtime_pump_options(L, *rt, options_index);
         g_in_runtime = true;
-        std::size_t drained = rt->drain(max_events);
-        rt->resume_ready_tasks(L, max_tasks);
+        std::size_t drained = rt->drain(options.max_events);
+        rt->resume_ready_tasks(L, options.max_tasks);
         std::vector<CallbackError> errors = rt->take_errors();
-        int handler_ref = rt->on_error_ref;
-        if (handler_ref != LUA_NOREF)
-        {
-            for (const CallbackError& error : errors)
-            {
-                if (rt->on_error_ref != handler_ref)
-                {
-                    break;
-                }
-                lua_rawgeti(L, LUA_REGISTRYINDEX, handler_ref);
-                lua_createtable(L, 0, 2);
-                lua_pushlstring(L, error.source.data(), error.source.size());
-                lua_setfield(L, -2, "source");
-                lua_pushlstring(L, error.message.data(), error.message.size());
-                lua_setfield(L, -2, "message");
-                if (lua_pcall(L, 1, 0, 0) != 0)
-                {
-                    lua_pop(L, 1);
-                }
-            }
-        }
+        dispatch_runtime_errors(L, *rt, errors, false);
         g_in_runtime = false;
 
-        RuntimeStats stats = rt->stats();
-        lua_createtable(L, 0, 17);
-        lua_pushinteger(L, static_cast<lua_Integer>(drained));
-        lua_setfield(L, -2, "drained");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.queued));
-        lua_setfield(L, -2, "queued");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.completions));
-        lua_setfield(L, -2, "completions");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.capacity));
-        lua_setfield(L, -2, "capacity");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.max_events));
-        lua_setfield(L, -2, "max_events");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.max_tasks));
-        lua_setfield(L, -2, "max_tasks");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.dropped));
-        lua_setfield(L, -2, "dropped");
-        lua_pushstring(L, stats.overflow == queue_overflow_mode::error ? "error" : "drop");
-        lua_setfield(L, -2, "overflow");
-        if (stats.last_error_queue_full)
-        {
-            lua_pushstring(L, "queue_full");
-            lua_setfield(L, -2, "last_error");
-        }
-        lua_pushinteger(L, static_cast<lua_Integer>(rt->handle_count()));
-        lua_setfield(L, -2, "handles");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.io_workers));
-        lua_setfield(L, -2, "io_workers");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_budget));
-        lua_setfield(L, -2, "cpu_budget");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_workers));
-        lua_setfield(L, -2, "cpu_workers");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_workers_requested));
-        lua_setfield(L, -2, "cpu_workers_requested");
-        lua_pushboolean(L, stats.cpu_force ? 1 : 0);
-        lua_setfield(L, -2, "cpu_force");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_pool_submissions));
-        lua_setfield(L, -2, "cpu_pool_submissions");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_inline_fallbacks));
-        lua_setfield(L, -2, "cpu_inline_fallbacks");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_queue_waits));
-        lua_setfield(L, -2, "cpu_queue_waits");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_cancellations));
-        lua_setfield(L, -2, "cpu_cancellations");
-        lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_rejected_jobs));
-        lua_setfield(L, -2, "cpu_rejected_jobs");
-
-        lua_createtable(L, static_cast<int>(errors.size()), 0);
-        for (std::size_t i = 0; i < errors.size(); ++i)
-        {
-            lua_createtable(L, 0, 2);
-            lua_pushlstring(L, errors[i].source.data(), errors[i].source.size());
-            lua_setfield(L, -2, "source");
-            lua_pushlstring(L, errors[i].message.data(), errors[i].message.size());
-            lua_setfield(L, -2, "message");
-            lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
-        }
+        push_runtime_pump_stats(L, rt->stats(), drained, rt->handle_count());
+        push_runtime_errors_table(L, errors);
         return 2;
     }
 
@@ -1552,11 +1747,41 @@ namespace selenite
         return selenite_runtime_impl(L, 1);
     }
 
+    int selenite_runtime_poll(lua_State* L)
+    {
+        return selenite_runtime_poll_impl(L, 1);
+    }
+
+    int selenite_runtime_errors(lua_State* L)
+    {
+        if (g_in_runtime)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "reentrant");
+            return 2;
+        }
+        std::shared_ptr<Runtime> rt = get_runtime(L);
+        if (!rt)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "no runtime");
+            return 2;
+        }
+        rt->assert_owner_thread();
+
+        g_in_runtime = true;
+        std::vector<CallbackError> errors = rt->take_errors();
+        dispatch_runtime_errors(L, *rt, errors, false);
+        g_in_runtime = false;
+        push_runtime_errors_table(L, errors);
+        return 1;
+    }
+
     namespace
     {
         void push_runtime_stats(lua_State* L, const RuntimeStats& stats)
         {
-            lua_createtable(L, 0, 15);
+            lua_createtable(L, 0, 18);
             lua_pushinteger(L, static_cast<lua_Integer>(stats.queued));
             lua_setfield(L, -2, "queued");
             lua_pushinteger(L, static_cast<lua_Integer>(stats.completions));
@@ -1567,6 +1792,12 @@ namespace selenite
             lua_setfield(L, -2, "max_events");
             lua_pushinteger(L, static_cast<lua_Integer>(stats.max_tasks));
             lua_setfield(L, -2, "max_tasks");
+            lua_pushinteger(L, static_cast<lua_Integer>(stats.errors_pending));
+            lua_setfield(L, -2, "errors_pending");
+            lua_pushinteger(L, static_cast<lua_Integer>(stats.errors_dropped));
+            lua_setfield(L, -2, "errors_dropped");
+            lua_pushinteger(L, static_cast<lua_Integer>(stats.errors_total));
+            lua_setfield(L, -2, "errors_total");
             lua_pushinteger(L, static_cast<lua_Integer>(stats.dropped));
             lua_setfield(L, -2, "dropped");
             lua_pushstring(L, stats.overflow == queue_overflow_mode::error ? "error" : "drop");
@@ -1667,6 +1898,8 @@ namespace selenite
         std::size_t capacity = rt->capacity();
         std::size_t pump_max_events = rt->pump_max_events();
         std::size_t pump_max_tasks = rt->pump_max_tasks();
+        std::size_t max_errors = rt->error_max_entries();
+        std::size_t max_error_bytes = rt->error_max_bytes();
         queue_overflow_mode mode = rt->overflow_mode_value();
         bool has_io_threads = false;
         bool io_threads_auto = false;
@@ -1769,6 +2002,28 @@ namespace selenite
         }
         if (!read_pump_field("max_tasks", "max_tasks must be a positive integer", pump_max_tasks))
         {
+            return 3;
+        }
+        if (!read_pump_field("max_errors", "max_errors must be a positive integer", max_errors))
+        {
+            return 3;
+        }
+        if (!read_pump_field("max_error_bytes", "max_error_bytes must be a positive integer", max_error_bytes))
+        {
+            return 3;
+        }
+        if (max_errors > k_limit_max_callback_errors)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "invalid_argument");
+            lua_pushstring(L, "max_errors is out of range");
+            return 3;
+        }
+        if (max_error_bytes > k_limit_max_callback_error_bytes)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "invalid_argument");
+            lua_pushstring(L, "max_error_bytes is out of range");
             return 3;
         }
 
@@ -1936,6 +2191,7 @@ namespace selenite
 
         rt->configure(capacity, mode);
         rt->configure_pump(pump_max_events, pump_max_tasks);
+        rt->configure_errors(max_errors, max_error_bytes);
         push_runtime_stats(L, rt->stats());
         return 1;
     }
@@ -1951,6 +2207,48 @@ namespace selenite
         }
         rt->assert_owner_thread();
         push_runtime_stats(L, rt->stats());
+        return 1;
+    }
+
+    int selenite_runtime_wait(lua_State* L)
+    {
+        if (g_in_runtime)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "reentrant");
+            return 2;
+        }
+        std::shared_ptr<Runtime> rt = get_runtime(L);
+        if (!rt)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "no runtime");
+            return 2;
+        }
+        rt->assert_owner_thread();
+
+        bool has_timeout = false;
+        double timeout = 0.0;
+        if (!lua_isnoneornil(L, 1))
+        {
+            if (lua_type(L, 1) != LUA_TNUMBER)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            timeout = static_cast<double>(lua_tonumber(L, 1));
+            if (!std::isfinite(timeout) || timeout < 0.0)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            has_timeout = true;
+        }
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(timeout));
+        const bool ready = rt->wait_for_work(has_timeout, deadline);
+        lua_pushboolean(L, ready ? 1 : 0);
         return 1;
     }
 
@@ -2179,26 +2477,19 @@ namespace selenite
             if (rt->on_error_ref != LUA_NOREF)
             {
                 std::vector<CallbackError> errors = rt->take_errors();
-                int handler_ref = rt->on_error_ref;
-                for (const CallbackError& error : errors)
-                {
-                    if (rt->on_error_ref != handler_ref)
-                    {
-                        break;
-                    }
-                    lua_rawgeti(L, LUA_REGISTRYINDEX, handler_ref);
-                    lua_createtable(L, 0, 2);
-                    lua_pushlstring(L, error.source.data(), error.source.size());
-                    lua_setfield(L, -2, "source");
-                    lua_pushlstring(L, error.message.data(), error.message.size());
-                    lua_setfield(L, -2, "message");
-                    if (lua_pcall(L, 1, 0, 0) != 0)
-                    {
-                        lua_pop(L, 1);
-                    }
-                }
+                dispatch_runtime_errors(L, *rt, errors, true);
             }
             g_in_runtime = false;
+        }
+
+        void wait_for_runtime_work(lua_State* L, bool has_timeout, std::chrono::steady_clock::time_point deadline)
+        {
+            if (auto rt = get_runtime(L))
+            {
+                rt->wait_for_work(has_timeout, deadline, false);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
 
         struct PromiseState : std::enable_shared_from_this<PromiseState>, EventTargetBase
@@ -3149,7 +3440,7 @@ namespace selenite
                 has_timeout = true;
             }
             promise->handled = true;
-            auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout);
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(timeout));
             while (!promise->settled)
             {
                 pump_runtime_once(L);
@@ -3167,7 +3458,7 @@ namespace selenite
                     lua_setfield(L, -2, "message");
                     return 2;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                wait_for_runtime_work(L, has_timeout, deadline);
             }
             promise->push_result(L);
             return 2;
@@ -3197,7 +3488,7 @@ namespace selenite
             }
         }
 
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(timeout));
 
         lua_State* co = lua_newthread(L);
         auto context = std::make_shared<AwaitContext>();
@@ -3272,7 +3563,7 @@ namespace selenite
                     lua_pushstring(L, "timeout");
                     return 2;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                wait_for_runtime_work(L, has_timeout, deadline);
             }
 
             int nargs = context->nargs;
@@ -3516,6 +3807,7 @@ namespace selenite
         }
         task->queued = true;
         ready_tasks.push_back(task);
+        queue_cv.notify_all();
     }
 
     void Runtime::resume_ready_tasks(lua_State* L, std::size_t max_resumes)

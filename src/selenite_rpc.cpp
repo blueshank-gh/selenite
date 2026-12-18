@@ -739,12 +739,7 @@ namespace selenite
             int top = lua_gettop(L);
             lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
             int nargs = push_args ? push_args(L) : 0;
-            if (lua_pcall(L, nargs, 0, 0) != 0)
-            {
-                const char* message = lua_tolstring(L, -1, nullptr);
-                report_callback_error(L, "callback", message);
-                lua_pop(L, 1);
-            }
+            pcall_callback(L, nargs, 0, "callback");
             lua_settop(L, top);
         }
 
