@@ -103,6 +103,26 @@ namespace selenite
             return server.lock();
         }
 
+        void HttpConnection::apply_tunables(const std::shared_ptr<const HttpServerTunables>& limits)
+        {
+            if (!limits)
+            {
+                return;
+            }
+            post_action([limits](HttpConnection& conn) {
+                if (conn.protocol)
+                {
+                    conn.protocol->update_tunables(*limits);
+                }
+            });
+        }
+
+        std::shared_ptr<const HttpServerTunables> HttpConnection::current_tunables() const
+        {
+            auto owner = server.lock();
+            return owner ? owner->snapshot() : nullptr;
+        }
+
         void HttpConnection::start()
         {
             auto self = shared_from_this();
@@ -232,9 +252,9 @@ namespace selenite
             std::size_t limit = 1024 * 1024;
             if (auto owner = server.lock())
             {
-                limit = owner->options.write_high_water;
+                limit = owner->snapshot()->write_high_water;
             }
-            return pending_write_bytes.load() + bytes <= limit;
+            return limit == 0 || pending_write_bytes.load() + bytes <= limit;
         }
 
         void HttpConnection::append_output(std::string data)
@@ -435,7 +455,7 @@ namespace selenite
             {
                 return timeout_ms;
             }
-            long idle = owner->options.idle_timeout_ms;
+            long idle = owner->snapshot()->idle_timeout_ms;
             if (idle <= 0)
             {
                 return timeout_ms;
@@ -450,13 +470,13 @@ namespace selenite
         long HttpConnection::max_header_timeout() const
         {
             auto owner = server.lock();
-            return cap_idle_timeout(owner ? owner->options.header_timeout_ms : 30000);
+            return cap_idle_timeout(owner ? owner->snapshot()->header_timeout_ms : 30000);
         }
 
         long HttpConnection::keep_alive_timeout() const
         {
             auto owner = server.lock();
-            return cap_idle_timeout(owner ? owner->options.keep_alive_timeout_ms : 60000);
+            return cap_idle_timeout(owner ? owner->snapshot()->keep_alive_timeout_ms : 60000);
         }
 
         void HttpConnection::arm_write_timer()
@@ -465,7 +485,7 @@ namespace selenite
             long ms = 30000;
             if (auto owner = server.lock())
             {
-                ms = owner->options.write_timeout_ms;
+                ms = owner->snapshot()->write_timeout_ms;
             }
             asio::error_code ec;
             write_timer.cancel();
@@ -714,6 +734,10 @@ namespace selenite
                 return;
             }
             current_stream = std::make_shared<Http1Stream>(connection, conn->io(), HttpRequest());
+            if (auto owner = conn->lock_server())
+            {
+                current_stream->capture_request_limits(*owner->snapshot());
+            }
             conn->register_stream(current_stream);
         }
 
@@ -827,9 +851,10 @@ namespace selenite
                     std::size_t limit = 65536;
                     if (auto owner = conn->lock_server())
                     {
-                        limit = owner->options.max_header_bytes * 2 + 65536;
+                        const std::size_t max_header_bytes = owner->snapshot()->max_header_bytes;
+                        limit = max_header_bytes > 0 ? max_header_bytes * 2 + 65536 : 0;
                     }
-                    if (incoming.size() > limit)
+                    if (limit > 0 && incoming.size() > limit)
                     {
                         conn->close_now(true);
                         return;
@@ -1002,6 +1027,10 @@ namespace selenite
                 current_stream.reset();
             }
             current_stream = std::make_shared<Http1Stream>(connection, conn->io(), HttpRequest());
+            if (auto owner = conn->lock_server())
+            {
+                current_stream->capture_request_limits(*owner->snapshot());
+            }
             conn->register_stream(current_stream);
         }
 
@@ -1088,9 +1117,49 @@ namespace selenite
             , options(std::move(opts))
             , handler(std::move(request_handler))
         {
+            tunables = std::make_shared<HttpServerTunables>(static_cast<const HttpServerTunables&>(options));
         }
 
         HttpServerCore::~HttpServerCore() = default;
+
+        std::shared_ptr<const HttpServerTunables> HttpServerCore::snapshot() const
+        {
+            std::lock_guard<std::mutex> lock(tunables_mutex);
+            return tunables;
+        }
+
+        bool HttpServerCore::configure(const HttpServerTunablesPatch& patch, std::string& error_code)
+        {
+            if (stopped.load())
+            {
+                error_code = "closed";
+                return false;
+            }
+            auto next = std::make_shared<HttpServerTunables>(*snapshot());
+            patch.apply(*next);
+            {
+                std::lock_guard<std::mutex> lock(tunables_mutex);
+                if (stopped.load())
+                {
+                    error_code = "closed";
+                    return false;
+                }
+                tunables = next;
+            }
+            std::vector<std::shared_ptr<HttpConnection>> snapshot;
+            {
+                std::lock_guard<std::mutex> lock(connections_mutex);
+                snapshot.assign(connections.begin(), connections.end());
+            }
+            for (auto& conn : snapshot)
+            {
+                if (conn)
+                {
+                    conn->apply_tunables(next);
+                }
+            }
+            return true;
+        }
 
         void HttpServerCore::add_connection(const std::shared_ptr<HttpConnection>& conn)
         {

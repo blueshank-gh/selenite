@@ -295,23 +295,47 @@ namespace selenite
         }
 
         void Http2Stream::add_header(
-            const std::uint8_t* name, std::size_t namelen, const std::uint8_t* value, std::size_t valuelen, std::size_t max_header_bytes,
-            std::size_t max_headers, std::size_t max_header_list_size)
+            const std::uint8_t* name, std::size_t namelen, const std::uint8_t* value, std::size_t valuelen, const HttpServerTunables& limits)
         {
             if (headers_complete || reject_set || header_invalid)
             {
                 return;
             }
             ++header_count;
-            if (max_headers > 0 && header_count > max_headers)
+            if (limits.max_headers > 0 && header_count > limits.max_headers)
             {
                 reject_set = true;
                 reject_status = 431;
                 reject_body = "too many headers";
                 return;
             }
+            if (limits.max_header_name_bytes > 0 && namelen > limits.max_header_name_bytes)
+            {
+                reject_set = true;
+                reject_status = 431;
+                reject_body = "request header name too large";
+                return;
+            }
+            const bool is_path = namelen == 5 && std::memcmp(name, ":path", 5) == 0;
+            if (is_path)
+            {
+                if (limits.max_url_bytes > 0 && valuelen > limits.max_url_bytes)
+                {
+                    reject_set = true;
+                    reject_status = 414;
+                    reject_body = "uri too long";
+                    return;
+                }
+            }
+            else if (limits.max_header_value_bytes > 0 && valuelen > limits.max_header_value_bytes)
+            {
+                reject_set = true;
+                reject_status = 431;
+                reject_body = "request header value too large";
+                return;
+            }
             header_list_size += namelen + valuelen + 32;
-            if (max_header_list_size > 0 && header_list_size > max_header_list_size)
+            if (limits.max_header_list_size > 0 && header_list_size > limits.max_header_list_size)
             {
                 reject_set = true;
                 reject_status = 431;
@@ -319,7 +343,7 @@ namespace selenite
                 return;
             }
             header_bytes += namelen + valuelen;
-            if (max_header_bytes > 0 && header_bytes > max_header_bytes)
+            if (limits.max_header_bytes > 0 && header_bytes > limits.max_header_bytes)
             {
                 reject_set = true;
                 reject_status = 431;
@@ -449,7 +473,7 @@ namespace selenite
             request_data.headers.emplace_back(std::move(hname), std::move(hvalue));
         }
 
-        void Http2Stream::finalize_request_headers(HttpConnection& conn, const HttpServerOptions& options)
+        void Http2Stream::finalize_request_headers(HttpConnection& conn, const HttpServerTunables& options)
         {
             if (headers_complete)
             {
@@ -911,34 +935,9 @@ namespace selenite
             }
             if (auto core = conn->lock_server())
             {
-                max_header_bytes = core->options.max_header_bytes;
-                max_header_list_size = core->options.max_header_list_size;
-                max_headers = core->options.max_headers;
-                max_body_bytes = core->options.max_body_bytes;
-                max_concurrent_streams = core->options.max_concurrent_streams;
-                stream_buffer_bytes = core->options.stream_buffer_bytes;
-                write_high_water = core->options.write_high_water;
-                shutdown_timeout_ms = core->options.shutdown_timeout_ms;
+                tunables = *core->snapshot();
             }
-            std::size_t effective_streams = max_concurrent_streams > 0 ? max_concurrent_streams : 100;
-            if (stream_buffer_bytes > 0)
-            {
-                std::size_t product = saturating_mul(stream_buffer_bytes, effective_streams);
-                connection_buffer_limit = std::max(stream_buffer_bytes, std::min(product, kHttp2ConnectionBufferFloor));
-            }
-            else
-            {
-                connection_buffer_limit = kHttp2ConnectionBufferFloor;
-            }
-            if (max_body_bytes > 0)
-            {
-                std::size_t product = saturating_mul(max_body_bytes, effective_streams);
-                connection_body_limit = std::max(max_body_bytes, std::min(product, kHttp2ConnectionBufferFloor));
-            }
-            else
-            {
-                connection_body_limit = kHttp2ConnectionBufferFloor;
-            }
+            recompute_limits();
             stream_window_start = std::chrono::steady_clock::now();
             streams_opened_in_window = 0;
             nghttp2_session_callbacks* callbacks = nullptr;
@@ -981,12 +980,14 @@ namespace selenite
                 entry.value = value;
                 settings.push_back(entry);
             };
-            std::size_t header_list_limit = max_header_list_size == 0 ? 0xFFFFFFFFu : std::min<std::size_t>(max_header_list_size, 0xFFFFFFFFu);
+            std::size_t header_list_limit = tunables.max_header_list_size == 0 ? 0xFFFFFFFFu
+                                                                               : std::min<std::size_t>(tunables.max_header_list_size, 0xFFFFFFFFu);
             add_setting(NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, static_cast<std::uint32_t>(header_list_limit));
-            if (max_concurrent_streams > 0)
+            if (tunables.max_concurrent_streams > 0)
             {
                 add_setting(
-                    NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, static_cast<std::uint32_t>(std::min<std::size_t>(max_concurrent_streams, 0xFFFFFFFFu)));
+                    NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS,
+                    static_cast<std::uint32_t>(std::min<std::size_t>(tunables.max_concurrent_streams, 0xFFFFFFFFu)));
             }
             add_setting(NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, static_cast<std::uint32_t>(kHttp2LocalStreamWindow));
             add_setting(NGHTTP2_SETTINGS_ENABLE_PUSH, 0);
@@ -1058,6 +1059,86 @@ namespace selenite
             maybe_close_when_idle();
         }
 
+        void Http2Connection::recompute_limits()
+        {
+            const std::size_t effective_streams = tunables.max_concurrent_streams > 0 ? tunables.max_concurrent_streams : 100;
+            if (tunables.stream_buffer_bytes > 0)
+            {
+                std::size_t product = saturating_mul(tunables.stream_buffer_bytes, effective_streams);
+                connection_buffer_limit = std::max(tunables.stream_buffer_bytes, std::min(product, kHttp2ConnectionBufferFloor));
+            }
+            else
+            {
+                connection_buffer_limit = kHttp2ConnectionBufferFloor;
+            }
+            if (tunables.max_body_bytes > 0)
+            {
+                std::size_t product = saturating_mul(tunables.max_body_bytes, effective_streams);
+                connection_body_limit = std::max(tunables.max_body_bytes, std::min(product, kHttp2ConnectionBufferFloor));
+            }
+            else
+            {
+                connection_body_limit = kHttp2ConnectionBufferFloor;
+            }
+        }
+
+        void Http2Connection::submit_settings_update(bool stream_limit_changed, bool header_list_changed)
+        {
+            if (!session)
+            {
+                return;
+            }
+            std::vector<nghttp2_settings_entry> settings;
+            auto add_setting = [&settings](nghttp2_settings_id id, std::uint32_t value) {
+                nghttp2_settings_entry entry{};
+                entry.settings_id = id;
+                entry.value = value;
+                settings.push_back(entry);
+            };
+            if (header_list_changed)
+            {
+                const std::size_t header_list_limit = tunables.max_header_list_size == 0
+                    ? 0xFFFFFFFFu
+                    : std::min<std::size_t>(tunables.max_header_list_size, 0xFFFFFFFFu);
+                add_setting(NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, static_cast<std::uint32_t>(header_list_limit));
+            }
+            if (stream_limit_changed && tunables.max_concurrent_streams > 0)
+            {
+                add_setting(
+                    NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS,
+                    static_cast<std::uint32_t>(std::min<std::size_t>(tunables.max_concurrent_streams, 0xFFFFFFFFu)));
+            }
+            if (settings.empty())
+            {
+                return;
+            }
+            int rv = nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, settings.data(), settings.size());
+            if (rv != 0)
+            {
+                pending_session_error = rv;
+            }
+        }
+
+        void Http2Connection::update_tunables(const HttpServerTunables& limits)
+        {
+            assert_on_io();
+            auto conn = connection.lock();
+            if (!conn || conn->is_closed())
+            {
+                return;
+            }
+            const bool stream_limit_changed = limits.max_concurrent_streams != tunables.max_concurrent_streams;
+            const bool header_list_changed = limits.max_header_list_size != tunables.max_header_list_size;
+            tunables = limits;
+            recompute_limits();
+            if (!session || (!stream_limit_changed && !header_list_changed))
+            {
+                return;
+            }
+            submit_settings_update(stream_limit_changed, header_list_changed);
+            flush_send();
+        }
+
         void Http2Connection::add_total_buffered(std::size_t bytes)
         {
             if (bytes > 0)
@@ -1090,18 +1171,18 @@ namespace selenite
             {
                 return false;
             }
-            if (stream_buffer_bytes > 0)
+            if (tunables.stream_buffer_bytes > 0)
             {
                 std::size_t current = stream.buffered_out_bytes.load();
-                if (current + bytes > stream_buffer_bytes)
+                if (current + bytes > tunables.stream_buffer_bytes)
                 {
                     return false;
                 }
             }
-            if (write_high_water > 0)
+            if (tunables.write_high_water > 0)
             {
                 std::size_t conn_pending = conn->pending_write_bytes.load();
-                if (conn_pending + bytes > write_high_water)
+                if (conn_pending + bytes > tunables.write_high_water)
                 {
                     return false;
                 }
@@ -1168,7 +1249,7 @@ namespace selenite
                 return false;
             }
             std::size_t buffered = stream.buffered_out_bytes.load();
-            if (stream_buffer_bytes > 0 && buffered > stream_buffer_bytes / 2)
+            if (tunables.stream_buffer_bytes > 0 && buffered > tunables.stream_buffer_bytes / 2)
             {
                 return false;
             }
@@ -1176,7 +1257,7 @@ namespace selenite
             {
                 return false;
             }
-            if (write_high_water > 0 && conn->pending_write_bytes.load() > write_high_water / 2)
+            if (tunables.write_high_water > 0 && conn->pending_write_bytes.load() > tunables.write_high_water / 2)
             {
                 return false;
             }
@@ -1212,7 +1293,8 @@ namespace selenite
                 stream_window_start = now;
                 streams_opened_in_window = 0;
             }
-            std::size_t limit = max_concurrent_streams > 0 ? std::max<std::size_t>(100, saturating_mul(max_concurrent_streams, 4)) : 400;
+            std::size_t limit = tunables.max_concurrent_streams > 0 ? std::max<std::size_t>(100, saturating_mul(tunables.max_concurrent_streams, 4))
+                                                                    : 400;
             if (streams_opened_in_window >= limit)
             {
                 return false;
@@ -1500,7 +1582,7 @@ namespace selenite
             {
                 return 0;
             }
-            if (max_concurrent_streams > 0 && streams.size() >= max_concurrent_streams)
+            if (tunables.max_concurrent_streams > 0 && streams.size() >= tunables.max_concurrent_streams)
             {
                 return 0;
             }
@@ -1514,6 +1596,14 @@ namespace selenite
                 return 0;
             }
             auto stream = std::make_shared<Http2Stream>(connection, conn->io(), stream_id, weak_from_this());
+            if (auto core = conn->lock_server())
+            {
+                stream->limits = *core->snapshot();
+            }
+            else
+            {
+                stream->limits = tunables;
+            }
             conn->register_stream(stream);
             streams.emplace(stream_id, std::move(stream));
             return 0;
@@ -1533,7 +1623,7 @@ namespace selenite
             {
                 return 0;
             }
-            stream->add_header(name, namelen, value, valuelen, self->max_header_bytes, self->max_headers, self->max_header_list_size);
+            stream->add_header(name, namelen, value, valuelen, stream->limits);
             return 0;
         }
 
@@ -1568,14 +1658,7 @@ namespace selenite
                         }
                         return 0;
                     }
-                    if (auto core = conn->lock_server())
-                    {
-                        stream->finalize_request_headers(*conn, core->options);
-                    }
-                    else
-                    {
-                        stream->finalize_request_headers(*conn, HttpServerOptions());
-                    }
+                    stream->finalize_request_headers(*conn, stream->limits);
                     if (stream->header_invalid)
                     {
                         reset_stream(*stream, NGHTTP2_PROTOCOL_ERROR, true);
@@ -1687,7 +1770,7 @@ namespace selenite
             {
                 return 0;
             }
-            if ((max_body_bytes > 0 && stream->request_data.body.size() + len > max_body_bytes)
+            if ((stream->limits.max_body_bytes > 0 && stream->request_data.body.size() + len > stream->limits.max_body_bytes)
                 || (connection_body_limit > 0 && total_request_body_bytes + len > connection_body_limit))
             {
                 stream->reject_set = true;
@@ -1998,10 +2081,10 @@ namespace selenite
                 {
                     stream.request_data.content_encoding = plan.coding;
                     const bool gzip = plan.action == RequestDecodeAction::gzip;
-                    const std::size_t job_bytes = estimate_request_decode_job_bytes(stream.request_data.body, gzip, core->options.max_body_bytes);
+                    const std::size_t job_bytes = estimate_request_decode_job_bytes(stream.request_data.body, gzip, stream.limits.max_body_bytes);
                     if (pool->admit_job(job_bytes, core->options.effective_io_workers, pool->cpu_budget(), core->options.cpu_decode_offload_min_bytes)
                         && submit_request_decode_job(
-                            stream.shared_from_this(), stream.request_data, plan.action == RequestDecodeAction::gzip, core->options.max_body_bytes,
+                            stream.shared_from_this(), stream.request_data, plan.action == RequestDecodeAction::gzip, stream.limits.max_body_bytes,
                             *pool))
                     {
                         stream.dispatched = true;
@@ -2014,7 +2097,7 @@ namespace selenite
             std::size_t compressed_body_size = stream.request_data.body.size();
             int reject_status = 0;
             std::string reject_body;
-            if (!decode_request_body(stream.request_data, core->options, reject_status, reject_body))
+            if (!decode_request_body(stream.request_data, stream.limits, reject_status, reject_body))
             {
                 stream.dispatched = true;
                 send_early_error(stream, reject_status, reject_body);
@@ -2036,7 +2119,7 @@ namespace selenite
         {
             stream.dispatched = true;
             auto self = std::static_pointer_cast<Http2Stream>(stream.shared_from_this());
-            stream.arm_handler_timer(core->options.handler_timeout_ms, [self]() { self->handle_handler_timeout(); });
+            stream.arm_handler_timer(core->snapshot()->handler_timeout_ms, [self]() { self->handle_handler_timeout(); });
             try
             {
                 core->handler(stream.shared_from_this());

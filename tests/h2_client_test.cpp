@@ -267,6 +267,15 @@ namespace
             return true;
         }
 
+        bool wait_remote_setting_value(nghttp2_settings_id id, std::uint32_t expected, int timeout_ms)
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&]() {
+                auto it = remote_settings_.find(static_cast<int>(id));
+                return it != remote_settings_.end() && it->second == expected;
+            });
+        }
+
         bool wait_goaway(std::uint32_t& last_stream_id, std::uint32_t& error_code, int timeout_ms)
         {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -2355,6 +2364,90 @@ int main(int argc, char** argv)
         }
         print_stage("rapid churn limits");
         churn_server.stop();
+    }
+
+    {
+        TestServer limits_server;
+        auto limits_state = std::make_shared<SharedState>();
+        selenite::HttpServerOptions limits_options;
+        limits_options.handler_timeout_ms = 5000;
+        limits_options.max_header_name_bytes = 16;
+        limits_options.max_header_value_bytes = 48;
+        limits_options.max_url_bytes = 10;
+        limits_options.max_header_bytes = 4096;
+        limits_options.max_header_list_size = 4096;
+        limits_options.max_headers = 20;
+        limits_options.max_body_bytes = 16;
+        limits_options.max_concurrent_streams = 3;
+        check(limits_server.start(cert_file, key_file, limits_options, make_handler(limits_state)), "limits server start");
+        {
+            H2Client client(cert_file);
+            client.set_port(limits_server.port());
+            check(client.connect(limits_server.port()), "limits client connect");
+            {
+                std::int32_t id = client.request("GET", "/12345678901", {}, "");
+                H2Response response;
+                check(id > 0 && client.wait_closed(id, response, 3000) && response.status == 414, "h2 path limit rejected with 414");
+            }
+            {
+                HeaderList headers;
+                headers.emplace_back("x-" + std::string(15, 'n'), "v");
+                std::int32_t id = client.request("GET", "/echo", headers, "");
+                H2Response response;
+                check(id > 0 && client.wait_closed(id, response, 3000) && response.status == 431, "h2 header name limit rejected with 431");
+            }
+            {
+                HeaderList headers;
+                headers.emplace_back("x-test", std::string(49, 'v'));
+                std::int32_t id = client.request("GET", "/echo", headers, "");
+                H2Response response;
+                check(id > 0 && client.wait_closed(id, response, 3000) && response.status == 431, "h2 header value limit rejected with 431");
+            }
+            {
+                selenite::HttpServerTunablesPatch patch;
+                patch.max_concurrent_streams = 7;
+                patch.max_header_list_size = 8192;
+                std::string error;
+                check(limits_server.server->configure(patch, error), "h2 live settings configure");
+                check(client.wait_remote_setting_value(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 7, 3000), "h2 live max concurrent streams setting");
+                check(client.wait_remote_setting_value(NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, 8192, 3000), "h2 live max header list setting");
+            }
+            {
+                selenite::HttpServerTunablesPatch patch;
+                patch.max_header_value_bytes = 40;
+                patch.max_body_bytes = 4;
+                std::string error;
+                check(limits_server.server->configure(patch, error), "h2 live request limit configure");
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                HeaderList headers;
+                headers.emplace_back("x-test", std::string(41, 'v'));
+                std::int32_t id = client.request("GET", "/echo", headers, "");
+                H2Response response;
+                check(id > 0 && client.wait_closed(id, response, 3000) && response.status == 431, "h2 live header value limit rejected with 431");
+                id = client.request("POST", "/echo", {}, "12345");
+                response = H2Response();
+                check(id > 0 && client.wait_closed(id, response, 3000) && response.status == 413, "h2 live body limit rejected with 413");
+            }
+            {
+                selenite::HttpServerTunablesPatch patch;
+                patch.max_header_name_bytes = 0;
+                patch.max_header_value_bytes = 0;
+                patch.max_url_bytes = 0;
+                patch.max_header_bytes = 0;
+                patch.max_headers = 0;
+                patch.max_body_bytes = 0;
+                std::string error;
+                check(limits_server.server->configure(patch, error), "h2 zero limit configure");
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                HeaderList headers;
+                headers.emplace_back(std::string("x-") + std::string(80, 'n'), std::string(300, 'v'));
+                std::int32_t id = client.request("GET", std::string("/echo"), headers, "");
+                H2Response response;
+                check(id > 0 && client.wait_closed(id, response, 3000) && response.status == 200, "h2 zero limits remove caps");
+            }
+        }
+        print_stage("limits and live settings");
+        limits_server.stop();
     }
 
     {

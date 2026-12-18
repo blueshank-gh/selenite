@@ -314,7 +314,7 @@ namespace selenite
         void remove_handle(std::uint64_t id, lua_State* L = nullptr);
         void add_aux_handle(const std::shared_ptr<AuxHandle>& h);
         void remove_aux_handle(std::uint64_t id, lua_State* L = nullptr);
-        bool push_existing_aux_endpoint(lua_State* L, const std::string& key);
+        bool push_existing_aux_endpoint(lua_State* L, const std::string& key, std::shared_ptr<AuxHandle>* existing_out = nullptr);
         bool push_existing_handle_endpoint(lua_State* L, const std::string& key);
         void register_aux_endpoint(const std::string& key, const std::shared_ptr<AuxHandle>& h, int userdata_ref);
         void register_handle_endpoint(const std::string& key, const std::shared_ptr<Handle>& h, int userdata_ref);

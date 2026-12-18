@@ -18,6 +18,7 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -44,6 +45,7 @@ namespace selenite
         };
 
         struct HttpResponse;
+        struct HttpServerState;
 
         struct HttpDrainWaiter : EventTargetBase
         {
@@ -66,12 +68,13 @@ namespace selenite
             bool defer_send = false;
             bool deferred = false;
             bool expose_errors = false;
-            long max_body_bytes = 0;
+            std::size_t max_response_bytes = 0;
             int status = 200;
             std::string body;
             std::string request_method;
             std::vector<std::pair<std::string, std::string>> headers;
             std::shared_ptr<HttpExchange> exchange;
+            std::weak_ptr<HttpServerState> server_state;
             std::shared_ptr<HttpDrainWaiter> drain_waiter;
         };
 
@@ -358,6 +361,309 @@ namespace selenite
             }
             lua_pop(L, 1);
             return value;
+        }
+
+        enum class HttpOptionMode
+        {
+            InitialServe,
+            Configure,
+            RepeatedServe
+        };
+
+        bool is_http_startup_option(const std::string& key)
+        {
+            static const char* const names[] = {
+                "host", "port", "tls", "cert_pem", "key_pem", "http2", "http3", "alt_svc", "io_workers", "backlog", "on_request", "on_error",
+            };
+            for (const char* name : names)
+            {
+                if (key == name)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool is_http_tunable_option(const std::string& key)
+        {
+            static const char* const names[] = {
+                "max_body_bytes",         "max_response_bytes",     "max_header_bytes",      "max_headers",
+                "max_header_name_bytes",  "max_header_value_bytes", "max_url_bytes",         "max_header_list_size",
+                "max_concurrent_streams", "stream_buffer_bytes",    "max_connections",       "header_timeout_ms",
+                "body_timeout_ms",        "idle_timeout_ms",        "keep_alive_timeout_ms", "handler_timeout_ms",
+                "write_timeout_ms",       "shutdown_timeout_ms",    "compression",           "compression_min_bytes",
+                "expose_errors",          "send_queue_capacity",
+            };
+            for (const char* name : names)
+            {
+                if (key == name)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool read_http_option_integer(lua_State* L, int index, const char* name, bool& present, long long& value)
+        {
+            present = false;
+            lua_getfield(L, index, name);
+            if (lua_isnil(L, -1))
+            {
+                lua_pop(L, 1);
+                return true;
+            }
+            if (lua_type(L, -1) != LUA_TNUMBER)
+            {
+                lua_pop(L, 1);
+                return false;
+            }
+            const double number = static_cast<double>(lua_tonumber(L, -1));
+            lua_pop(L, 1);
+            if (!std::isfinite(number) || std::floor(number) != number || number < -9007199254740992.0 || number > 9007199254740992.0)
+            {
+                return false;
+            }
+            value = static_cast<long long>(number);
+            present = true;
+            return true;
+        }
+
+        bool read_http_option_bool(lua_State* L, int index, const char* name, bool& present, bool& value)
+        {
+            present = false;
+            lua_getfield(L, index, name);
+            if (lua_isnil(L, -1))
+            {
+                lua_pop(L, 1);
+                return true;
+            }
+            if (lua_type(L, -1) != LUA_TBOOLEAN)
+            {
+                lua_pop(L, 1);
+                return false;
+            }
+            value = lua_toboolean(L, -1) != 0;
+            present = true;
+            lua_pop(L, 1);
+            return true;
+        }
+
+        bool parse_http_tunables(
+            lua_State* L, int index, HttpOptionMode mode, const HttpServerTunables& base, HttpServerTunablesPatch& patch, std::string& error)
+        {
+            error.clear();
+            if (!lua_istable(L, index))
+            {
+                if (mode == HttpOptionMode::InitialServe)
+                {
+                    return true;
+                }
+                error = "invalid_argument";
+                return false;
+            }
+            int table_index = index;
+            if (table_index < 0)
+            {
+                table_index = lua_gettop(L) + table_index + 1;
+            }
+            bool has_startup = false;
+            bool has_unknown = false;
+            lua_pushnil(L);
+            while (lua_next(L, table_index) != 0)
+            {
+                if (lua_type(L, -2) != LUA_TSTRING)
+                {
+                    if (mode != HttpOptionMode::InitialServe)
+                    {
+                        has_unknown = true;
+                    }
+                    lua_pop(L, 1);
+                    continue;
+                }
+                std::size_t key_len = 0;
+                const char* key_text = lua_tolstring(L, -2, &key_len);
+                std::string key(key_text != nullptr ? key_text : "", key_text != nullptr ? key_len : 0);
+                if (is_http_startup_option(key))
+                {
+                    if (mode == HttpOptionMode::Configure)
+                    {
+                        has_startup = true;
+                    }
+                }
+                else if (!is_http_tunable_option(key))
+                {
+                    if (mode != HttpOptionMode::InitialServe)
+                    {
+                        has_unknown = true;
+                    }
+                }
+                lua_pop(L, 1);
+            }
+            if (has_startup)
+            {
+                error = "immutable_option";
+                return false;
+            }
+            if (has_unknown)
+            {
+                error = "invalid_argument";
+                return false;
+            }
+
+            const HttpServerTunables defaults;
+            bool present = false;
+            long long value = 0;
+            std::size_t effective_max_body = base.max_body_bytes;
+            if (!read_http_option_integer(L, table_index, "max_body_bytes", present, value))
+            {
+                error = "invalid_argument";
+                return false;
+            }
+            if (present)
+            {
+                if (value < 0)
+                {
+                    effective_max_body = defaults.max_body_bytes;
+                }
+                else
+                {
+                    if (static_cast<unsigned long long>(value) > std::numeric_limits<std::size_t>::max())
+                    {
+                        error = "invalid_argument";
+                        return false;
+                    }
+                    effective_max_body = static_cast<std::size_t>(value);
+                }
+                patch.max_body_bytes = effective_max_body;
+            }
+
+            if (!read_http_option_integer(L, table_index, "max_response_bytes", present, value))
+            {
+                error = "invalid_argument";
+                return false;
+            }
+            if (present)
+            {
+                if (value < 0)
+                {
+                    patch.max_response_bytes = effective_max_body;
+                }
+                else
+                {
+                    if (static_cast<unsigned long long>(value) > std::numeric_limits<std::size_t>::max())
+                    {
+                        error = "invalid_argument";
+                        return false;
+                    }
+                    patch.max_response_bytes = static_cast<std::size_t>(value);
+                }
+            }
+            else if (mode == HttpOptionMode::InitialServe)
+            {
+                patch.max_response_bytes = effective_max_body;
+            }
+
+            auto parse_size = [&](const char* name, std::size_t default_value, std::optional<std::size_t>& target) -> bool {
+                if (!read_http_option_integer(L, table_index, name, present, value))
+                {
+                    return false;
+                }
+                if (!present)
+                {
+                    return true;
+                }
+                if (value < 0)
+                {
+                    target = default_value;
+                }
+                else
+                {
+                    if (static_cast<unsigned long long>(value) > std::numeric_limits<std::size_t>::max())
+                    {
+                        return false;
+                    }
+                    target = static_cast<std::size_t>(value);
+                }
+                return true;
+            };
+            auto parse_timeout = [&](const char* name, long default_value, std::optional<long>& target) -> bool {
+                if (!read_http_option_integer(L, table_index, name, present, value))
+                {
+                    return false;
+                }
+                if (!present)
+                {
+                    return true;
+                }
+                if (value < 0)
+                {
+                    target = default_value;
+                }
+                else
+                {
+                    if (value > static_cast<long long>(std::numeric_limits<long>::max()))
+                    {
+                        return false;
+                    }
+                    target = static_cast<long>(value);
+                }
+                return true;
+            };
+            auto parse_bool = [&](const char* name, std::optional<bool>& target) -> bool {
+                bool flag = false;
+                if (!read_http_option_bool(L, table_index, name, present, flag))
+                {
+                    return false;
+                }
+                if (present)
+                {
+                    target = flag;
+                }
+                return true;
+            };
+
+            if (!parse_size("max_header_bytes", defaults.max_header_bytes, patch.max_header_bytes)
+                || !parse_size("max_headers", defaults.max_headers, patch.max_headers)
+                || !parse_size("max_header_name_bytes", defaults.max_header_name_bytes, patch.max_header_name_bytes)
+                || !parse_size("max_header_value_bytes", defaults.max_header_value_bytes, patch.max_header_value_bytes)
+                || !parse_size("max_url_bytes", defaults.max_url_bytes, patch.max_url_bytes)
+                || !parse_size("max_header_list_size", defaults.max_header_list_size, patch.max_header_list_size)
+                || !parse_size("max_concurrent_streams", defaults.max_concurrent_streams, patch.max_concurrent_streams)
+                || !parse_size("stream_buffer_bytes", defaults.stream_buffer_bytes, patch.stream_buffer_bytes)
+                || !parse_size("max_connections", defaults.max_connections, patch.max_connections)
+                || !parse_size("compression_min_bytes", defaults.compression_min_bytes, patch.compression_min_bytes)
+                || !parse_timeout("header_timeout_ms", defaults.header_timeout_ms, patch.header_timeout_ms)
+                || !parse_timeout("body_timeout_ms", defaults.body_timeout_ms, patch.body_timeout_ms)
+                || !parse_timeout("idle_timeout_ms", defaults.idle_timeout_ms, patch.idle_timeout_ms)
+                || !parse_timeout("keep_alive_timeout_ms", defaults.keep_alive_timeout_ms, patch.keep_alive_timeout_ms)
+                || !parse_timeout("handler_timeout_ms", defaults.handler_timeout_ms, patch.handler_timeout_ms)
+                || !parse_timeout("write_timeout_ms", defaults.write_timeout_ms, patch.write_timeout_ms)
+                || !parse_timeout("shutdown_timeout_ms", defaults.shutdown_timeout_ms, patch.shutdown_timeout_ms)
+                || !parse_bool("compression", patch.compression) || !parse_bool("expose_errors", patch.expose_errors))
+            {
+                error = "invalid_argument";
+                return false;
+            }
+
+            if (!read_http_option_integer(L, table_index, "send_queue_capacity", present, value))
+            {
+                error = "invalid_argument";
+                return false;
+            }
+            if (present)
+            {
+                if (value < 1 || value > 65536)
+                {
+                    patch.send_queue_capacity = defaults.send_queue_capacity;
+                }
+                else
+                {
+                    patch.send_queue_capacity = static_cast<std::size_t>(value);
+                }
+            }
+            return true;
         }
 
         bool read_io_workers_option(lua_State* L, int index, std::string& out)
@@ -1850,11 +2156,7 @@ namespace selenite
             int bound_port = 0;
             std::size_t io_workers = 1;
             std::string host;
-            long max_body_bytes = k_default_body_bytes;
-            std::size_t send_queue_capacity = k_default_ws_send_queue;
-            bool expose_errors = false;
-            bool compression = false;
-            long handler_timeout_ms = k_handler_wait_ms;
+            HttpServerTunables tunables;
             std::shared_ptr<WsChildList> children;
 
             void stop_transport() override
@@ -1915,6 +2217,97 @@ namespace selenite
 
             bool dispatch_event(Runtime& runtime, const std::shared_ptr<AuxHandle>& self, EventPayload& payload, lua_State* L) override;
         };
+
+        std::size_t http_response_max_response_bytes(const std::shared_ptr<HttpResponse>& response)
+        {
+            if (!response)
+            {
+                return 0;
+            }
+            if (auto state = response->server_state.lock())
+            {
+                return state->tunables.max_response_bytes;
+            }
+            return response->max_response_bytes;
+        }
+
+        bool http_response_expose_errors(const std::shared_ptr<HttpResponse>& response)
+        {
+            if (!response)
+            {
+                return false;
+            }
+            if (auto state = response->server_state.lock())
+            {
+                return state->tunables.expose_errors;
+            }
+            return response->expose_errors;
+        }
+
+        bool apply_http_server_config(
+            lua_State* L, const std::shared_ptr<HttpServerState>& state, int options_index, HttpOptionMode mode, std::string& error)
+        {
+            if (!state || !state->server || state->closed.load() || state->closing.load())
+            {
+                error = "closed";
+                return false;
+            }
+            HttpServerTunablesPatch patch;
+            const HttpServerTunables current = state->server->config();
+            if (!parse_http_tunables(L, options_index, mode, current, patch, error))
+            {
+                return false;
+            }
+            if (!state->server->configure(patch, error))
+            {
+                if (error.empty())
+                {
+                    error = "closed";
+                }
+                return false;
+            }
+            state->tunables = state->server->config();
+            return true;
+        }
+
+        void push_http_server_config_table(lua_State* L, const HttpServerTunables& tunables)
+        {
+            lua_createtable(L, 0, 24);
+            auto set_integer = [](lua_State* state, const char* name, std::size_t value) {
+                lua_pushinteger(state, static_cast<lua_Integer>(value));
+                lua_setfield(state, -2, name);
+            };
+            auto set_long = [](lua_State* state, const char* name, long value) {
+                lua_pushinteger(state, static_cast<lua_Integer>(value));
+                lua_setfield(state, -2, name);
+            };
+            auto set_bool = [](lua_State* state, const char* name, bool value) {
+                lua_pushboolean(state, value ? 1 : 0);
+                lua_setfield(state, -2, name);
+            };
+            set_integer(L, "max_body_bytes", tunables.max_body_bytes);
+            set_integer(L, "max_response_bytes", tunables.max_response_bytes);
+            set_integer(L, "max_header_bytes", tunables.max_header_bytes);
+            set_integer(L, "max_headers", tunables.max_headers);
+            set_integer(L, "max_header_name_bytes", tunables.max_header_name_bytes);
+            set_integer(L, "max_header_value_bytes", tunables.max_header_value_bytes);
+            set_integer(L, "max_url_bytes", tunables.max_url_bytes);
+            set_integer(L, "max_header_list_size", tunables.max_header_list_size);
+            set_integer(L, "max_concurrent_streams", tunables.max_concurrent_streams);
+            set_integer(L, "stream_buffer_bytes", tunables.stream_buffer_bytes);
+            set_integer(L, "max_connections", tunables.max_connections);
+            set_long(L, "header_timeout_ms", tunables.header_timeout_ms);
+            set_long(L, "body_timeout_ms", tunables.body_timeout_ms);
+            set_long(L, "idle_timeout_ms", tunables.idle_timeout_ms);
+            set_long(L, "keep_alive_timeout_ms", tunables.keep_alive_timeout_ms);
+            set_long(L, "handler_timeout_ms", tunables.handler_timeout_ms);
+            set_long(L, "write_timeout_ms", tunables.write_timeout_ms);
+            set_long(L, "shutdown_timeout_ms", tunables.shutdown_timeout_ms);
+            set_bool(L, "compression", tunables.compression);
+            set_integer(L, "compression_min_bytes", tunables.compression_min_bytes);
+            set_bool(L, "expose_errors", tunables.expose_errors);
+            set_integer(L, "send_queue_capacity", tunables.send_queue_capacity);
+        }
 
         struct WsServerState : AuxHandle
         {
@@ -3471,10 +3864,11 @@ namespace selenite
             }
             std::size_t len = 0;
             const char* body = luaL_checklstring(L, 2, &len);
-            if (box->response->max_body_bytes > 0 && len > static_cast<std::size_t>(box->response->max_body_bytes))
+            const std::size_t max_response_bytes = http_response_max_response_bytes(box->response);
+            if (max_response_bytes > 0 && len > max_response_bytes)
             {
                 box->response->status = 500;
-                box->response->body = box->response->expose_errors ? "response exceeds max_body_bytes" : "internal server error";
+                box->response->body = http_response_expose_errors(box->response) ? "response exceeds max_response_bytes" : "internal server error";
                 set_or_replace_header(box->response->headers, "content-type", "text/plain");
                 if (!finalize_http_response(L, box->response))
                 {
@@ -3507,7 +3901,7 @@ namespace selenite
             if (!json_encode_value(L, 2, false, true, text, error))
             {
                 box->response->status = 500;
-                box->response->body = box->response->expose_errors ? "json encode error: " + error : "internal server error";
+                box->response->body = http_response_expose_errors(box->response) ? "json encode error: " + error : "internal server error";
                 set_or_replace_header(box->response->headers, "content-type", "text/plain");
                 if (!finalize_http_response(L, box->response))
                 {
@@ -3517,10 +3911,12 @@ namespace selenite
                 lua_pushstring(L, "json_error");
                 return 2;
             }
-            if (box->response->max_body_bytes > 0 && text.size() > static_cast<std::size_t>(box->response->max_body_bytes))
+            const std::size_t max_response_bytes = http_response_max_response_bytes(box->response);
+            if (max_response_bytes > 0 && text.size() > max_response_bytes)
             {
                 box->response->status = 500;
-                box->response->body = box->response->expose_errors ? "json response exceeds max_body_bytes" : "internal server error";
+                box->response->body = http_response_expose_errors(box->response) ? "json response exceeds max_response_bytes"
+                                                                                 : "internal server error";
                 set_or_replace_header(box->response->headers, "content-type", "text/plain");
                 if (!finalize_http_response(L, box->response))
                 {
@@ -4471,7 +4867,7 @@ namespace selenite
                 return;
             }
             response.finished = true;
-            chain->exchange->send(500, {}, response.expose_errors ? chain->error_text : std::string("internal server error"));
+            chain->exchange->send(500, {}, http_response_expose_errors(chain->response) ? chain->error_text : std::string("internal server error"));
             http_chain_finish(L, chain);
         }
 
@@ -4974,8 +5370,7 @@ namespace selenite
             state->routes.push_back(std::move(entry));
         }
 
-        bool remove_http_route(
-            lua_State* L, const std::shared_ptr<HttpServerState>& state, const std::string& method, const std::string& path)
+        bool remove_http_route(lua_State* L, const std::shared_ptr<HttpServerState>& state, const std::string& method, const std::string& path)
         {
             if (!state || state->closed.load())
             {
@@ -5291,8 +5686,7 @@ namespace selenite
             const char* path = luaL_checklstring(L, 3, &path_len);
             auto state = box->state.lock();
             std::string joined = join_http_path(box->prefix, std::string(path != nullptr ? path : "", path_len));
-            register_http_route(
-                L, state, std::string(method != nullptr ? method : "", method_len), joined, 4);
+            register_http_route(L, state, std::string(method != nullptr ? method : "", method_len), joined, 4);
             lua_pushvalue(L, 1);
             return 1;
         }
@@ -5593,6 +5987,39 @@ namespace selenite
             entry = WsRouteEntry{};
         }
 
+        int http_server_configure(lua_State* L)
+        {
+            auto state = static_cast<StateBox<HttpServerState>*>(luaL_checkudata(L, 1, "selenite.http.server"))->state;
+            if (state->closed.load() || state->closing.load() || !state->server)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
+            if (!lua_istable(L, 2))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+            std::string error;
+            if (!apply_http_server_config(L, state, 2, HttpOptionMode::Configure, error))
+            {
+                lua_pushnil(L);
+                push_string(L, error);
+                return 2;
+            }
+            lua_pushvalue(L, 1);
+            return 1;
+        }
+
+        int http_server_config(lua_State* L)
+        {
+            auto state = static_cast<StateBox<HttpServerState>*>(luaL_checkudata(L, 1, "selenite.http.server"))->state;
+            push_http_server_config_table(L, state->tunables);
+            return 1;
+        }
+
         int http_server_close(lua_State* L)
         {
             auto state = static_cast<StateBox<HttpServerState>*>(luaL_checkudata(L, 1, "selenite.http.server"))->state;
@@ -5733,6 +6160,14 @@ namespace selenite
                         lua_pushvalue(L, 1);
                         return 1;
                     };
+                }
+                else if (std::strcmp(key, "configure") == 0)
+                {
+                    fn = &http_server_configure;
+                }
+                else if (std::strcmp(key, "config") == 0)
+                {
+                    fn = &http_server_config;
                 }
                 else if (std::strcmp(key, "close") == 0 || std::strcmp(key, "stop") == 0)
                 {
@@ -5885,8 +6320,8 @@ namespace selenite
                         flow->request = *data;
                         flow->handlers = refs;
                         flow->children = state->children;
-                        flow->send_queue_capacity = state->send_queue_capacity;
-                        flow->max_message = state->max_body_bytes > 0 ? static_cast<std::size_t>(state->max_body_bytes) : 0;
+                        flow->send_queue_capacity = state->tunables.send_queue_capacity;
+                        flow->max_message = state->tunables.max_body_bytes;
                         if (!rt->add_event_target(flow))
                         {
                             exchange->send(503, {}, "server closed");
@@ -5964,16 +6399,16 @@ namespace selenite
                         return;
                     }
                     ws_accept_and_upgrade(
-                        L, rt, exchange, refs, state->send_queue_capacity,
-                        state->max_body_bytes > 0 ? static_cast<std::size_t>(state->max_body_bytes) : 0, std::string(), state->children);
+                        L, rt, exchange, refs, state->tunables.send_queue_capacity, state->tunables.max_body_bytes, std::string(), state->children);
                     return;
                 }
             }
 
             auto response = std::make_shared<HttpResponse>();
             response->exchange = exchange;
-            response->expose_errors = state->expose_errors;
-            response->max_body_bytes = state->max_body_bytes;
+            response->expose_errors = state->tunables.expose_errors;
+            response->max_response_bytes = state->tunables.max_response_bytes;
+            response->server_state = state;
             response->request_method = data->method;
 
             auto chain = std::make_shared<HttpChainState>();
@@ -5989,7 +6424,7 @@ namespace selenite
             }
 
             int top = lua_gettop(L);
-            push_http_request_table(L, *data, state->max_body_bytes);
+            push_http_request_table(L, *data, static_cast<long>(state->tunables.max_body_bytes));
             int request_index = lua_gettop(L);
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.chainlinks");
             if (lua_istable(L, -1))
@@ -7043,9 +7478,36 @@ namespace selenite
         if (port > 0 && port <= 65535)
         {
             endpoint = make_endpoint_key("http", host, static_cast<uint16_t>(port));
-            if (rt->push_existing_aux_endpoint(L, endpoint))
+            std::shared_ptr<AuxHandle> existing;
+            if (rt->push_existing_aux_endpoint(L, endpoint, &existing))
             {
+                if (auto http_state = std::dynamic_pointer_cast<HttpServerState>(existing))
+                {
+                    if (lua_istable(L, options_index))
+                    {
+                        std::string error;
+                        if (!apply_http_server_config(L, http_state, options_index, HttpOptionMode::RepeatedServe, error))
+                        {
+                            lua_pop(L, 1);
+                            lua_pushnil(L);
+                            push_string(L, error);
+                            return 2;
+                        }
+                    }
+                }
                 return 1;
+            }
+        }
+
+        HttpServerTunablesPatch server_tunables_patch;
+        if (lua_istable(L, options_index))
+        {
+            std::string error;
+            if (!parse_http_tunables(L, options_index, HttpOptionMode::InitialServe, HttpServerTunables(), server_tunables_patch, error))
+            {
+                lua_pushnil(L);
+                push_string(L, error);
+                return 2;
             }
         }
 
@@ -7060,24 +7522,6 @@ namespace selenite
             lua_pushnil(L);
             lua_pushstring(L, "invalid_argument");
             return 2;
-        }
-        state->max_body_bytes = table_integer(L, options_index, "max_body_bytes", k_default_body_bytes);
-        if (state->max_body_bytes < 0)
-        {
-            state->max_body_bytes = k_default_body_bytes;
-        }
-        state->expose_errors = table_bool(L, options_index, "expose_errors", false);
-        long send_queue = table_integer(L, options_index, "send_queue_capacity", static_cast<long>(k_default_ws_send_queue));
-        if (send_queue < 1 || send_queue > 65536)
-        {
-            send_queue = static_cast<long>(k_default_ws_send_queue);
-        }
-        state->send_queue_capacity = static_cast<std::size_t>(send_queue);
-        state->compression = table_bool(L, options_index, "compression", false);
-        state->handler_timeout_ms = table_integer(L, options_index, "handler_timeout_ms", k_handler_wait_ms);
-        if (state->handler_timeout_ms < 0)
-        {
-            state->handler_timeout_ms = k_handler_wait_ms;
         }
         if (options_index > 0)
         {
@@ -7114,40 +7558,12 @@ namespace selenite
 
         state->children = std::make_shared<WsChildList>();
         HttpServerOptions server_options;
-        server_options.max_body_bytes = state->max_body_bytes > 0 ? static_cast<std::size_t>(state->max_body_bytes) : 0;
-        long max_header_bytes = table_integer(L, options_index, "max_header_bytes", 64 * 1024);
-        if (max_header_bytes > 0)
-        {
-            server_options.max_header_bytes = static_cast<std::size_t>(max_header_bytes);
-        }
-        long max_headers = table_integer(L, options_index, "max_headers", 100);
-        if (max_headers > 0)
-        {
-            server_options.max_headers = static_cast<std::size_t>(max_headers);
-        }
-        server_options.header_timeout_ms = table_integer(L, options_index, "header_timeout_ms", 30000);
-        server_options.body_timeout_ms = table_integer(L, options_index, "body_timeout_ms", 30000);
-        server_options.idle_timeout_ms = table_integer(L, options_index, "idle_timeout_ms", 60000);
-        server_options.keep_alive_timeout_ms = table_integer(L, options_index, "keep_alive_timeout_ms", 60000);
-        server_options.handler_timeout_ms = state->handler_timeout_ms;
-        server_options.write_timeout_ms = table_integer(L, options_index, "write_timeout_ms", 30000);
-        long max_connections = table_integer(L, options_index, "max_connections", 1024);
-        if (max_connections > 0)
-        {
-            server_options.max_connections = static_cast<std::size_t>(max_connections);
-        }
+        server_tunables_patch.apply(server_options);
         long backlog = table_integer(L, options_index, "backlog", 1024);
         if (backlog > 0)
         {
             server_options.backlog = static_cast<int>(backlog);
         }
-        server_options.compression = state->compression;
-        long compression_min_bytes = table_integer(L, options_index, "compression_min_bytes", k_default_compression_min_bytes);
-        if (compression_min_bytes < 0)
-        {
-            compression_min_bytes = k_default_compression_min_bytes;
-        }
-        server_options.compression_min_bytes = static_cast<std::size_t>(compression_min_bytes);
         server_options.has_tls = tls;
         server_options.cert_pem = cert_pem;
         server_options.key_pem = key_pem;
@@ -7181,30 +7597,6 @@ namespace selenite
         }
 #endif
         server_options.http2 = http2_value;
-        long max_concurrent_streams = table_integer(L, options_index, "max_concurrent_streams", 100);
-        if (max_concurrent_streams < 0)
-        {
-            max_concurrent_streams = 100;
-        }
-        server_options.max_concurrent_streams = static_cast<std::size_t>(max_concurrent_streams);
-        long max_header_list_size = table_integer(L, options_index, "max_header_list_size", 64 * 1024);
-        if (max_header_list_size < 0)
-        {
-            max_header_list_size = 64 * 1024;
-        }
-        server_options.max_header_list_size = static_cast<std::size_t>(max_header_list_size);
-        long stream_buffer_bytes = table_integer(L, options_index, "stream_buffer_bytes", 1024 * 1024);
-        if (stream_buffer_bytes < 0)
-        {
-            stream_buffer_bytes = 1024 * 1024;
-        }
-        server_options.stream_buffer_bytes = static_cast<std::size_t>(stream_buffer_bytes);
-        long shutdown_timeout_ms = table_integer(L, options_index, "shutdown_timeout_ms", 1000);
-        if (shutdown_timeout_ms < 0)
-        {
-            shutdown_timeout_ms = 1000;
-        }
-        server_options.shutdown_timeout_ms = shutdown_timeout_ms;
         bool http3_value = table_bool(L, options_index, "http3", false);
         if (http3_value)
         {
@@ -7216,6 +7608,7 @@ namespace selenite
         server_options.http3 = http3_value;
         server_options.alt_svc = table_bool(L, options_index, "alt_svc", true);
         server_options.io_workers = io_workers;
+        state->tunables = static_cast<const HttpServerTunables&>(server_options);
 
         std::weak_ptr<HttpServerState> weak_state = state;
         auto server = std::make_shared<HttpServer>(

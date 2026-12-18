@@ -662,7 +662,7 @@ namespace selenite
             };
 
             CompressionPlan plan_response_compression(
-                const HttpRequest& request, int status, const HttpHeaderList& headers, const HttpServerOptions& options, bool streaming,
+                const HttpRequest& request, int status, const HttpHeaderList& headers, const HttpServerTunables& options, bool streaming,
                 std::size_t body_size)
             {
                 CompressionPlan plan;
@@ -1541,7 +1541,7 @@ namespace selenite
             return estimate;
         }
 
-        bool decode_request_body(HttpRequest& request, const HttpServerOptions& options, int& reject_status, std::string& reject_body)
+        bool decode_request_body(HttpRequest& request, const HttpServerTunables& options, int& reject_status, std::string& reject_body)
         {
             RequestDecodePlan plan = plan_request_decode(request, reject_status, reject_body);
             if (plan.action == RequestDecodeAction::reject)
@@ -1767,7 +1767,7 @@ namespace selenite
 #if SELENITE_HTTP_HAS_ZLIB
             if (auto core = lock_server())
             {
-                compression_enabled = core->options.compression;
+                compression_enabled = core->snapshot()->compression;
             }
 #endif
             if (!compression_enabled)
@@ -1797,10 +1797,10 @@ namespace selenite
 #if SELENITE_HTTP_HAS_ZLIB
             if (auto core = lock_server())
             {
-                if (core->options.compression)
+                const std::shared_ptr<const HttpServerTunables> limits = core->snapshot();
+                if (limits->compression)
                 {
-                    CompressionPlan plan = plan_response_compression(
-                        request_data, final_status, final_headers, core->options, false, final_body.size());
+                    CompressionPlan plan = plan_response_compression(request_data, final_status, final_headers, *limits, false, final_body.size());
                     if (plan.action == CompressionAction::reject_406)
                     {
                         final_status = 406;
@@ -1876,9 +1876,10 @@ namespace selenite
 #if SELENITE_HTTP_HAS_ZLIB
             if (auto core = lock_server())
             {
-                if (core->options.compression)
+                const std::shared_ptr<const HttpServerTunables> limits = core->snapshot();
+                if (limits->compression)
                 {
-                    CompressionPlan plan = plan_response_compression(request_data, final_status, final_headers, core->options, true, 0);
+                    CompressionPlan plan = plan_response_compression(request_data, final_status, final_headers, *limits, true, 0);
                     if (plan.action == CompressionAction::reject_406)
                     {
                         send_406 = true;
@@ -2401,28 +2402,37 @@ namespace selenite
             request_data.headers.reserve(8);
         }
 
+        void Http1Stream::capture_request_limits(const HttpServerTunables& limits)
+        {
+            request_limits = limits;
+        }
+
         void Http1Stream::on_message_begin()
         {
         }
 
         bool Http1Stream::append_header_checked(const char* at, std::size_t len)
         {
-            auto core = lock_server();
-            std::size_t max_bytes = core ? core->options.max_header_bytes : 65536;
-            std::size_t max_headers = core ? core->options.max_headers : 100;
+            (void)at;
+            const std::size_t max_bytes = request_limits.max_header_bytes;
             header_bytes += len;
-            if (header_bytes > max_bytes)
+            if (max_bytes > 0 && header_bytes > max_bytes)
             {
                 reject_status = 431;
                 reject_body = "request headers too large";
                 return false;
             }
-            (void)max_headers;
             return true;
         }
 
         bool Http1Stream::on_url(const char* at, std::size_t len)
         {
+            if (request_limits.max_url_bytes > 0 && raw_url.size() + len > request_limits.max_url_bytes)
+            {
+                reject_status = 414;
+                reject_body = "uri too long";
+                return false;
+            }
             if (!append_header_checked(at, len))
             {
                 return false;
@@ -2440,15 +2450,19 @@ namespace selenite
             if (header_phase == HeaderPhase::none)
             {
                 ++header_count;
-                auto core = lock_server();
-                std::size_t max_headers = core ? core->options.max_headers : 100;
-                if (header_count > max_headers)
+                if (request_limits.max_headers > 0 && header_count > request_limits.max_headers)
                 {
                     reject_status = 431;
                     reject_body = "too many headers";
                     return false;
                 }
                 header_phase = HeaderPhase::name;
+            }
+            if (request_limits.max_header_name_bytes > 0 && header_name.size() + len > request_limits.max_header_name_bytes)
+            {
+                reject_status = 431;
+                reject_body = "request header name too large";
+                return false;
             }
             if (!append_header_checked(at, len))
             {
@@ -2463,6 +2477,12 @@ namespace selenite
             if (header_phase == HeaderPhase::name)
             {
                 header_phase = HeaderPhase::value;
+            }
+            if (request_limits.max_header_value_bytes > 0 && header_value.size() + len > request_limits.max_header_value_bytes)
+            {
+                reject_status = 431;
+                reject_body = "request header value too large";
+                return false;
             }
             if (!append_header_checked(at, len))
             {
@@ -2586,8 +2606,7 @@ namespace selenite
                     reject_body = "invalid content-length";
                     return HPE_USER;
                 }
-                auto core = lock_server();
-                if (core && core->options.max_body_bytes > 0 && content_length_value > static_cast<std::uint64_t>(core->options.max_body_bytes))
+                if (request_limits.max_body_bytes > 0 && content_length_value > static_cast<std::uint64_t>(request_limits.max_body_bytes))
                 {
                     reject_status = 413;
                     reject_body = "payload too large";
@@ -2611,11 +2630,11 @@ namespace selenite
             body_expected = has_transfer_encoding || content_length_value > 0;
             if (body_expected)
             {
-                auto core = lock_server();
-                long ms = core ? core->options.body_timeout_ms : 30000;
                 auto conn = lock_connection();
                 if (conn)
                 {
+                    auto limits = conn->current_tunables();
+                    long ms = limits ? limits->body_timeout_ms : 30000;
                     ms = conn->cap_idle_timeout(ms);
                     conn->arm_phase_close_timer(ms);
                 }
@@ -2636,8 +2655,7 @@ namespace selenite
 
         int Http1Stream::on_body(const char* at, std::size_t len)
         {
-            auto core = lock_server();
-            if (core && core->options.max_body_bytes > 0 && request_data.body.size() + len > core->options.max_body_bytes)
+            if (request_limits.max_body_bytes > 0 && request_data.body.size() + len > request_limits.max_body_bytes)
             {
                 reject_status = 413;
                 reject_body = "payload too large";
@@ -2719,11 +2737,11 @@ namespace selenite
                 {
                     request_data.content_encoding = plan.coding;
                     const bool gzip = plan.action == RequestDecodeAction::gzip;
-                    const std::size_t job_bytes = estimate_request_decode_job_bytes(request_data.body, gzip, core->options.max_body_bytes);
+                    const std::size_t job_bytes = estimate_request_decode_job_bytes(request_data.body, gzip, request_limits.max_body_bytes);
                     if (pool->admit_job(job_bytes, core->options.effective_io_workers, pool->cpu_budget(), core->options.cpu_decode_offload_min_bytes)
                         && submit_request_decode_job(
                             std::static_pointer_cast<HttpStream>(shared_from_this()), request_data, plan.action == RequestDecodeAction::gzip,
-                            core->options.max_body_bytes, *pool))
+                            request_limits.max_body_bytes, *pool))
                     {
                         waiting_response = true;
                         response_started = false;
@@ -2736,7 +2754,7 @@ namespace selenite
 #endif
             int reject_status = 0;
             std::string reject_body;
-            if (!decode_request_body(request_data, core->options, reject_status, reject_body))
+            if (!decode_request_body(request_data, request_limits, reject_status, reject_body))
             {
                 waiting_response = true;
                 response_started = false;
@@ -2756,7 +2774,7 @@ namespace selenite
             response_started = false;
             response_finished = false;
             auto self = std::static_pointer_cast<Http1Stream>(shared_from_this());
-            arm_handler_timer(core->options.handler_timeout_ms, [self]() { self->handle_handler_timeout(); });
+            arm_handler_timer(core->snapshot()->handler_timeout_ms, [self]() { self->handle_handler_timeout(); });
             try
             {
                 core->handler(std::static_pointer_cast<HttpExchange>(shared_from_this()));

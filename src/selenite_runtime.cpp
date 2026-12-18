@@ -991,7 +991,7 @@ namespace selenite
         return key;
     }
 
-    bool Runtime::push_existing_aux_endpoint(lua_State* L, const std::string& key)
+    bool Runtime::push_existing_aux_endpoint(lua_State* L, const std::string& key, std::shared_ptr<AuxHandle>* existing_out)
     {
         std::shared_ptr<AuxHandle> existing;
         {
@@ -1007,6 +1007,10 @@ namespace selenite
                 endpoints.erase(it);
                 return false;
             }
+        }
+        if (existing_out != nullptr)
+        {
+            *existing_out = existing;
         }
         if (!push_self_reference(L, existing->self_ref))
         {

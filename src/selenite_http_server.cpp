@@ -54,6 +54,98 @@ namespace selenite
         }
     } // namespace
 
+    void HttpServerTunablesPatch::apply(HttpServerTunables& target) const
+    {
+        if (max_body_bytes)
+        {
+            target.max_body_bytes = *max_body_bytes;
+        }
+        if (max_response_bytes)
+        {
+            target.max_response_bytes = *max_response_bytes;
+        }
+        if (max_header_bytes)
+        {
+            target.max_header_bytes = *max_header_bytes;
+        }
+        if (max_headers)
+        {
+            target.max_headers = *max_headers;
+        }
+        if (max_header_name_bytes)
+        {
+            target.max_header_name_bytes = *max_header_name_bytes;
+        }
+        if (max_header_value_bytes)
+        {
+            target.max_header_value_bytes = *max_header_value_bytes;
+        }
+        if (max_url_bytes)
+        {
+            target.max_url_bytes = *max_url_bytes;
+        }
+        if (header_timeout_ms)
+        {
+            target.header_timeout_ms = *header_timeout_ms;
+        }
+        if (body_timeout_ms)
+        {
+            target.body_timeout_ms = *body_timeout_ms;
+        }
+        if (idle_timeout_ms)
+        {
+            target.idle_timeout_ms = *idle_timeout_ms;
+        }
+        if (keep_alive_timeout_ms)
+        {
+            target.keep_alive_timeout_ms = *keep_alive_timeout_ms;
+        }
+        if (handler_timeout_ms)
+        {
+            target.handler_timeout_ms = *handler_timeout_ms;
+        }
+        if (write_timeout_ms)
+        {
+            target.write_timeout_ms = *write_timeout_ms;
+        }
+        if (max_connections)
+        {
+            target.max_connections = *max_connections;
+        }
+        if (compression)
+        {
+            target.compression = *compression;
+        }
+        if (compression_min_bytes)
+        {
+            target.compression_min_bytes = *compression_min_bytes;
+        }
+        if (expose_errors)
+        {
+            target.expose_errors = *expose_errors;
+        }
+        if (send_queue_capacity)
+        {
+            target.send_queue_capacity = *send_queue_capacity;
+        }
+        if (max_concurrent_streams)
+        {
+            target.max_concurrent_streams = *max_concurrent_streams;
+        }
+        if (max_header_list_size)
+        {
+            target.max_header_list_size = *max_header_list_size;
+        }
+        if (stream_buffer_bytes)
+        {
+            target.stream_buffer_bytes = *stream_buffer_bytes;
+        }
+        if (shutdown_timeout_ms)
+        {
+            target.shutdown_timeout_ms = *shutdown_timeout_ms;
+        }
+    }
+
     std::string HttpRequest::header(const std::string& name) const
     {
         for (const auto& entry : headers)
@@ -385,12 +477,13 @@ namespace selenite
                     self->acceptor.cancel(ec);
                 },
                 std::chrono::milliseconds(1000));
-            core->begin_shutdown(options.shutdown_timeout_ms);
+            const long shutdown_timeout_ms = core->snapshot()->shutdown_timeout_ms;
+            core->begin_shutdown(shutdown_timeout_ms);
             core->close_upgraded_streams();
             if (core->active_connections.load() > 0 && !listener_io->stopped())
             {
                 auto keep = shared_from_this();
-                long hold_ms = options.shutdown_timeout_ms > 0 ? options.shutdown_timeout_ms + 250 : 250;
+                long hold_ms = shutdown_timeout_ms > 0 ? shutdown_timeout_ms + 250 : 250;
                 auto timer = std::make_shared<asio::steady_timer>(*listener_io);
                 timer->expires_after(std::chrono::milliseconds(hold_ms));
                 timer->async_wait([keep, timer](const asio::error_code&) {});
@@ -427,7 +520,8 @@ namespace selenite
                         return;
                     }
                     std::size_t current = self->core->active_connections.load();
-                    if (self->options.max_connections > 0 && current >= self->options.max_connections)
+                    const std::size_t max_connections = self->core->snapshot()->max_connections;
+                    if (max_connections > 0 && current >= max_connections)
                     {
                         asio::error_code ec;
                         socket.close(ec);
@@ -474,6 +568,16 @@ namespace selenite
     void HttpServer::stop()
     {
         impl_->stop();
+    }
+
+    bool HttpServer::configure(const HttpServerTunablesPatch& patch, std::string& error_code)
+    {
+        return impl_->core->configure(patch, error_code);
+    }
+
+    HttpServerTunables HttpServer::config() const
+    {
+        return *impl_->core->snapshot();
     }
 
     bool HttpServer::is_running() const

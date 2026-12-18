@@ -35,7 +35,7 @@ namespace selenite
         bool valid_host_header(const std::string& value);
         bool parse_content_length(const std::string& value, std::uint64_t& out);
         bool header_name_is(const std::string& name, const char* lower);
-        bool decode_request_body(HttpRequest& request, const HttpServerOptions& options, int& reject_status, std::string& reject_body);
+        bool decode_request_body(HttpRequest& request, const HttpServerTunables& options, int& reject_status, std::string& reject_body);
 
         enum class RequestDecodeAction
         {
@@ -90,6 +90,10 @@ namespace selenite
             }
 
             virtual void on_connection_closed()
+            {
+            }
+
+            virtual void update_tunables(const HttpServerTunables&)
             {
             }
         };
@@ -175,6 +179,7 @@ namespace selenite
 
         struct Http1Stream final : HttpStream
         {
+            HttpServerTunables request_limits;
             std::string raw_url;
             std::string header_name;
             std::string header_value;
@@ -219,6 +224,7 @@ namespace selenite
 
             Http1Stream(std::weak_ptr<HttpConnection> conn, asio::io_context& io, HttpRequest req);
 
+            void capture_request_limits(const HttpServerTunables& limits);
             void on_message_begin();
             bool on_url(const char* at, std::size_t len);
             bool on_header_field(const char* at, std::size_t len);
@@ -332,6 +338,8 @@ namespace selenite
             void run_actions();
             std::shared_ptr<HttpServerCore> lock_server() const;
             bool is_closed() const;
+            void apply_tunables(const std::shared_ptr<const HttpServerTunables>& limits);
+            std::shared_ptr<const HttpServerTunables> current_tunables() const;
 
             void register_stream(const std::shared_ptr<HttpStream>& stream_ptr);
             void unregister_stream(const HttpStream* raw);
@@ -369,6 +377,8 @@ namespace selenite
             HttpServerOptions options;
             HttpServer::Handler handler;
             std::atomic<bool> stopped{ false };
+            mutable std::mutex tunables_mutex;
+            std::shared_ptr<const HttpServerTunables> tunables;
             std::mutex connections_mutex;
             std::unordered_set<std::shared_ptr<HttpConnection>> connections;
             std::atomic<std::size_t> active_connections{ 0 };
@@ -378,6 +388,8 @@ namespace selenite
             HttpServerCore(asio::io_context& context, HttpServerOptions opts, HttpServer::Handler request_handler);
             ~HttpServerCore();
 
+            std::shared_ptr<const HttpServerTunables> snapshot() const;
+            bool configure(const HttpServerTunablesPatch& patch, std::string& error_code);
             void add_connection(const std::shared_ptr<HttpConnection>& conn);
             void remove_connection(const HttpConnection* raw);
             void track_upgraded_stream(const std::shared_ptr<SocketStream>& stream);

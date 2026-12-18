@@ -42,6 +42,7 @@ namespace selenite
         {
             std::int32_t stream_id = 0;
             std::weak_ptr<Http2Connection> protocol;
+            HttpServerTunables limits;
 
             bool headers_complete = false;
             bool seen_regular = false;
@@ -100,9 +101,8 @@ namespace selenite
             bool drain_resume_ready() const override;
 
             void add_header(
-                const std::uint8_t* name, std::size_t namelen, const std::uint8_t* value, std::size_t valuelen, std::size_t max_header_bytes,
-                std::size_t max_headers, std::size_t max_header_list_size);
-            void finalize_request_headers(HttpConnection& conn, const HttpServerOptions& options);
+                const std::uint8_t* name, std::size_t namelen, const std::uint8_t* value, std::size_t valuelen, const HttpServerTunables& limits);
+            void finalize_request_headers(HttpConnection& conn, const HttpServerTunables& options);
 
             void dispatch_request();
             void complete_request_decode(RequestDecodeOutcome outcome, std::string& decoded, std::size_t compressed_size) override;
@@ -141,20 +141,13 @@ namespace selenite
             bool shutting_down = false;
             int pending_session_error = 0;
             bool drain_notify_pending = false;
-            std::size_t max_header_bytes = 65536;
-            std::size_t max_header_list_size = 64 * 1024;
-            std::size_t max_headers = 100;
-            std::size_t max_body_bytes = 8 * 1024 * 1024;
-            std::size_t max_concurrent_streams = 100;
-            std::size_t stream_buffer_bytes = 1024 * 1024;
-            std::size_t write_high_water = 1024 * 1024;
+            HttpServerTunables tunables;
             std::size_t connection_buffer_limit = 0;
             std::size_t connection_body_limit = 0;
             std::size_t total_request_body_bytes = 0;
             std::atomic<std::size_t> total_buffered_out_bytes{ 0 };
             std::chrono::steady_clock::time_point stream_window_start;
             std::size_t streams_opened_in_window = 0;
-            long shutdown_timeout_ms = 1000;
             std::unordered_map<std::int32_t, std::shared_ptr<Http2Stream>> streams;
 
             explicit Http2Connection(std::weak_ptr<HttpConnection> conn);
@@ -165,6 +158,9 @@ namespace selenite
             void begin_shutdown(long timeout_ms) override;
             void on_writes_drained() override;
             void on_connection_closed() override;
+            void update_tunables(const HttpServerTunables& limits) override;
+            void recompute_limits();
+            void submit_settings_update(bool stream_limit_changed, bool header_list_changed);
 
             std::shared_ptr<Http2Stream> find_stream(std::int32_t stream_id) const;
             void start_read();

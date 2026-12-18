@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,11 +41,15 @@ namespace selenite
         bool has_header(const std::string& name) const;
     };
 
-    struct HttpServerOptions
+    struct HttpServerTunables
     {
         std::size_t max_body_bytes = 8 * 1024 * 1024;
+        std::size_t max_response_bytes = 8 * 1024 * 1024;
         std::size_t max_header_bytes = 64 * 1024;
         std::size_t max_headers = 100;
+        std::size_t max_header_name_bytes = 256;
+        std::size_t max_header_value_bytes = 8192;
+        std::size_t max_url_bytes = 8192;
         long header_timeout_ms = 30000;
         long body_timeout_ms = 30000;
         long idle_timeout_ms = 60000;
@@ -52,12 +57,10 @@ namespace selenite
         long handler_timeout_ms = 30000;
         long write_timeout_ms = 30000;
         std::size_t max_connections = 1024;
-        int backlog = 1024;
         bool compression = false;
         std::size_t compression_min_bytes = 256;
-        bool has_tls = false;
-        std::string cert_pem;
-        std::string key_pem;
+        bool expose_errors = false;
+        std::size_t send_queue_capacity = 256;
         std::size_t write_high_water = 1024 * 1024;
 #if defined(SELENITE_ENABLE_HTTP2) && SELENITE_ENABLE_HTTP2
         bool http2 = true;
@@ -68,6 +71,42 @@ namespace selenite
         std::size_t max_header_list_size = 64 * 1024;
         std::size_t stream_buffer_bytes = 1024 * 1024;
         long shutdown_timeout_ms = 1000;
+    };
+
+    struct HttpServerTunablesPatch
+    {
+        std::optional<std::size_t> max_body_bytes;
+        std::optional<std::size_t> max_response_bytes;
+        std::optional<std::size_t> max_header_bytes;
+        std::optional<std::size_t> max_headers;
+        std::optional<std::size_t> max_header_name_bytes;
+        std::optional<std::size_t> max_header_value_bytes;
+        std::optional<std::size_t> max_url_bytes;
+        std::optional<long> header_timeout_ms;
+        std::optional<long> body_timeout_ms;
+        std::optional<long> idle_timeout_ms;
+        std::optional<long> keep_alive_timeout_ms;
+        std::optional<long> handler_timeout_ms;
+        std::optional<long> write_timeout_ms;
+        std::optional<std::size_t> max_connections;
+        std::optional<bool> compression;
+        std::optional<std::size_t> compression_min_bytes;
+        std::optional<bool> expose_errors;
+        std::optional<std::size_t> send_queue_capacity;
+        std::optional<std::size_t> max_concurrent_streams;
+        std::optional<std::size_t> max_header_list_size;
+        std::optional<std::size_t> stream_buffer_bytes;
+        std::optional<long> shutdown_timeout_ms;
+
+        void apply(HttpServerTunables& target) const;
+    };
+
+    struct HttpServerOptions : HttpServerTunables
+    {
+        int backlog = 1024;
+        bool has_tls = false;
+        std::string cert_pem;
+        std::string key_pem;
         bool http3 = false;
         bool alt_svc = true;
         std::string io_workers = "1";
@@ -119,6 +158,8 @@ namespace selenite
 
         bool start(const std::string& host, uint16_t port, std::string& error_code);
         void stop();
+        bool configure(const HttpServerTunablesPatch& patch, std::string& error_code);
+        HttpServerTunables config() const;
         bool is_running() const;
         uint16_t port() const;
         std::string host() const;
