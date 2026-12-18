@@ -44,20 +44,31 @@ namespace selenite
             reject_406
         };
 
+        enum class CompressionCodec
+        {
+            none,
+            gzip,
+            deflate,
+            brotli,
+            zstd
+        };
+
         struct CompressionPlan
         {
             CompressionAction action = CompressionAction::none;
-            bool gzip = false;
+            CompressionCodec codec = CompressionCodec::none;
             HttpHeaderList headers;
         };
 
+        bool response_compression_available();
         CompressionPlan plan_response_compression(
             const HttpRequest& request, int status, const HttpHeaderList& headers, const HttpServerTunables& options, bool streaming,
             std::size_t body_size);
         std::string plain_406_body();
         HttpHeaderList plain_error_headers();
         void set_header(HttpHeaderList& headers, const std::string& name, const std::string& value);
-        bool compress_buffer(bool gzip, const std::string& input, std::string& out, const std::shared_ptr<RuntimeCpuCancel>& cancel = nullptr);
+        bool compress_buffer(
+            CompressionCodec codec, const std::string& input, std::string& out, const std::shared_ptr<RuntimeCpuCancel>& cancel = nullptr);
 
         enum class StreamCompressionResult
         {
@@ -204,8 +215,8 @@ namespace selenite
         };
 
         bool setup_stream_compression(
-            HttpStream& stream, bool gzip, RuntimeCpuPool* pool, std::size_t io_workers, std::size_t cpu_budget, std::size_t min_chunk_bytes,
-            std::size_t max_queued_bytes);
+            HttpStream& stream, CompressionCodec codec, RuntimeCpuPool* pool, std::size_t io_workers, std::size_t cpu_budget,
+            std::size_t min_chunk_bytes, std::size_t max_queued_bytes);
         StreamCompressionResult stream_compression_write(HttpStream& stream, const std::string& data);
         StreamCompressionResult stream_compression_finish(HttpStream& stream, const std::string& final_chunk);
         void stream_compression_cancel(HttpStream& stream);
@@ -434,14 +445,13 @@ namespace selenite
             void force_close_all(bool notify);
         };
 
-#if defined(SELENITE_ENABLE_ZLIB) && SELENITE_ENABLE_ZLIB
         struct ResponseCompressJob final : RuntimeCpuJob
         {
             std::shared_ptr<HttpStream> stream;
             std::weak_ptr<HttpConnection> connection;
             std::shared_ptr<RuntimeCpuCancel> cancel;
             int status = 0;
-            bool gzip = false;
+            CompressionCodec codec = CompressionCodec::none;
             HttpHeaderList original_headers;
             HttpHeaderList compressed_headers;
             std::string body;
@@ -453,7 +463,7 @@ namespace selenite
                     return;
                 }
                 std::string compressed;
-                const bool ok = compress_buffer(gzip, body, compressed, cancel);
+                const bool ok = compress_buffer(codec, body, compressed, cancel);
                 if (cancel && cancel->is_cancelled())
                 {
                     return;
@@ -491,7 +501,6 @@ namespace selenite
                     });
             }
         };
-#endif
 
     } // namespace http_detail
 } // namespace selenite

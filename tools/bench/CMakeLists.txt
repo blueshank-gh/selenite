@@ -36,6 +36,8 @@ target_compile_definitions(selenite_bench PRIVATE
     SELENITE_ENABLE_HTTP2=$<BOOL:${SELENITE_ENABLE_HTTP2}>
     SELENITE_ENABLE_HTTP3=$<BOOL:${SELENITE_ENABLE_HTTP3}>
     SELENITE_ENABLE_ZLIB=$<BOOL:${SELENITE_ENABLE_ZLIB}>
+    SELENITE_ENABLE_BROTLI=$<BOOL:${SELENITE_ENABLE_BROTLI}>
+    SELENITE_ENABLE_ZSTD=$<BOOL:${SELENITE_ENABLE_ZSTD}>
     SELENITE_ENABLE_SODIUM=$<BOOL:${SELENITE_ENABLE_SODIUM}>
     SELENITE_ENABLE_RTC=$<BOOL:${SELENITE_ENABLE_RTC}>
     ASIO_STANDALONE
@@ -102,4 +104,14 @@ endif()
 if(SELENITE_ENABLE_ZLIB)
     target_include_directories(selenite_bench PRIVATE ${SELENITE_ZLIB_INCLUDE_DIR})
     target_link_libraries(selenite_bench PRIVATE ${SELENITE_ZLIB_LIBRARY})
+endif()
+
+if(SELENITE_ENABLE_BROTLI)
+    target_include_directories(selenite_bench PRIVATE ${SELENITE_BROTLI_INCLUDE_DIR})
+    target_link_libraries(selenite_bench PRIVATE ${SELENITE_BROTLI_ENCODER_LIBRARY} ${SELENITE_BROTLI_COMMON_LIBRARY})
+endif()
+
+if(SELENITE_ENABLE_ZSTD)
+    target_include_directories(selenite_bench PRIVATE ${SELENITE_ZSTD_INCLUDE_DIR})
+    target_link_libraries(selenite_bench PRIVATE ${SELENITE_ZSTD_LIBRARY})
 endif()

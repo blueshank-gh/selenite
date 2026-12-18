@@ -122,6 +122,8 @@ if(SELENITE_ENABLE_TLS AND SELENITE_ENABLE_HTTP2)
         SELENITE_ENABLE_TLS=1
         SELENITE_ENABLE_HTTP2=1
         SELENITE_ENABLE_ZLIB=$<BOOL:${SELENITE_ENABLE_ZLIB}>
+        SELENITE_ENABLE_BROTLI=$<BOOL:${SELENITE_ENABLE_BROTLI}>
+        SELENITE_ENABLE_ZSTD=$<BOOL:${SELENITE_ENABLE_ZSTD}>
         ASIO_STANDALONE
         ASIO_NO_DEPRECATED
     )
@@ -153,6 +155,14 @@ if(SELENITE_ENABLE_TLS AND SELENITE_ENABLE_HTTP2)
     if(SELENITE_ENABLE_ZLIB)
         target_include_directories(selenite_h2_client_test PRIVATE ${SELENITE_ZLIB_INCLUDE_DIR})
         target_link_libraries(selenite_h2_client_test PRIVATE ${SELENITE_ZLIB_LIBRARY})
+    endif()
+    if(SELENITE_ENABLE_BROTLI)
+        target_include_directories(selenite_h2_client_test PRIVATE ${SELENITE_BROTLI_INCLUDE_DIR})
+        target_link_libraries(selenite_h2_client_test PRIVATE ${SELENITE_BROTLI_ENCODER_LIBRARY} ${SELENITE_BROTLI_COMMON_LIBRARY})
+    endif()
+    if(SELENITE_ENABLE_ZSTD)
+        target_include_directories(selenite_h2_client_test PRIVATE ${SELENITE_ZSTD_INCLUDE_DIR})
+        target_link_libraries(selenite_h2_client_test PRIVATE ${SELENITE_ZSTD_LIBRARY})
     endif()
     if(WIN32)
         target_link_libraries(selenite_h2_client_test PRIVATE ws2_32 mswsock bcrypt)
@@ -189,6 +199,8 @@ target_compile_definitions(selenite_http_stream_lifecycle_test PRIVATE
     SELENITE_ENABLE_TLS=0
     SELENITE_ENABLE_HTTP2=0
     SELENITE_ENABLE_ZLIB=$<BOOL:${SELENITE_ENABLE_ZLIB}>
+    SELENITE_ENABLE_BROTLI=$<BOOL:${SELENITE_ENABLE_BROTLI}>
+    SELENITE_ENABLE_ZSTD=$<BOOL:${SELENITE_ENABLE_ZSTD}>
     ASIO_STANDALONE
     ASIO_NO_DEPRECATED
 )
@@ -212,6 +224,14 @@ if(SELENITE_ENABLE_ZLIB)
     target_include_directories(selenite_http_stream_lifecycle_test PRIVATE ${SELENITE_ZLIB_INCLUDE_DIR})
     target_link_libraries(selenite_http_stream_lifecycle_test PRIVATE ${SELENITE_ZLIB_LIBRARY})
 endif()
+if(SELENITE_ENABLE_BROTLI)
+    target_include_directories(selenite_http_stream_lifecycle_test PRIVATE ${SELENITE_BROTLI_INCLUDE_DIR})
+    target_link_libraries(selenite_http_stream_lifecycle_test PRIVATE ${SELENITE_BROTLI_ENCODER_LIBRARY} ${SELENITE_BROTLI_COMMON_LIBRARY})
+endif()
+if(SELENITE_ENABLE_ZSTD)
+    target_include_directories(selenite_http_stream_lifecycle_test PRIVATE ${SELENITE_ZSTD_INCLUDE_DIR})
+    target_link_libraries(selenite_http_stream_lifecycle_test PRIVATE ${SELENITE_ZSTD_LIBRARY})
+endif()
 if(WIN32)
     target_link_libraries(selenite_http_stream_lifecycle_test PRIVATE ws2_32 mswsock)
 endif()
@@ -224,7 +244,7 @@ add_test(NAME http_stream_lifecycle
 )
 set_tests_properties(http_stream_lifecycle PROPERTIES TIMEOUT 30)
 
-if(SELENITE_ENABLE_ZLIB)
+if(SELENITE_ENABLE_ZLIB OR SELENITE_ENABLE_BROTLI OR SELENITE_ENABLE_ZSTD)
 add_executable(selenite_http_stream_compression_test
     http_stream_compression_test.cpp
     ${PROJECT_SOURCE_DIR}/src/selenite_http_server.cpp
@@ -243,7 +263,9 @@ add_executable(selenite_http_stream_compression_test
 target_compile_definitions(selenite_http_stream_compression_test PRIVATE
     SELENITE_ENABLE_TLS=0
     SELENITE_ENABLE_HTTP2=0
-    SELENITE_ENABLE_ZLIB=1
+    SELENITE_ENABLE_ZLIB=$<BOOL:${SELENITE_ENABLE_ZLIB}>
+    SELENITE_ENABLE_BROTLI=$<BOOL:${SELENITE_ENABLE_BROTLI}>
+    SELENITE_ENABLE_ZSTD=$<BOOL:${SELENITE_ENABLE_ZSTD}>
     ASIO_STANDALONE
     ASIO_NO_DEPRECATED
 )
@@ -254,7 +276,6 @@ target_include_directories(selenite_http_stream_compression_test PRIVATE
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/third_party/asio/include
     ${PROJECT_SOURCE_DIR}/third_party/llhttp/include
-    ${SELENITE_ZLIB_INCLUDE_DIR}
 )
 target_compile_features(selenite_http_stream_compression_test PRIVATE cxx_std_20)
 set_target_properties(selenite_http_stream_compression_test PROPERTIES
@@ -263,7 +284,19 @@ set_target_properties(selenite_http_stream_compression_test PROPERTIES
 if(MSVC AND SELENITE_MSVC_STATIC_RUNTIME)
     set_property(TARGET selenite_http_stream_compression_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
-target_link_libraries(selenite_http_stream_compression_test PRIVATE Threads::Threads ${SELENITE_ZLIB_LIBRARY})
+target_link_libraries(selenite_http_stream_compression_test PRIVATE Threads::Threads)
+if(SELENITE_ENABLE_ZLIB)
+    target_include_directories(selenite_http_stream_compression_test PRIVATE ${SELENITE_ZLIB_INCLUDE_DIR})
+    target_link_libraries(selenite_http_stream_compression_test PRIVATE ${SELENITE_ZLIB_LIBRARY})
+endif()
+if(SELENITE_ENABLE_BROTLI)
+    target_include_directories(selenite_http_stream_compression_test PRIVATE ${SELENITE_BROTLI_INCLUDE_DIR})
+    target_link_libraries(selenite_http_stream_compression_test PRIVATE ${SELENITE_BROTLI_ENCODER_LIBRARY} ${SELENITE_BROTLI_DECODER_LIBRARY} ${SELENITE_BROTLI_COMMON_LIBRARY})
+endif()
+if(SELENITE_ENABLE_ZSTD)
+    target_include_directories(selenite_http_stream_compression_test PRIVATE ${SELENITE_ZSTD_INCLUDE_DIR})
+    target_link_libraries(selenite_http_stream_compression_test PRIVATE ${SELENITE_ZSTD_LIBRARY})
+endif()
 if(WIN32)
     target_link_libraries(selenite_http_stream_compression_test PRIVATE ws2_32 mswsock)
 endif()

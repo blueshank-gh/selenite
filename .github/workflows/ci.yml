@@ -196,7 +196,7 @@ jobs:
           New-Item -ItemType Directory -Path $cache -Force | Out-Null
           $env:VCPKG_BINARY_SOURCES = "clear;files,$cache,readwrite"
           $triplet = if ("${{ matrix.arch }}" -eq "x86") { "x86-windows-static" } else { "x64-windows-static" }
-          $vcpkgArgs = @("install", "curl[core,http2]")
+          $vcpkgArgs = @("install", "curl[core,http2]", "brotli", "zstd")
           if ($env:SELENITE_TLS -eq "ON") { $vcpkgArgs += "openssl" }
           if ($env:SELENITE_SODIUM -eq "ON") { $vcpkgArgs += "libsodium" }
           if ($env:SELENITE_RTC -eq "ON") { $vcpkgArgs += "libdatachannel" }
@@ -261,7 +261,7 @@ jobs:
 
       - name: Configure
         shell: cmd
-        run: call "${{ steps.msvc.outputs.wrapper }}" cmake -S . -B build/windows-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DSELENITE_ENABLE_TLS=%SELENITE_TLS% -DSELENITE_ENABLE_SODIUM=%SELENITE_SODIUM% -DSELENITE_ENABLE_RTC=%SELENITE_RTC% -DSELENITE_STATIC_DEPS=ON -DSELENITE_REQUIRE_TLS=%SELENITE_TLS% -DSELENITE_REQUIRE_SODIUM=%SELENITE_SODIUM% -DSELENITE_REQUIRE_RTC=%SELENITE_RTC%
+        run: call "${{ steps.msvc.outputs.wrapper }}" cmake -S . -B build/windows-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DSELENITE_ENABLE_TLS=%SELENITE_TLS% -DSELENITE_ENABLE_SODIUM=%SELENITE_SODIUM% -DSELENITE_ENABLE_RTC=%SELENITE_RTC% -DSELENITE_STATIC_DEPS=ON -DSELENITE_REQUIRE_TLS=%SELENITE_TLS% -DSELENITE_REQUIRE_SODIUM=%SELENITE_SODIUM% -DSELENITE_REQUIRE_RTC=%SELENITE_RTC% -DSELENITE_REQUIRE_BROTLI=ON -DSELENITE_REQUIRE_ZSTD=ON
 
       - name: Build
         shell: cmd
@@ -395,7 +395,7 @@ jobs:
           mkdir -p "$cache"
           export VCPKG_BINARY_SOURCES="clear;files,$cache,readwrite"
           triplet="$([ "${{ matrix.arch }}" = "x86" ] && echo x86-linux || echo x64-linux)"
-          ports=("curl[core,http2]")
+          ports=("curl[core,http2]" "brotli" "zstd")
           if [ "$SELENITE_SODIUM" = "ON" ]; then
             ports+=("libsodium")
           fi
@@ -406,6 +406,8 @@ jobs:
           prefix="$vcpkg_root/installed/$triplet"
           echo "SELENITE_CURL_ROOT=$prefix" >> "$GITHUB_ENV"
           echo "SELENITE_OPENSSL_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "SELENITE_BROTLI_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "SELENITE_ZSTD_ROOT=$prefix" >> "$GITHUB_ENV"
           if [ "$SELENITE_SODIUM" = "ON" ]; then
             echo "SELENITE_SODIUM_ROOT=$prefix" >> "$GITHUB_ENV"
           fi
@@ -442,7 +444,7 @@ jobs:
 
       - name: Configure
         run: |
-          flags=("-DCMAKE_C_COMPILER_LAUNCHER=ccache" "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache" "-DSELENITE_ENABLE_TLS=$SELENITE_TLS" "-DSELENITE_ENABLE_SODIUM=$SELENITE_SODIUM" "-DSELENITE_ENABLE_RTC=$SELENITE_RTC" "-DSELENITE_STATIC_DEPS=ON" "-DSELENITE_CURL_ROOT=$SELENITE_CURL_ROOT" "-DOPENSSL_ROOT_DIR=$SELENITE_OPENSSL_ROOT")
+          flags=("-DCMAKE_C_COMPILER_LAUNCHER=ccache" "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache" "-DSELENITE_ENABLE_TLS=$SELENITE_TLS" "-DSELENITE_ENABLE_SODIUM=$SELENITE_SODIUM" "-DSELENITE_ENABLE_RTC=$SELENITE_RTC" "-DSELENITE_STATIC_DEPS=ON" "-DSELENITE_CURL_ROOT=$SELENITE_CURL_ROOT" "-DOPENSSL_ROOT_DIR=$SELENITE_OPENSSL_ROOT" "-DSELENITE_BROTLI_ROOT=$SELENITE_BROTLI_ROOT" "-DSELENITE_ZSTD_ROOT=$SELENITE_ZSTD_ROOT" "-DSELENITE_REQUIRE_BROTLI=ON" "-DSELENITE_REQUIRE_ZSTD=ON")
           if [ "$SELENITE_TLS" = "ON" ]; then
             flags+=("-DSELENITE_REQUIRE_TLS=ON")
           fi
@@ -473,7 +475,7 @@ jobs:
         run: |
           bits=$([ "${{ matrix.arch }}" = "x86" ] && echo linux86 || echo linux64)
           module="build/linux-${{ matrix.arch }}/bin/Release/selenite_vjit_${bits}.so"
-          if readelf -d "$module" | grep -E 'NEEDED.*(libcurl|libnghttp2|libsodium|libssl|libcrypto|libdatachannel|libjuice|libusrsctp|libstdc\+\+|libgcc_s)'; then
+          if readelf -d "$module" | grep -E 'NEEDED.*(libcurl|libnghttp2|libsodium|libssl|libcrypto|libdatachannel|libjuice|libusrsctp|libbrotli|libzstd|libstdc\+\+|libgcc_s)'; then
             echo "unexpected shared dependency in $module" >&2
             exit 1
           fi
@@ -522,7 +524,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
+          sudo apt-get install -y cmake ninja-build g++ libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libbrotli-dev libzstd-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
 
       - name: Configure
         run: |
@@ -571,7 +573,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
+          sudo apt-get install -y cmake ninja-build g++ libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libbrotli-dev libzstd-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
 
       - name: Build sanitized RTC dependencies
         env:
@@ -700,7 +702,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
+          sudo apt-get install -y cmake ninja-build g++ libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libbrotli-dev libzstd-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
 
       - name: Configure
         run: |

@@ -152,11 +152,75 @@ local probe = assert(selenite.http.serve("127.0.0.1", 0, {
         res:send(string.rep("p", 512))
     end,
 }))
-local probe_raw = raw_get(probe:port(), "/", "Accept-Encoding: gzip\r\n")
-local probe_status, probe_headers = parse_raw(probe_raw)
-assert(probe_status == 200, "probe status: " .. tostring(probe_status))
-local zlib_enabled = probe_headers["content-encoding"] == "gzip"
+local probe_port = probe:port()
+local function probe_encoding(encoding)
+    local raw = raw_get(probe_port, "/", "Accept-Encoding: " .. encoding .. "\r\n")
+    local status, headers = parse_raw(raw)
+    assert(status == 200, "probe status: " .. tostring(status))
+    return headers["content-encoding"] == encoding
+end
+local zlib_enabled = probe_encoding("gzip")
+local brotli_enabled = probe_encoding("br")
+local zstd_enabled = probe_encoding("zstd")
 probe:close()
+
+if brotli_enabled or zstd_enabled then
+    local codec_payload = string.rep("codec-compressible-text-", 300)
+    local codec_server = assert(selenite.http.serve("127.0.0.1", 0, {
+        compression = true,
+        compression_min_bytes = 0,
+        on_request = function(req, res)
+            res:status(200)
+            res:header("content-type", "text/plain")
+            res:send(codec_payload)
+        end,
+    }))
+    local codec_port = codec_server:port()
+    local function codec_get(accept_encoding)
+        return parse_raw(raw_get(codec_port, "/", "Accept-Encoding: " .. accept_encoding .. "\r\n"))
+    end
+    local function expect_codec(accept_encoding, expected, message)
+        local status, headers, body = codec_get(accept_encoding)
+        assert(status == 200, message .. " status: " .. tostring(status))
+        assert(headers["content-encoding"] == expected,
+            message .. " encoding: " .. tostring(headers["content-encoding"]) .. " expected " .. tostring(expected))
+        if expected ~= nil then
+            assert(header_token_count(headers["vary"], "accept-encoding") == 1, message .. " vary: " .. tostring(headers["vary"]))
+            assert(tonumber(headers["content-length"]) ~= nil and tonumber(headers["content-length"]) < #codec_payload,
+                message .. " content-length: " .. tostring(headers["content-length"]))
+            assert(body ~= codec_payload, message .. " body should be encoded")
+        else
+            assert(body == codec_payload, message .. " identity body mismatch")
+        end
+    end
+    expect_codec("br", brotli_enabled and "br" or nil, "brotli response")
+    expect_codec("zstd", zstd_enabled and "zstd" or nil, "zstd response")
+    local priority = brotli_enabled and "br" or (zstd_enabled and "zstd" or nil)
+    expect_codec("br, zstd, gzip, deflate", priority, "codec priority tie")
+    expect_codec("*", priority, "wildcard codec priority")
+    expect_codec("zstd, gzip", zstd_enabled and "zstd" or (zlib_enabled and "gzip" or nil), "zstd fallback")
+    expect_codec("br;q=0.4, zstd;q=0.8", zstd_enabled and "zstd" or (brotli_enabled and "br" or nil), "codec q ordering")
+    expect_codec("gzip;q=0.9, br;q=0.2", zlib_enabled and "gzip" or (brotli_enabled and "br" or nil), "gzip q over brotli")
+    expect_codec("br;q=0", nil, "brotli q=0")
+    local identity_status = codec_get("identity;q=0")
+    assert(identity_status == 406, "identity;q=0 with available codecs should return 406: " .. tostring(identity_status))
+    local br_identity_status, br_identity_headers = codec_get("identity;q=0, br")
+    if brotli_enabled then
+        assert(br_identity_status == 200 and br_identity_headers["content-encoding"] == "br",
+            "identity;q=0 with brotli should select br")
+    else
+        assert(br_identity_status == 406, "identity;q=0 with unavailable brotli should return 406")
+    end
+    local zstd_identity_status, zstd_identity_headers = codec_get("identity;q=0, zstd")
+    if zstd_enabled then
+        assert(zstd_identity_status == 200 and zstd_identity_headers["content-encoding"] == "zstd",
+            "identity;q=0 with zstd should select zstd")
+    else
+        assert(zstd_identity_status == 406, "identity;q=0 with unavailable zstd should return 406")
+    end
+    codec_server:close()
+    print("brotli and zstd negotiation ok: br=" .. tostring(brotli_enabled) .. " zstd=" .. tostring(zstd_enabled))
+end
 
 if not zlib_enabled then
     local handler_calls = 0
@@ -183,7 +247,9 @@ if not zlib_enabled then
     assert(off_headers["content-encoding"] == nil, "zlib-off response should not set content-encoding")
     assert(off_body == string.rep("z", 512), "zlib-off response body mismatch")
 
-    local off_response, off_error = http_request("GET", "http://127.0.0.1:" .. tostring(off_port) .. "/text", nil)
+    local off_response, off_error = http_request("GET", "http://127.0.0.1:" .. tostring(off_port) .. "/text", {
+        headers = { ["accept-encoding"] = "gzip" },
+    })
     assert(off_error == nil, "zlib-off client error: " .. tostring(off_error and off_error.code))
     assert(off_response.body == string.rep("z", 512), "zlib-off client body")
     assert(off_response.headers["content-encoding"] == nil, "zlib-off client content-encoding")
@@ -441,8 +507,21 @@ assert(raw_headers["content-encoding"] == nil, "malformed q should be ignored")
 raw_status, raw_headers = parse_raw(raw_get(port, "/text", "Accept-Encoding: gzip;q=1.5\r\n"))
 assert(raw_headers["content-encoding"] == nil, "q > 1 should be ignored")
 raw_status, raw_headers, raw_body = parse_raw(raw_get(port, "/text", "Accept-Encoding: br\r\n"))
-assert(raw_status == 200 and raw_headers["content-encoding"] == nil and raw_body == large_body,
-    "unknown encoding should fall back to identity")
+if brotli_enabled then
+    assert(raw_status == 200 and raw_headers["content-encoding"] == "br" and raw_body ~= large_body,
+        "brotli response should compress")
+else
+    assert(raw_status == 200 and raw_headers["content-encoding"] == nil and raw_body == large_body,
+        "unavailable brotli should fall back to identity")
+end
+raw_status, raw_headers, raw_body = parse_raw(raw_get(port, "/text", "Accept-Encoding: zstd\r\n"))
+if zstd_enabled then
+    assert(raw_status == 200 and raw_headers["content-encoding"] == "zstd" and raw_body ~= large_body,
+        "zstd response should compress")
+else
+    assert(raw_status == 200 and raw_headers["content-encoding"] == nil and raw_body == large_body,
+        "unavailable zstd should fall back to identity")
+end
 raw_status, raw_headers, raw_body = parse_raw(raw_get(port, "/text"))
 assert(raw_status == 200 and raw_headers["content-encoding"] == nil and raw_body == large_body,
     "missing accept-encoding should be identity")
@@ -454,8 +533,13 @@ print("accept-encoding negotiation ok")
 raw_status, raw_headers, raw_body = parse_raw(raw_get(port, "/text", "Accept-Encoding: identity;q=0\r\n"))
 assert(raw_status == 406, "identity;q=0 should return 406: " .. tostring(raw_status))
 assert(raw_headers["content-encoding"] == nil, "406 should not be compressed")
-raw_status = parse_raw(raw_get(port, "/text", "Accept-Encoding: identity;q=0, br\r\n"))
-assert(raw_status == 406, "identity;q=0 with br should return 406: " .. tostring(raw_status))
+raw_status, raw_headers = parse_raw(raw_get(port, "/text", "Accept-Encoding: identity;q=0, br\r\n"))
+if brotli_enabled then
+    assert(raw_status == 200 and raw_headers["content-encoding"] == "br",
+        "identity;q=0 with brotli should select br: " .. tostring(raw_status))
+else
+    assert(raw_status == 406, "identity;q=0 with br should return 406: " .. tostring(raw_status))
+end
 raw_status = parse_raw(raw_get(port, "/text", "Accept-Encoding: *;q=0\r\n"))
 assert(raw_status == 406, "wildcard q=0 should return 406: " .. tostring(raw_status))
 raw_status, raw_headers = parse_raw(raw_get(port, "/text", "Accept-Encoding: identity;q=0, gzip;q=0.5\r\n"))
@@ -601,6 +685,23 @@ assert(client_response.status == 200 and client_response.body == "alpha-beta-gam
 assert(client_response.headers["content-encoding"] == "deflate", "stream deflate header")
 assert(client_response.headers["content-length"] == nil, "stream deflate should omit content-length")
 print("http/1.1 streaming deflate ok")
+
+if brotli_enabled then
+    local stream_status, stream_headers, stream_body = parse_raw(raw_get(port, "/stream", "Accept-Encoding: br\r\n"))
+    assert(stream_status == 200 and stream_headers["content-encoding"] == "br",
+        "stream brotli header: " .. tostring(stream_headers["content-encoding"]))
+    assert(stream_headers["content-length"] == nil, "stream brotli should omit content-length")
+    assert(stream_body ~= "alpha-beta-gamma", "stream brotli body should be encoded")
+    print("http/1.1 streaming brotli headers ok")
+end
+if zstd_enabled then
+    local stream_status, stream_headers, stream_body = parse_raw(raw_get(port, "/stream", "Accept-Encoding: zstd\r\n"))
+    assert(stream_status == 200 and stream_headers["content-encoding"] == "zstd",
+        "stream zstd header: " .. tostring(stream_headers["content-encoding"]))
+    assert(stream_headers["content-length"] == nil, "stream zstd should omit content-length")
+    assert(stream_body ~= "alpha-beta-gamma", "stream zstd body should be encoded")
+    print("http/1.1 streaming zstd headers ok")
+end
 
 client_response, client_error = http_request("GET", base .. "/stream-binary", {
     headers = { ["accept-encoding"] = "gzip" },

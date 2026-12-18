@@ -17,6 +17,20 @@
     #define SELENITE_HTTP_HAS_ZLIB 0
 #endif
 
+#if defined(SELENITE_ENABLE_BROTLI) && SELENITE_ENABLE_BROTLI
+    #define SELENITE_HTTP_HAS_BROTLI 1
+    #include <brotli/encode.h>
+#else
+    #define SELENITE_HTTP_HAS_BROTLI 0
+#endif
+
+#if defined(SELENITE_ENABLE_ZSTD) && SELENITE_ENABLE_ZSTD
+    #define SELENITE_HTTP_HAS_ZSTD 1
+    #include <zstd.h>
+#else
+    #define SELENITE_HTTP_HAS_ZSTD 0
+#endif
+
 namespace selenite
 {
     namespace http_detail
@@ -71,12 +85,49 @@ namespace selenite
             return true;
         }
 
+        bool response_compression_available()
+        {
+            return SELENITE_HTTP_HAS_ZLIB != 0 || SELENITE_HTTP_HAS_BROTLI != 0 || SELENITE_HTTP_HAS_ZSTD != 0;
+        }
+
+        bool compression_codec_available(CompressionCodec codec)
+        {
+            switch (codec)
+            {
+                case CompressionCodec::gzip:
+                case CompressionCodec::deflate:
+                    return SELENITE_HTTP_HAS_ZLIB != 0;
+                case CompressionCodec::brotli:
+                    return SELENITE_HTTP_HAS_BROTLI != 0;
+                case CompressionCodec::zstd:
+                    return SELENITE_HTTP_HAS_ZSTD != 0;
+                default:
+                    return false;
+            }
+        }
+
+        const char* compression_encoding_name(CompressionCodec codec)
+        {
+            switch (codec)
+            {
+                case CompressionCodec::gzip:
+                    return "gzip";
+                case CompressionCodec::deflate:
+                    return "deflate";
+                case CompressionCodec::brotli:
+                    return "br";
+                case CompressionCodec::zstd:
+                    return "zstd";
+                default:
+                    return "";
+            }
+        }
+
         struct AcceptEncoding
         {
             bool header_present = false;
             bool not_acceptable = false;
-            bool gzip = false;
-            bool deflate = false;
+            CompressionCodec codec = CompressionCodec::none;
         };
 
         void collect_header_values(const HttpHeaderList& headers, const char* lower_name, std::vector<std::string>& out)
@@ -176,17 +227,23 @@ namespace selenite
                 return fallback;
             };
             double identity_q = lookup("identity", 1.0);
-            double gzip_q = lookup("gzip", 0.0);
-            double deflate_q = lookup("deflate", 0.0);
-            if (gzip_q > 0.0 && (deflate_q <= 0.0 || gzip_q >= deflate_q))
-            {
-                result.gzip = true;
-            }
-            else if (deflate_q > 0.0)
-            {
-                result.deflate = true;
-            }
-            if (identity_q <= 0.0 && !result.gzip && !result.deflate)
+            double brotli_q = compression_codec_available(CompressionCodec::brotli) ? lookup("br", 0.0) : 0.0;
+            double zstd_q = compression_codec_available(CompressionCodec::zstd) ? lookup("zstd", 0.0) : 0.0;
+            double gzip_q = compression_codec_available(CompressionCodec::gzip) ? lookup("gzip", 0.0) : 0.0;
+            double deflate_q = compression_codec_available(CompressionCodec::deflate) ? lookup("deflate", 0.0) : 0.0;
+            double best_q = 0.0;
+            auto consider = [&](CompressionCodec codec, double quality) {
+                if (quality > 0.0 && quality > best_q)
+                {
+                    best_q = quality;
+                    result.codec = codec;
+                }
+            };
+            consider(CompressionCodec::brotli, brotli_q);
+            consider(CompressionCodec::zstd, zstd_q);
+            consider(CompressionCodec::gzip, gzip_q);
+            consider(CompressionCodec::deflate, deflate_q);
+            if (identity_q <= 0.0 && result.codec == CompressionCodec::none)
             {
                 result.not_acceptable = true;
             }
@@ -330,7 +387,7 @@ namespace selenite
         {
             CompressionPlan plan;
             plan.headers = headers;
-            if (!options.compression || no_body_status(status) || request.method == "HEAD")
+            if (!options.compression || !response_compression_available() || no_body_status(status) || request.method == "HEAD")
             {
                 return plan;
             }
@@ -348,7 +405,7 @@ namespace selenite
                 plan.action = CompressionAction::reject_406;
                 return plan;
             }
-            if (!accept.gzip && !accept.deflate)
+            if (accept.codec == CompressionCodec::none)
             {
                 return plan;
             }
@@ -369,9 +426,9 @@ namespace selenite
                 return plan;
             }
             plan.action = CompressionAction::compress;
-            plan.gzip = accept.gzip;
+            plan.codec = accept.codec;
             remove_headers(plan.headers, "content-length");
-            plan.headers.emplace_back("content-encoding", plan.gzip ? "gzip" : "deflate");
+            plan.headers.emplace_back("content-encoding", compression_encoding_name(plan.codec));
             merge_vary_accept_encoding(plan.headers);
             return plan;
         }
@@ -388,39 +445,110 @@ namespace selenite
             return headers;
         }
 
-#if SELENITE_HTTP_HAS_ZLIB
         struct HttpCompressionState
         {
+            CompressionCodec codec = CompressionCodec::none;
+#if SELENITE_HTTP_HAS_ZLIB
             z_stream stream{};
             bool initialized = false;
-            bool gzip = false;
-            bool has_pending = false;
-            std::string pending_input;
-            std::string pending_output;
+#endif
+#if SELENITE_HTTP_HAS_BROTLI
+            BrotliEncoderState* brotli = nullptr;
+#endif
+#if SELENITE_HTTP_HAS_ZSTD
+            ZSTD_CCtx* zstd = nullptr;
+#endif
 
             ~HttpCompressionState()
             {
+#if SELENITE_HTTP_HAS_ZLIB
                 if (initialized)
                 {
                     deflateEnd(&stream);
                 }
+#endif
+#if SELENITE_HTTP_HAS_BROTLI
+                if (brotli != nullptr)
+                {
+                    BrotliEncoderDestroyInstance(brotli);
+                }
+#endif
+#if SELENITE_HTTP_HAS_ZSTD
+                if (zstd != nullptr)
+                {
+                    ZSTD_freeCCtx(zstd);
+                }
+#endif
             }
         };
 
-        bool init_deflate_state(HttpCompressionState& state, bool gzip)
+        bool init_compression_state(HttpCompressionState& state, CompressionCodec codec)
         {
-            std::memset(&state.stream, 0, sizeof(state.stream));
-            int window_bits = gzip ? (15 + 16) : 15;
-            int rc = deflateInit2(&state.stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, window_bits, 8, Z_DEFAULT_STRATEGY);
-            if (rc != Z_OK)
+            state.codec = codec;
+            switch (codec)
             {
-                return false;
+                case CompressionCodec::gzip:
+                case CompressionCodec::deflate:
+#if SELENITE_HTTP_HAS_ZLIB
+                {
+                    std::memset(&state.stream, 0, sizeof(state.stream));
+                    const bool gzip = codec == CompressionCodec::gzip;
+                    int window_bits = gzip ? (15 + 16) : 15;
+                    int rc = deflateInit2(&state.stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, window_bits, 8, Z_DEFAULT_STRATEGY);
+                    if (rc != Z_OK)
+                    {
+                        return false;
+                    }
+                    state.initialized = true;
+                    return true;
+                }
+#else
+                    return false;
+#endif
+                case CompressionCodec::brotli:
+#if SELENITE_HTTP_HAS_BROTLI
+                {
+                    state.brotli = BrotliEncoderCreateInstance(nullptr, nullptr, nullptr);
+                    if (state.brotli == nullptr)
+                    {
+                        return false;
+                    }
+                    if (BrotliEncoderSetParameter(state.brotli, BROTLI_PARAM_QUALITY, 4) == BROTLI_FALSE)
+                    {
+                        BrotliEncoderDestroyInstance(state.brotli);
+                        state.brotli = nullptr;
+                        return false;
+                    }
+                    return true;
+                }
+#else
+                    return false;
+#endif
+                case CompressionCodec::zstd:
+#if SELENITE_HTTP_HAS_ZSTD
+                {
+                    state.zstd = ZSTD_createCCtx();
+                    if (state.zstd == nullptr)
+                    {
+                        return false;
+                    }
+                    if (ZSTD_isError(ZSTD_initCStream(state.zstd, 3)) != 0)
+                    {
+                        ZSTD_freeCCtx(state.zstd);
+                        state.zstd = nullptr;
+                        return false;
+                    }
+                    return true;
+                }
+#else
+                    return false;
+#endif
+                default:
+                    return false;
             }
-            state.initialized = true;
-            state.gzip = gzip;
-            return true;
         }
 
+#if SELENITE_HTTP_HAS_ZLIB
         bool run_deflate(
             z_stream& stream, const std::string& input, int flush, std::string& out, const std::shared_ptr<RuntimeCpuCancel>& cancel = nullptr)
         {
@@ -480,18 +608,132 @@ namespace selenite
                 }
             }
         }
+#endif
 
-        bool compress_buffer(bool gzip, const std::string& input, std::string& out, const std::shared_ptr<RuntimeCpuCancel>& cancel)
+#if SELENITE_HTTP_HAS_BROTLI
+        bool run_brotli(
+            HttpCompressionState& state, const std::string& input, bool finish, std::string& out,
+            const std::shared_ptr<RuntimeCpuCancel>& cancel = nullptr)
         {
             out.clear();
-            z_stream stream{};
-            int window_bits = gzip ? (15 + 16) : 15;
-            if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, window_bits, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+            const uint8_t* next_in = reinterpret_cast<const uint8_t*>(input.data());
+            std::size_t available_in = input.size();
+            unsigned char buffer[16384];
+            const BrotliEncoderOperation operation = finish ? BROTLI_OPERATION_FINISH : BROTLI_OPERATION_FLUSH;
+            for (;;)
+            {
+                if (cancel && cancel->is_cancelled())
+                {
+                    return false;
+                }
+                std::size_t available_out = sizeof(buffer);
+                uint8_t* next_out = buffer;
+                std::size_t total_out = 0;
+                if (BrotliEncoderCompressStream(state.brotli, operation, &available_in, &next_in, &available_out, &next_out, &total_out)
+                    == BROTLI_FALSE)
+                {
+                    return false;
+                }
+                const std::size_t produced = sizeof(buffer) - available_out;
+                if (produced > 0)
+                {
+                    out.append(reinterpret_cast<char*>(buffer), produced);
+                }
+                if (finish)
+                {
+                    if (BrotliEncoderIsFinished(state.brotli) != BROTLI_FALSE)
+                    {
+                        return true;
+                    }
+                    if (produced == 0 && available_in == 0 && BrotliEncoderHasMoreOutput(state.brotli) == BROTLI_FALSE)
+                    {
+                        return false;
+                    }
+                }
+                else if (available_in == 0 && BrotliEncoderHasMoreOutput(state.brotli) == BROTLI_FALSE)
+                {
+                    return true;
+                }
+            }
+        }
+#endif
+
+#if SELENITE_HTTP_HAS_ZSTD
+        bool run_zstd(
+            HttpCompressionState& state, const std::string& input, bool finish, std::string& out,
+            const std::shared_ptr<RuntimeCpuCancel>& cancel = nullptr)
+        {
+            out.clear();
+            ZSTD_inBuffer in{ input.data(), input.size(), 0 };
+            unsigned char buffer[16384];
+            const ZSTD_EndDirective operation = finish ? ZSTD_e_end : ZSTD_e_flush;
+            for (;;)
+            {
+                if (cancel && cancel->is_cancelled())
+                {
+                    return false;
+                }
+                ZSTD_outBuffer output{ buffer, sizeof(buffer), 0 };
+                const std::size_t remaining = ZSTD_compressStream2(state.zstd, &output, &in, operation);
+                if (ZSTD_isError(remaining))
+                {
+                    return false;
+                }
+                if (output.pos > 0)
+                {
+                    out.append(reinterpret_cast<char*>(buffer), output.pos);
+                }
+                if (remaining == 0 && in.pos == in.size)
+                {
+                    return true;
+                }
+                if (output.pos == 0 && in.pos == in.size)
+                {
+                    return false;
+                }
+            }
+        }
+#endif
+
+        bool run_compression(
+            HttpCompressionState& state, const std::string& input, bool finish, std::string& out,
+            const std::shared_ptr<RuntimeCpuCancel>& cancel = nullptr)
+        {
+            switch (state.codec)
+            {
+                case CompressionCodec::gzip:
+                case CompressionCodec::deflate:
+#if SELENITE_HTTP_HAS_ZLIB
+                    return run_deflate(state.stream, input, finish ? Z_FINISH : Z_SYNC_FLUSH, out, cancel);
+#else
+                    return false;
+#endif
+                case CompressionCodec::brotli:
+#if SELENITE_HTTP_HAS_BROTLI
+                    return run_brotli(state, input, finish, out, cancel);
+#else
+                    return false;
+#endif
+                case CompressionCodec::zstd:
+#if SELENITE_HTTP_HAS_ZSTD
+                    return run_zstd(state, input, finish, out, cancel);
+#else
+                    return false;
+#endif
+                default:
+                    return false;
+            }
+        }
+
+        bool compress_buffer(CompressionCodec codec, const std::string& input, std::string& out, const std::shared_ptr<RuntimeCpuCancel>& cancel)
+        {
+            out.clear();
+            HttpCompressionState state;
+            if (!init_compression_state(state, codec))
             {
                 return false;
             }
-            bool ok = run_deflate(stream, input, Z_FINISH, out, cancel);
-            deflateEnd(&stream);
+            bool ok = run_compression(state, input, true, out, cancel);
             if (!ok)
             {
                 out.clear();
@@ -499,16 +741,7 @@ namespace selenite
             return ok;
         }
 
-        bool deflate_sync(HttpCompressionState& state, const std::string& input, std::string& out)
-        {
-            return run_deflate(state.stream, input, Z_SYNC_FLUSH, out);
-        }
-
-        bool deflate_finish(HttpCompressionState& state, const std::string& input, std::string& out)
-        {
-            return run_deflate(state.stream, input, Z_FINISH, out);
-        }
-
+#if SELENITE_HTTP_HAS_ZLIB
         enum class InflateResult
         {
             ok,
@@ -601,14 +834,8 @@ namespace selenite
             }
             return InflateResult::ok;
         }
-#else
-        struct HttpCompressionState
-        {
-            bool unused = false;
-        };
 #endif
 
-#if SELENITE_HTTP_HAS_ZLIB
         namespace
         {
             constexpr std::size_t kStreamMaxQueuedBytes = 512 * 1024;
@@ -668,8 +895,7 @@ namespace selenite
                         return;
                     }
                     std::string output;
-                    const int flush = finish ? Z_FINISH : Z_SYNC_FLUSH;
-                    const bool ok = run_deflate(state->stream, input, flush, output, cancel);
+                    const bool ok = run_compression(*state, input, finish, output, cancel);
                     if (cancel && cancel->is_cancelled())
                     {
                         return;
@@ -718,7 +944,7 @@ namespace selenite
             bool shard_flush_scheduled = false;
 
             StreamCompressionPipeline(
-                bool gzip, RuntimeCpuPool* pool_ptr, std::size_t io, std::size_t budget, std::size_t min_bytes, std::size_t max_bytes)
+                CompressionCodec codec, RuntimeCpuPool* pool_ptr, std::size_t io, std::size_t budget, std::size_t min_bytes, std::size_t max_bytes)
                 : pool(pool_ptr)
                 , io_workers(io)
                 , cpu_budget(budget)
@@ -726,7 +952,7 @@ namespace selenite
                 , max_queued_bytes(max_bytes > 0 ? max_bytes : kStreamMaxQueuedBytes)
             {
                 auto created = std::make_unique<HttpCompressionState>();
-                if (init_deflate_state(*created, gzip))
+                if (init_compression_state(*created, codec))
                 {
                     state = std::move(created);
                     initialized = true;
@@ -805,8 +1031,7 @@ namespace selenite
                         }
                     }
                     std::string output;
-                    const int flush = item.finish ? Z_FINISH : Z_SYNC_FLUSH;
-                    if (!run_deflate(state->stream, item.input, flush, output, nullptr))
+                    if (!run_compression(*state, item.input, item.finish, output, nullptr))
                     {
                         failed = true;
                         return;
@@ -922,7 +1147,7 @@ namespace selenite
                         return Outcome::error;
                     }
                     std::string output;
-                    if (!deflate_sync(*state, data, output))
+                    if (!run_compression(*state, data, false, output, nullptr))
                     {
                         failed = true;
                         return Outcome::error;
@@ -976,7 +1201,7 @@ namespace selenite
                         return Outcome::error;
                     }
                     std::string output;
-                    if (!deflate_finish(*state, final_chunk, output))
+                    if (!run_compression(*state, final_chunk, true, output, nullptr))
                     {
                         failed = true;
                         return Outcome::error;
@@ -1124,7 +1349,6 @@ namespace selenite
                 return failed;
             }
         };
-#endif
 
         RequestDecodePlan plan_request_decode(const HttpRequest& request, int& reject_status, std::string& reject_body)
         {
@@ -1338,32 +1562,20 @@ namespace selenite
 #endif
 
         bool setup_stream_compression(
-            HttpStream& stream, bool gzip, RuntimeCpuPool* pool, std::size_t io_workers, std::size_t cpu_budget, std::size_t min_chunk_bytes,
-            std::size_t max_queued_bytes)
+            HttpStream& stream, CompressionCodec codec, RuntimeCpuPool* pool, std::size_t io_workers, std::size_t cpu_budget,
+            std::size_t min_chunk_bytes, std::size_t max_queued_bytes)
         {
-#if SELENITE_HTTP_HAS_ZLIB
-            auto pipeline = std::make_shared<StreamCompressionPipeline>(gzip, pool, io_workers, cpu_budget, min_chunk_bytes, max_queued_bytes);
+            auto pipeline = std::make_shared<StreamCompressionPipeline>(codec, pool, io_workers, cpu_budget, min_chunk_bytes, max_queued_bytes);
             if (!pipeline->initialized)
             {
                 return false;
             }
             stream.compression_pipeline = std::move(pipeline);
             return true;
-#else
-            (void)stream;
-            (void)gzip;
-            (void)pool;
-            (void)io_workers;
-            (void)cpu_budget;
-            (void)min_chunk_bytes;
-            (void)max_queued_bytes;
-            return false;
-#endif
         }
 
         StreamCompressionResult stream_compression_write(HttpStream& stream, const std::string& data)
         {
-#if SELENITE_HTTP_HAS_ZLIB
             if (!stream.compression_pipeline)
             {
                 return StreamCompressionResult::error;
@@ -1378,16 +1590,10 @@ namespace selenite
                 return StreamCompressionResult::queue_full;
             }
             return StreamCompressionResult::error;
-#else
-            (void)stream;
-            (void)data;
-            return StreamCompressionResult::error;
-#endif
         }
 
         StreamCompressionResult stream_compression_finish(HttpStream& stream, const std::string& final_chunk)
         {
-#if SELENITE_HTTP_HAS_ZLIB
             if (!stream.compression_pipeline)
             {
                 return StreamCompressionResult::error;
@@ -1402,45 +1608,32 @@ namespace selenite
                 return StreamCompressionResult::queue_full;
             }
             return StreamCompressionResult::error;
-#else
-            (void)stream;
-            (void)final_chunk;
-            return StreamCompressionResult::error;
-#endif
         }
 
         void stream_compression_cancel(HttpStream& stream)
         {
-#if SELENITE_HTTP_HAS_ZLIB
             if (stream.compression_pipeline)
             {
                 stream.compression_pipeline->cancel();
             }
-#else
-            (void)stream;
-#endif
         }
 
         std::size_t HttpStream::pipeline_pending_bytes() const
         {
-#if SELENITE_HTTP_HAS_ZLIB
             if (compression_pipeline)
             {
                 return compression_pipeline->pending_bytes();
             }
-#endif
             return 0;
         }
 
         void HttpStream::pipeline_abort_if_error()
         {
             bool has_error = false;
-#if SELENITE_HTTP_HAS_ZLIB
             if (compression_pipeline)
             {
                 has_error = compression_pipeline->has_error();
             }
-#endif
             if (!has_error)
             {
                 return;
@@ -1462,7 +1655,6 @@ namespace selenite
             {
                 return;
             }
-#if SELENITE_HTTP_HAS_ZLIB
             if (compression_pipeline)
             {
                 compression_pipeline->flush_on_shard(*this);
@@ -1472,7 +1664,6 @@ namespace selenite
                     return;
                 }
             }
-#endif
             notify_drain_callback_only();
         }
 
@@ -1483,21 +1674,12 @@ namespace selenite
             {
                 return;
             }
-#if SELENITE_HTTP_HAS_ZLIB
             if (!compression_pipeline)
             {
                 return;
             }
             compression_pipeline->complete_job(*this, seq, reservation, finish, std::move(state), std::move(output), ok);
             pipeline_flush_on_shard();
-#else
-            (void)seq;
-            (void)reservation;
-            (void)finish;
-            (void)state;
-            (void)output;
-            (void)ok;
-#endif
         }
 
     } // namespace http_detail

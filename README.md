@@ -27,7 +27,7 @@ The intended surface covers HTTP, WebSocket, raw TCP and UDP, RPC, message queue
 - CMake 3.25 or newer.
 - A host process that supplies Lua 5.1, 5.2, 5.3, 5.4, 5.5, or LuaJIT 2.1.
 - libcurl is required for the HTTP and RPC clients. Build it with HTTP/2 support for the full client feature set.
-- OpenSSL, libsodium, libdatachannel, zlib, and nghttp2 are optional and enabled by default where applicable, the build disables the feature with a warning when the dependency is missing. Release builds link them statically when static archives are available.
+- OpenSSL, libsodium, libdatachannel, zlib, Brotli, Zstandard, and nghttp2 are optional and enabled by default where applicable, the build disables the feature with a warning when the dependency is missing. Release builds link them statically when static archives are available.
 - The HTTP/2 server needs TLS and nghttp2, and is enabled by default when both are available. Set `SELENITE_NGHTTP2_ROOT` for a static nghttp2 prefix.
 - HTTP/3 needs a QUIC-capable TLS backend (OpenSSL 3.5.0 or newer), ngtcp2, and nghttp3, and is disabled by default with `SELENITE_ENABLE_HTTP3=OFF`. The server keeps HTTP/3 disabled with a warning when those requirements are unavailable.
 - No Lua runtime is bundled, the host provides the Lua binary or exports the Lua C API.
@@ -43,16 +43,15 @@ cmake --preset windows-x64
 cmake --build --preset release --parallel
 ```
 
+- Run the configure preset before the matching build preset.
 - Use `windows-x86` for 32-bit Windows and `linux-x64` or `linux-x86` on Linux, with matching build presets.
-- Linux x86 builds need the 32-bit multilib toolchain. libcurl, OpenSSL, libsodium, and libdatachannel come from a vcpkg static prefix in CI.
+- Linux x86 builds need the 32-bit multilib toolchain and CI supplies native dependencies from a vcpkg static prefix.
 - Output is written under `build/<preset>/bin/<Config>/`.
-- The HTTP server, WebSocket server, WebSocket upgrade path, and WebSocket client use vendored standalone Asio, llhttp, optional nghttp2 for HTTP/2 over TLS, and OpenSSL when TLS is enabled.
-- HTTP/2 is negotiated with ALPN `h2` on TLS listeners, plaintext listeners remain HTTP/1.1, and h2c is not supported.
-- HTTP/3 is available only when the build has a QUIC-capable TLS backend plus ngtcp2 and nghttp3, and is unavailable with the current OpenSSL 3.4 build.
-- Run the configure preset before the build preset.
-- `SELENITE_STATIC_DEPS` defaults to `ON` and prefers static OpenSSL, libsodium, zlib, and libcurl from their root hints.
-  - Static archives must be position-independent. The CI and release builds use vcpkg static triplets, so the module does not need libcurl, libnghttp2, libsodium, zlib, OpenSSL, or libdatachannel at load time.
-- `SELENITE_STATIC_STDLIB` defaults to `ON` on GNU Linux builds and links libstdc++ and libgcc statically, leaving the C runtime and system libraries as the dynamic dependencies.
+- HTTP and WebSocket use vendored Asio and llhttp with optional OpenSSL, nghttp2, ngtcp2, and nghttp3 dependencies.
+- HTTP/2 uses ALPN `h2` on TLS listeners, plaintext listeners remain HTTP/1.1, and h2c is not supported.
+- HTTP/3 requires a QUIC-capable TLS backend, ngtcp2, and nghttp3, and is unavailable with OpenSSL 3.4.
+- `SELENITE_STATIC_DEPS` defaults to `ON` and prefers position-independent static native dependencies from their root hints.
+- `SELENITE_STATIC_STDLIB` defaults to `ON` on GNU Linux and links libstdc++ and libgcc statically.
 
 ## Lua usage
 
@@ -143,7 +142,15 @@ The module uses the Lua C API directly through `dyn_sol.hpp`.
 
 - zlib is enabled by default with the `SELENITE_ENABLE_ZLIB` build flag and is auto-disabled with a warning when missing.
 - `SELENITE_ZLIB_ROOT` points at a zlib prefix and `SELENITE_REQUIRE_ZLIB=ON` makes a missing zlib a configure error.
-- Pass `-DSELENITE_ENABLE_ZLIB=OFF` to build without HTTP compression.
-- The build flag enables request `gzip` and `deflate` decoding, response compression also requires the per-server `compression = true` option which defaults to `false`.
-- With zlib built out, `compression = true` leaves responses uncompressed and non-identity request encodings return `415`.
+- Pass `-DSELENITE_ENABLE_ZLIB=OFF` to build without request decoding and `gzip` or `deflate` response compression.
+- Brotli is enabled by default with the `SELENITE_ENABLE_BROTLI` build flag and is auto-disabled with a warning when missing.
+- `SELENITE_BROTLI_ROOT` points at a Brotli prefix and `SELENITE_REQUIRE_BROTLI=ON` makes a missing Brotli a configure error.
+- Pass `-DSELENITE_ENABLE_BROTLI=OFF` to build without `br` response compression.
+- Zstandard is enabled by default with the `SELENITE_ENABLE_ZSTD` build flag and is auto-disabled with a warning when missing.
+- `SELENITE_ZSTD_ROOT` points at a Zstandard prefix and `SELENITE_REQUIRE_ZSTD=ON` makes a missing zstd a configure error.
+- Pass `-DSELENITE_ENABLE_ZSTD=OFF` to build without `zstd` response compression.
+- Response compression requires the per-server `compression = true` option which defaults to `false`.
+- Negotiation honors `Accept-Encoding` q-values and prefers `br`, then `zstd`, then `gzip`, then `deflate` on ties, falling back to another available format or identity when a format is unavailable or excluded.
+- With zlib built out, request `gzip` and `deflate` decoding is unavailable and non-identity request encodings return `415`. Request `br` and `zstd` decoding is not supported.
+- With all response compression libraries built out, `compression = true` leaves responses uncompressed.
 - See HTTP in the wiki for negotiation, limits, and status codes.

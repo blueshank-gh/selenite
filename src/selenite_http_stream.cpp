@@ -10,13 +10,6 @@
 #include <map>
 #include <utility>
 
-#if defined(SELENITE_ENABLE_ZLIB) && SELENITE_ENABLE_ZLIB
-    #define SELENITE_HTTP_HAS_ZLIB 1
-    #include <zlib.h>
-#else
-    #define SELENITE_HTTP_HAS_ZLIB 0
-#endif
-
 namespace selenite
 {
     namespace http_detail
@@ -50,12 +43,13 @@ namespace selenite
                 return false;
             }
             bool compression_enabled = false;
-#if SELENITE_HTTP_HAS_ZLIB
-            if (auto core = lock_server())
+            if (response_compression_available())
             {
-                compression_enabled = core->snapshot()->compression;
+                if (auto core = lock_server())
+                {
+                    compression_enabled = core->snapshot()->compression;
+                }
             }
-#endif
             if (!compression_enabled)
             {
                 started.store(true);
@@ -80,7 +74,6 @@ namespace selenite
             int final_status = status;
             HttpHeaderList final_headers = headers;
             std::string final_body = body;
-#if SELENITE_HTTP_HAS_ZLIB
             if (auto core = lock_server())
             {
                 const std::shared_ptr<const HttpServerTunables> limits = core->snapshot();
@@ -107,7 +100,7 @@ namespace selenite
                             job->connection = connection;
                             job->cancel = cancel;
                             job->status = final_status;
-                            job->gzip = plan.gzip;
+                            job->codec = plan.codec;
                             job->original_headers = final_headers;
                             job->compressed_headers = std::move(plan.headers);
                             job->body = std::move(final_body);
@@ -126,7 +119,7 @@ namespace selenite
                             pool->record_inline_fallback();
                         }
                         std::string compressed;
-                        if (compress_buffer(plan.gzip, final_body, compressed))
+                        if (compress_buffer(plan.codec, final_body, compressed))
                         {
                             final_headers = std::move(plan.headers);
                             set_header(final_headers, "content-length", std::to_string(compressed.size()));
@@ -135,7 +128,6 @@ namespace selenite
                     }
                 }
             }
-#endif
             started.store(true);
             finished.store(true);
             auto conn = connection.lock();
@@ -159,7 +151,6 @@ namespace selenite
             int final_status = status;
             HttpHeaderList final_headers = headers;
             bool send_406 = false;
-#if SELENITE_HTTP_HAS_ZLIB
             if (auto core = lock_server())
             {
                 const std::shared_ptr<const HttpServerTunables> limits = core->snapshot();
@@ -174,7 +165,7 @@ namespace selenite
                     {
                         RuntimeCpuPool* pool = core->options.cpu_pool;
                         if (setup_stream_compression(
-                                *this, plan.gzip, pool, core->options.effective_io_workers, pool != nullptr ? pool->cpu_budget() : 0,
+                                *this, plan.codec, pool, core->options.effective_io_workers, pool != nullptr ? pool->cpu_budget() : 0,
                                 core->options.cpu_stream_offload_min_bytes, 512 * 1024))
                         {
                             final_headers = std::move(plan.headers);
@@ -182,7 +173,6 @@ namespace selenite
                     }
                 }
             }
-#endif
             if (send_406)
             {
                 final_status = 406;
@@ -247,7 +237,6 @@ namespace selenite
             {
                 return false;
             }
-#if SELENITE_HTTP_HAS_ZLIB
             if (compression_pipeline)
             {
                 const StreamCompressionResult outcome = stream_compression_write(*this, data);
@@ -258,7 +247,6 @@ namespace selenite
                 }
                 return outcome == StreamCompressionResult::ok;
             }
-#endif
             return queue_write_chunk(data);
         }
 
@@ -269,7 +257,6 @@ namespace selenite
                 return false;
             }
             std::string chunk = final_chunk;
-#if SELENITE_HTTP_HAS_ZLIB
             if (compression_pipeline)
             {
                 const StreamCompressionResult outcome = stream_compression_finish(*this, final_chunk);
@@ -285,7 +272,6 @@ namespace selenite
                 finished.store(true);
                 return true;
             }
-#endif
             finished.store(true);
             auto conn = connection.lock();
             if (!conn)
@@ -502,13 +488,11 @@ namespace selenite
         void HttpStream::notify_drain()
         {
             assert_on_io();
-#if SELENITE_HTTP_HAS_ZLIB
             if (compression_pipeline)
             {
                 pipeline_flush_on_shard();
                 return;
             }
-#endif
             notify_drain_callback_only();
         }
 
@@ -582,9 +566,7 @@ namespace selenite
             {
                 cancel->cancel();
             }
-#if SELENITE_HTTP_HAS_ZLIB
             stream_compression_cancel(*this);
-#endif
         }
 
         void HttpStream::complete_send_action(HttpConnection& conn, int status, HttpHeaderList headers, std::string body)

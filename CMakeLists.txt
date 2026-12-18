@@ -9,12 +9,16 @@ option(SELENITE_ENABLE_RTC "Enable selenite.rtc backed by libdatachannel (data c
 option(SELENITE_ENABLE_HTTP2 "Enable HTTP/2 server support when TLS and nghttp2 are available. Default ON; disabled with a warning when TLS or nghttp2 is unavailable." ON)
 option(SELENITE_ENABLE_HTTP3 "Enable experimental HTTP/3 server support when TLS, a QUIC-capable TLS backend, ngtcp2, and nghttp3 are available. Default OFF; disabled with a warning when unavailable." OFF)
 option(SELENITE_ENABLE_ZLIB "Enable zlib dependency discovery for HTTP compression. Default ON; disabled with a warning when zlib is unavailable." ON)
+option(SELENITE_ENABLE_BROTLI "Enable Brotli dependency discovery for HTTP response compression. Default ON; disabled with a warning when Brotli is unavailable." ON)
+option(SELENITE_ENABLE_ZSTD "Enable Zstandard dependency discovery for HTTP response compression. Default ON; disabled with a warning when Zstandard is unavailable." ON)
 option(SELENITE_REQUIRE_TLS "Fail configuration when SELENITE_ENABLE_TLS is ON and OpenSSL is not found." OFF)
 option(SELENITE_REQUIRE_SODIUM "Fail configuration when SELENITE_ENABLE_SODIUM is ON and libsodium is not found." OFF)
 option(SELENITE_REQUIRE_RTC "Fail configuration when SELENITE_ENABLE_RTC is ON and libdatachannel is not found." OFF)
 option(SELENITE_REQUIRE_HTTP2 "Fail configuration when SELENITE_ENABLE_HTTP2 is ON and TLS or nghttp2 is unavailable." OFF)
 option(SELENITE_REQUIRE_HTTP3 "Fail configuration when SELENITE_ENABLE_HTTP3 is ON and TLS, a QUIC-capable TLS backend, ngtcp2, or nghttp3 is unavailable." OFF)
 option(SELENITE_REQUIRE_ZLIB "Fail configuration when SELENITE_ENABLE_ZLIB is ON and zlib is not found." OFF)
+option(SELENITE_REQUIRE_BROTLI "Fail configuration when SELENITE_ENABLE_BROTLI is ON and Brotli is not found." OFF)
+option(SELENITE_REQUIRE_ZSTD "Fail configuration when SELENITE_ENABLE_ZSTD is ON and zstd is not found." OFF)
 option(SELENITE_STATIC_DEPS "Prefer static native dependencies. Static archives must be position-independent when building a shared module." ON)
 option(SELENITE_STATIC_STDLIB "Link the GNU C++ runtime and libgcc statically into the module." ON)
 option(SELENITE_MSVC_STATIC_RUNTIME "Link the MSVC C runtime statically (/MT). Keep this ON when the host process was built against the static CRT; mixing CRTs across the module boundary is unsafe." ON)
@@ -26,6 +30,8 @@ set(SELENITE_NGHTTP2_ROOT "" CACHE PATH "Prefix of a libnghttp2 installation, fo
 set(SELENITE_NGTCP2_ROOT "" CACHE PATH "Prefix of an ngtcp2 installation, for example a vcpkg static triplet root")
 set(SELENITE_NGHTTP3_ROOT "" CACHE PATH "Prefix of an nghttp3 installation, for example a vcpkg static triplet root")
 set(SELENITE_ZLIB_ROOT "" CACHE PATH "Prefix of a zlib installation, for example a vcpkg static triplet root")
+set(SELENITE_BROTLI_ROOT "" CACHE PATH "Prefix of a Brotli installation, for example a vcpkg static triplet root")
+set(SELENITE_ZSTD_ROOT "" CACHE PATH "Prefix of a Zstandard installation, for example a vcpkg static triplet root")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -88,6 +94,12 @@ if(DEFINED ENV{VCPKG_ROOT})
             if(NOT SELENITE_ZLIB_ROOT)
                 set(SELENITE_ZLIB_ROOT "${_selenite_vcpkg_prefix}")
             endif()
+            if(NOT SELENITE_BROTLI_ROOT)
+                set(SELENITE_BROTLI_ROOT "${_selenite_vcpkg_prefix}")
+            endif()
+            if(NOT SELENITE_ZSTD_ROOT)
+                set(SELENITE_ZSTD_ROOT "${_selenite_vcpkg_prefix}")
+            endif()
             if(NOT OPENSSL_ROOT_DIR)
                 set(OPENSSL_ROOT_DIR "${_selenite_vcpkg_prefix}")
             endif()
@@ -110,6 +122,12 @@ if(SELENITE_NGHTTP3_ROOT)
 endif()
 if(SELENITE_ZLIB_ROOT)
     list(APPEND CMAKE_PREFIX_PATH "${SELENITE_ZLIB_ROOT}")
+endif()
+if(SELENITE_BROTLI_ROOT)
+    list(APPEND CMAKE_PREFIX_PATH "${SELENITE_BROTLI_ROOT}")
+endif()
+if(SELENITE_ZSTD_ROOT)
+    list(APPEND CMAKE_PREFIX_PATH "${SELENITE_ZSTD_ROOT}")
 endif()
 
 if(SELENITE_ENABLE_TLS)
@@ -328,6 +346,111 @@ if(SELENITE_ENABLE_ZLIB)
     endif()
 endif()
 
+if(SELENITE_ENABLE_BROTLI)
+    if(SELENITE_STATIC_DEPS AND SELENITE_BROTLI_ROOT)
+        set(_selenite_saved_library_suffixes "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+        if(WIN32)
+            set(CMAKE_FIND_LIBRARY_SUFFIXES ".lib")
+        else()
+            set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+        endif()
+    endif()
+    if(SELENITE_BROTLI_ROOT)
+        find_path(SELENITE_BROTLI_INCLUDE_DIR
+            NAMES brotli/encode.h
+            PATHS "${SELENITE_BROTLI_ROOT}/include"
+            NO_DEFAULT_PATH
+        )
+        find_library(SELENITE_BROTLI_ENCODER_LIBRARY
+            NAMES brotlienc libbrotlienc
+            PATHS "${SELENITE_BROTLI_ROOT}/lib"
+            NO_DEFAULT_PATH
+        )
+        find_library(SELENITE_BROTLI_DECODER_LIBRARY
+            NAMES brotlidec libbrotlidec
+            PATHS "${SELENITE_BROTLI_ROOT}/lib"
+            NO_DEFAULT_PATH
+        )
+        find_library(SELENITE_BROTLI_COMMON_LIBRARY
+            NAMES brotlicommon libbrotlicommon
+            PATHS "${SELENITE_BROTLI_ROOT}/lib"
+            NO_DEFAULT_PATH
+        )
+    else()
+        find_path(SELENITE_BROTLI_INCLUDE_DIR
+            NAMES brotli/encode.h
+        )
+        find_library(SELENITE_BROTLI_ENCODER_LIBRARY
+            NAMES brotlienc libbrotlienc
+        )
+        find_library(SELENITE_BROTLI_DECODER_LIBRARY
+            NAMES brotlidec libbrotlidec
+        )
+        find_library(SELENITE_BROTLI_COMMON_LIBRARY
+            NAMES brotlicommon libbrotlicommon
+        )
+    endif()
+    if(SELENITE_STATIC_DEPS AND SELENITE_BROTLI_ROOT)
+        set(CMAKE_FIND_LIBRARY_SUFFIXES "${_selenite_saved_library_suffixes}")
+    endif()
+    if(NOT SELENITE_BROTLI_INCLUDE_DIR OR NOT SELENITE_BROTLI_ENCODER_LIBRARY OR NOT SELENITE_BROTLI_DECODER_LIBRARY
+        OR NOT SELENITE_BROTLI_COMMON_LIBRARY)
+        if(SELENITE_REQUIRE_BROTLI)
+            message(FATAL_ERROR "SELENITE_ENABLE_BROTLI and SELENITE_REQUIRE_BROTLI are ON, but Brotli was not found. Set SELENITE_BROTLI_ROOT or install Brotli.")
+        endif()
+        message(WARNING "SELENITE_ENABLE_BROTLI is ON but Brotli was not found. Brotli response compression will be disabled. Set SELENITE_BROTLI_ROOT or pass -DSELENITE_ENABLE_BROTLI=OFF.")
+        set(SELENITE_ENABLE_BROTLI OFF)
+    else()
+        message(STATUS "Brotli include: ${SELENITE_BROTLI_INCLUDE_DIR}")
+        message(STATUS "Brotli encoder: ${SELENITE_BROTLI_ENCODER_LIBRARY}")
+        message(STATUS "Brotli decoder: ${SELENITE_BROTLI_DECODER_LIBRARY}")
+        message(STATUS "Brotli common: ${SELENITE_BROTLI_COMMON_LIBRARY}")
+    endif()
+endif()
+
+if(SELENITE_ENABLE_ZSTD)
+    if(SELENITE_STATIC_DEPS AND SELENITE_ZSTD_ROOT)
+        set(_selenite_saved_library_suffixes "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+        if(WIN32)
+            set(CMAKE_FIND_LIBRARY_SUFFIXES ".lib")
+        else()
+            set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+        endif()
+    endif()
+    if(SELENITE_ZSTD_ROOT)
+        find_path(SELENITE_ZSTD_INCLUDE_DIR
+            NAMES zstd.h
+            PATHS "${SELENITE_ZSTD_ROOT}/include"
+            NO_DEFAULT_PATH
+        )
+        find_library(SELENITE_ZSTD_LIBRARY
+            NAMES zstd libzstd
+            PATHS "${SELENITE_ZSTD_ROOT}/lib"
+            NO_DEFAULT_PATH
+        )
+    else()
+        find_path(SELENITE_ZSTD_INCLUDE_DIR
+            NAMES zstd.h
+        )
+        find_library(SELENITE_ZSTD_LIBRARY
+            NAMES zstd libzstd
+        )
+    endif()
+    if(SELENITE_STATIC_DEPS AND SELENITE_ZSTD_ROOT)
+        set(CMAKE_FIND_LIBRARY_SUFFIXES "${_selenite_saved_library_suffixes}")
+    endif()
+    if(NOT SELENITE_ZSTD_INCLUDE_DIR OR NOT SELENITE_ZSTD_LIBRARY)
+        if(SELENITE_REQUIRE_ZSTD)
+            message(FATAL_ERROR "SELENITE_ENABLE_ZSTD and SELENITE_REQUIRE_ZSTD are ON, but zstd was not found. Set SELENITE_ZSTD_ROOT or install Zstandard.")
+        endif()
+        message(WARNING "SELENITE_ENABLE_ZSTD is ON but zstd was not found. Zstandard response compression will be disabled. Set SELENITE_ZSTD_ROOT or pass -DSELENITE_ENABLE_ZSTD=OFF.")
+        set(SELENITE_ENABLE_ZSTD OFF)
+    else()
+        message(STATUS "zstd include: ${SELENITE_ZSTD_INCLUDE_DIR}")
+        message(STATUS "zstd library: ${SELENITE_ZSTD_LIBRARY}")
+    endif()
+endif()
+
 if(SELENITE_ENABLE_SODIUM)
     if(SELENITE_STATIC_DEPS AND SELENITE_SODIUM_ROOT)
         set(_selenite_saved_library_suffixes "${CMAKE_FIND_LIBRARY_SUFFIXES}")
@@ -466,6 +589,8 @@ function(selenite_add_target target lua_define lua_includedir)
         SELENITE_ENABLE_HTTP2=$<BOOL:${SELENITE_ENABLE_HTTP2}>
         SELENITE_ENABLE_HTTP3=$<BOOL:${SELENITE_ENABLE_HTTP3}>
         SELENITE_ENABLE_ZLIB=$<BOOL:${SELENITE_ENABLE_ZLIB}>
+        SELENITE_ENABLE_BROTLI=$<BOOL:${SELENITE_ENABLE_BROTLI}>
+        SELENITE_ENABLE_ZSTD=$<BOOL:${SELENITE_ENABLE_ZSTD}>
         SELENITE_ENABLE_SODIUM=$<BOOL:${SELENITE_ENABLE_SODIUM}>
         SELENITE_ENABLE_RTC=$<BOOL:${SELENITE_ENABLE_RTC}>
         ASIO_STANDALONE
@@ -548,6 +673,16 @@ function(selenite_add_target target lua_define lua_includedir)
     if(SELENITE_ENABLE_ZLIB)
         target_include_directories(${target} PRIVATE ${SELENITE_ZLIB_INCLUDE_DIR})
         target_link_libraries(${target} PRIVATE ${SELENITE_ZLIB_LIBRARY})
+    endif()
+
+    if(SELENITE_ENABLE_BROTLI)
+        target_include_directories(${target} PRIVATE ${SELENITE_BROTLI_INCLUDE_DIR})
+        target_link_libraries(${target} PRIVATE ${SELENITE_BROTLI_ENCODER_LIBRARY} ${SELENITE_BROTLI_COMMON_LIBRARY})
+    endif()
+
+    if(SELENITE_ENABLE_ZSTD)
+        target_include_directories(${target} PRIVATE ${SELENITE_ZSTD_INCLUDE_DIR})
+        target_link_libraries(${target} PRIVATE ${SELENITE_ZSTD_LIBRARY})
     endif()
 
     if(SELENITE_ENABLE_SODIUM)
