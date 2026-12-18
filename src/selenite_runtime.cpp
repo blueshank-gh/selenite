@@ -1192,11 +1192,7 @@ namespace selenite
         assert_owner_thread();
         std::unique_lock<std::mutex> lock(queue_mutex);
         auto has_work = [this, include_errors]() {
-            return !queue.empty()
-                || !completion_queue.empty()
-                || !event_queue.empty()
-                || !completion_event_queue.empty()
-                || !ready_tasks.empty()
+            return !queue.empty() || !completion_queue.empty() || !event_queue.empty() || !completion_event_queue.empty() || !ready_tasks.empty()
                 || (include_errors && errors_pending.load(std::memory_order_acquire) > 0);
         };
         if (closed.load())
@@ -1207,9 +1203,7 @@ namespace selenite
         {
             return true;
         }
-        auto ready = [&]() {
-            return closed.load() || has_work();
-        };
+        auto ready = [&]() { return closed.load() || has_work(); };
         if (has_timeout)
         {
             queue_cv.wait_until(lock, deadline, ready);
@@ -2246,7 +2240,8 @@ namespace selenite
             }
             has_timeout = true;
         }
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(timeout));
+        auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(timeout));
         const bool ready = rt->wait_for_work(has_timeout, deadline);
         lua_pushboolean(L, ready ? 1 : 0);
         return 1;
@@ -3440,7 +3435,8 @@ namespace selenite
                 has_timeout = true;
             }
             promise->handled = true;
-            auto deadline = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(timeout));
+            auto deadline = std::chrono::steady_clock::now()
+                + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(timeout));
             while (!promise->settled)
             {
                 pump_runtime_once(L);
@@ -3488,7 +3484,8 @@ namespace selenite
             }
         }
 
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(timeout));
+        auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(timeout));
 
         lua_State* co = lua_newthread(L);
         auto context = std::make_shared<AwaitContext>();
