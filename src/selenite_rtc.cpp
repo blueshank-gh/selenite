@@ -1240,9 +1240,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, peer->on_state_ref);
             peer->on_state_ref = ref;
             lua_pushvalue(L, 1);
@@ -1258,9 +1256,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, peer->on_ice_state_ref);
             peer->on_ice_state_ref = ref;
             lua_pushvalue(L, 1);
@@ -1276,9 +1272,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, peer->on_gathering_state_ref);
             peer->on_gathering_state_ref = ref;
             lua_pushvalue(L, 1);
@@ -1294,9 +1288,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, peer->on_local_description_ref);
             peer->on_local_description_ref = ref;
             lua_pushvalue(L, 1);
@@ -1312,9 +1304,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, peer->on_local_candidate_ref);
             peer->on_local_candidate_ref = ref;
             lua_pushvalue(L, 1);
@@ -1330,9 +1320,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, peer->on_data_channel_ref);
             peer->on_data_channel_ref = ref;
             lua_pushvalue(L, 1);
@@ -1580,9 +1568,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, channel->on_open_ref);
             channel->on_open_ref = ref;
             lua_pushvalue(L, 1);
@@ -1598,9 +1584,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, channel->on_message_ref);
             channel->on_message_ref = ref;
             lua_pushvalue(L, 1);
@@ -1616,9 +1600,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, channel->on_close_ref);
             channel->on_close_ref = ref;
             lua_pushvalue(L, 1);
@@ -1634,9 +1616,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, channel->on_error_ref);
             channel->on_error_ref = ref;
             lua_pushvalue(L, 1);

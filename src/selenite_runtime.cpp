@@ -1854,7 +1854,7 @@ namespace selenite
             lua_pushboolean(L, 1);
             return 1;
         }
-        if (lua_isnil(L, index))
+        if (lua_is_removal_sentinel(L, index))
         {
             int previous = rt->on_error_ref;
             rt->on_error_ref = LUA_NOREF;

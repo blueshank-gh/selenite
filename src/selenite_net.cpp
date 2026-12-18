@@ -1317,9 +1317,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, state.get()->*slot);
             state.get()->*slot = ref;
             lua_pushvalue(L, 1);
@@ -4976,6 +4974,26 @@ namespace selenite
             state->routes.push_back(std::move(entry));
         }
 
+        bool remove_http_route(
+            lua_State* L, const std::shared_ptr<HttpServerState>& state, const std::string& method, const std::string& path)
+        {
+            if (!state || state->closed.load())
+            {
+                return false;
+            }
+            const std::string route_method = ascii_upper(method);
+            for (auto it = state->routes.begin(); it != state->routes.end(); ++it)
+            {
+                if (it->method == route_method && it->path == path)
+                {
+                    release_http_route_entry(L, *it);
+                    state->routes.erase(it);
+                    return true;
+                }
+            }
+            return false;
+        }
+
         void append_copied_handler(lua_State* L, int ref, std::vector<int>& target)
         {
             int copied = copy_lua_handler(L, ref);
@@ -5072,6 +5090,16 @@ namespace selenite
             if (last < first_function)
             {
                 luaL_checktype(L, first_function, LUA_TFUNCTION);
+                return;
+            }
+            if (lua_is_removal_sentinel(L, last))
+            {
+                if (last != first_function)
+                {
+                    luaL_error(L, "route removal does not accept middleware");
+                    return;
+                }
+                remove_http_route(L, state, method, path);
                 return;
             }
             HttpRouterState* router = test_http_router_state(L, last);
@@ -5248,15 +5276,8 @@ namespace selenite
             std::size_t path_len = 0;
             const char* path = luaL_checklstring(L, 2, &path_len);
             auto state = box->state.lock();
-            if (state)
-            {
-                std::string joined = join_http_path(box->prefix, std::string(path != nullptr ? path : "", path_len));
-                register_http_route(L, state, method, joined, 3);
-            }
-            else
-            {
-                luaL_checktype(L, 3, LUA_TFUNCTION);
-            }
+            std::string joined = join_http_path(box->prefix, std::string(path != nullptr ? path : "", path_len));
+            register_http_route(L, state, method, joined, 3);
             lua_pushvalue(L, 1);
             return 1;
         }
@@ -5269,15 +5290,9 @@ namespace selenite
             std::size_t path_len = 0;
             const char* path = luaL_checklstring(L, 3, &path_len);
             auto state = box->state.lock();
-            if (state)
-            {
-                std::string joined = join_http_path(box->prefix, std::string(path != nullptr ? path : "", path_len));
-                register_http_route(L, state, std::string(method != nullptr ? method : "", method_len), joined, 4);
-            }
-            else
-            {
-                luaL_checktype(L, 4, LUA_TFUNCTION);
-            }
+            std::string joined = join_http_path(box->prefix, std::string(path != nullptr ? path : "", path_len));
+            register_http_route(
+                L, state, std::string(method != nullptr ? method : "", method_len), joined, 4);
             lua_pushvalue(L, 1);
             return 1;
         }
@@ -5438,6 +5453,29 @@ namespace selenite
                 luaL_checktype(L, first_function, LUA_TFUNCTION);
                 return;
             }
+            if (lua_is_removal_sentinel(L, last))
+            {
+                if (last != first_function)
+                {
+                    luaL_error(L, "route removal does not accept middleware");
+                    return;
+                }
+                const std::string route_method = ascii_upper(method);
+                for (auto it = state.routes.begin(); it != state.routes.end(); ++it)
+                {
+                    if (it->method == route_method && it->path == path)
+                    {
+                        for (int ref : it->middleware_refs)
+                        {
+                            unref_ref(L, ref);
+                        }
+                        unref_ref(L, it->ref);
+                        state.routes.erase(it);
+                        return;
+                    }
+                }
+                return;
+            }
             for (int index = first_function; index <= last; ++index)
             {
                 luaL_checktype(L, index, LUA_TFUNCTION);
@@ -5545,6 +5583,16 @@ namespace selenite
             return 1;
         }
 
+        void release_ws_route_entry(lua_State* L, WsRouteEntry& entry)
+        {
+            unref_ref(L, entry.on_handshake_ref);
+            unref_ref(L, entry.on_open_ref);
+            unref_ref(L, entry.on_message_ref);
+            unref_ref(L, entry.on_close_ref);
+            unref_ref(L, entry.on_error_ref);
+            entry = WsRouteEntry{};
+        }
+
         int http_server_close(lua_State* L)
         {
             auto state = static_cast<StateBox<HttpServerState>*>(luaL_checkudata(L, 1, "selenite.http.server"))->state;
@@ -5619,8 +5667,34 @@ namespace selenite
                         auto state = static_cast<StateBox<HttpServerState>*>(luaL_checkudata(L, 1, "selenite.http.server"))->state;
                         std::size_t path_len = 0;
                         const char* path = luaL_checklstring(L, 2, &path_len);
+                        std::string route_path(path != nullptr ? path : "", path_len);
+                        if (lua_is_removal_sentinel(L, 3))
+                        {
+                            std::vector<WsRouteEntry> removed;
+                            {
+                                std::lock_guard<std::mutex> lock(state->ws_routes_mutex);
+                                for (auto it = state->ws_routes.begin(); it != state->ws_routes.end();)
+                                {
+                                    if (it->path == route_path)
+                                    {
+                                        removed.push_back(std::move(*it));
+                                        it = state->ws_routes.erase(it);
+                                    }
+                                    else
+                                    {
+                                        ++it;
+                                    }
+                                }
+                            }
+                            for (auto& old : removed)
+                            {
+                                release_ws_route_entry(L, old);
+                            }
+                            lua_pushvalue(L, 1);
+                            return 1;
+                        }
                         WsRouteEntry entry;
-                        entry.path.assign(path, path_len);
+                        entry.path = route_path;
                         entry.specificity = route_specificity(entry.path);
                         if (lua_istable(L, 3))
                         {
@@ -5635,9 +5709,26 @@ namespace selenite
                                 entry.handshake_timeout_ms = handshake_ms;
                             }
                         }
+                        std::vector<WsRouteEntry> replaced;
                         {
                             std::lock_guard<std::mutex> lock(state->ws_routes_mutex);
+                            for (auto it = state->ws_routes.begin(); it != state->ws_routes.end();)
+                            {
+                                if (it->path == entry.path)
+                                {
+                                    replaced.push_back(std::move(*it));
+                                    it = state->ws_routes.erase(it);
+                                }
+                                else
+                                {
+                                    ++it;
+                                }
+                            }
                             state->ws_routes.push_back(std::move(entry));
+                        }
+                        for (auto& old : replaced)
+                        {
+                            release_ws_route_entry(L, old);
                         }
                         lua_pushvalue(L, 1);
                         return 1;
@@ -6131,9 +6222,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, state.get()->*slot);
             state.get()->*slot = ref;
             lua_pushvalue(L, 1);

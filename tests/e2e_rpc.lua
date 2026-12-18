@@ -72,6 +72,24 @@ assert(product == 12, "server:method result: " .. tostring(product))
 assert(product_err == nil, "server:method error: " .. tostring(product_err))
 print("rpc server:method ok: " .. tostring(product))
 
+assert(server:method("math.multiply", nil) == server, "rpc nil method removal did not return server")
+local removed_value, removed_err = selenite.util.await(function()
+    local call = client:call("math.multiply", { 3, 4 })
+    local value, err = call:await()
+    call:cancel()
+    return value, err
+end, 5.0)
+assert(removed_value == nil, "removed method should return nil")
+assert(type(removed_err) == "table" and removed_err.code == -32601, "removed method code: " .. tostring(removed_err and removed_err.code))
+assert(server:method("math.temp", function()
+    return true
+end) == server, "rpc temp method registration did not return server")
+assert(server:method("math.temp", false) == server, "rpc false method removal did not return server")
+server:method("math.multiply", function(params)
+    return params[1] * params[2]
+end)
+print("rpc server:method removal ok")
+
 local observed = nil
 local observe_err = nil
 local observe_call = client:call("math.subtract", { 9, 4 })
@@ -90,6 +108,22 @@ assert(retained == 5, "rpc await after callback result: " .. tostring(retained))
 assert(retained_err == nil, "rpc await after callback error")
 observe_call:cancel()
 print("rpc callback and retained await ok: " .. tostring(observed))
+
+local cleared_callback_hits = 0
+local cleared_call = client:call("math.add", { 7, 8 })
+assert(cleared_call ~= nil, "rpc cleared call returned nil")
+assert(cleared_call:on_response(function()
+    cleared_callback_hits = cleared_callback_hits + 1
+end) == cleared_call, "rpc on_response set did not return call")
+assert(cleared_call:on_response(nil) == cleared_call, "rpc on_response clear did not return call")
+assert(cleared_call:on_error(false) == cleared_call, "rpc on_error clear did not return call")
+local cleared_value, cleared_err = selenite.util.await(function()
+    return cleared_call:await()
+end, 5.0)
+cleared_call:cancel()
+assert(cleared_err == nil and cleared_value == 15, "rpc cleared call await failed")
+assert(cleared_callback_hits == 0, "cleared rpc callback fired")
+print("rpc callback clearing ok")
 
 local unknown_value, unknown_err = selenite.util.await(function()
     local call = client:call("math.missing", {})

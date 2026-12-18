@@ -278,6 +278,36 @@ end, 5.0)
 assert(flush_ok == true, "flush failed: " .. tostring(flush_err and flush_err.code))
 print("nats flush ok")
 
+local cleared_request_hits = 0
+local cleared_request = client:request("svc.echo", "clear", { timeout_ms = 2000 })
+assert(cleared_request ~= nil, "cleared nats request returned nil")
+assert(cleared_request:on_response(function()
+    cleared_request_hits = cleared_request_hits + 1
+end) == cleared_request, "nats request on_response set did not return request")
+assert(cleared_request:on_response(nil) == cleared_request, "nats request on_response clear did not return request")
+assert(cleared_request:on_error(false) == cleared_request, "nats request on_error clear did not return request")
+local cleared_response, cleared_request_err = selenite.util.await(function()
+    return cleared_request:await()
+end, 5.0)
+assert(cleared_request_err == nil and cleared_response ~= nil, "nats cleared request await failed")
+assert(cleared_response.data == "re:clear", "nats cleared request data: " .. tostring(cleared_response and cleared_response.data))
+assert(cleared_request_hits == 0, "cleared nats request callback fired")
+
+local cleared_flush_hits = 0
+local cleared_flush = client:flush()
+assert(cleared_flush ~= nil, "cleared nats flush returned nil")
+assert(cleared_flush:on_response(function()
+    cleared_flush_hits = cleared_flush_hits + 1
+end) == cleared_flush, "nats flush on_response set did not return flush")
+assert(cleared_flush:on_response(nil) == cleared_flush, "nats flush on_response clear did not return flush")
+assert(cleared_flush:on_error(false) == cleared_flush, "nats flush on_error clear did not return flush")
+local cleared_flush_ok, cleared_flush_err = selenite.util.await(function()
+    return cleared_flush:await()
+end, 5.0)
+assert(cleared_flush_ok == true and cleared_flush_err == nil, "nats cleared flush await failed")
+assert(cleared_flush_hits == 0, "cleared nats flush callback fired")
+print("nats callback clearing ok")
+
 assert(client:publish("test.echo", "flushed", { flush = true }) == true, "publish with flush failed")
 assert(pump_until(function()
     return #received >= 2

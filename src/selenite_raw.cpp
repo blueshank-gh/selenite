@@ -333,9 +333,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, h.get()->*slot);
             h.get()->*slot = ref;
             lua_pushvalue(L, 1);

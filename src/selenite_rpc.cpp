@@ -1486,9 +1486,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            luaL_checktype(L, 2, LUA_TFUNCTION);
-            lua_pushvalue(L, 2);
-            int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            int ref = lua_capture_optional_handler(L, 2);
             unref_ref(L, state.get()->*slot);
             state.get()->*slot = ref;
             lua_pushvalue(L, 1);
@@ -1976,6 +1974,20 @@ namespace selenite
             entry.ref = ref;
             state.methods.push_back(std::move(entry));
             return true;
+        }
+
+        bool remove_rpc_method(lua_State* L, RpcServerState& state, const std::string& name)
+        {
+            for (auto it = state.methods.begin(); it != state.methods.end(); ++it)
+            {
+                if (it->name == name)
+                {
+                    unref_ref(L, it->ref);
+                    state.methods.erase(it);
+                    return true;
+                }
+            }
+            return false;
         }
 
         bool load_rpc_methods(lua_State* L, int index, RpcServerState& state)
@@ -2593,10 +2605,17 @@ namespace selenite
             }
             std::size_t len = 0;
             const char* name = luaL_checklstring(L, 2, &len);
+            std::string method(name != nullptr ? name : "", len);
+            if (lua_is_removal_sentinel(L, 3))
+            {
+                remove_rpc_method(L, *state, method);
+                lua_pushvalue(L, 1);
+                return 1;
+            }
             luaL_checktype(L, 3, LUA_TFUNCTION);
             lua_pushvalue(L, 3);
             int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-            add_rpc_method(L, *state, std::string(name, len), ref);
+            add_rpc_method(L, *state, method, ref);
             lua_pushvalue(L, 1);
             return 1;
         }

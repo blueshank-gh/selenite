@@ -361,6 +361,23 @@ namespace selenite
     std::shared_ptr<Runtime> get_runtime(lua_State* L);
     void destroy_runtime(lua_State* L);
 
+    inline bool lua_is_removal_sentinel(lua_State* L, int index)
+    {
+        const int type = lua_type(L, index);
+        return type == LUA_TNIL || (type == LUA_TBOOLEAN && lua_toboolean(L, index) == 0);
+    }
+
+    inline int lua_capture_optional_handler(lua_State* L, int index)
+    {
+        if (lua_is_removal_sentinel(L, index))
+        {
+            return LUA_NOREF;
+        }
+        luaL_checktype(L, index, LUA_TFUNCTION);
+        lua_pushvalue(L, index);
+        return luaL_ref(L, LUA_REGISTRYINDEX);
+    }
+
     void unref_ref(lua_State* L, int& ref);
     int register_self_reference(lua_State* L, int index, bool weak);
     bool push_self_reference(lua_State* L, int ref);

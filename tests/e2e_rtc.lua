@@ -130,6 +130,20 @@ assert(pump_until(function()
 end, 5.0), "message not received")
 assert(received == payload, "message payload: " .. tostring(received))
 
+local cleared_messages = 0
+assert(dc_b:on_message(function()
+    cleared_messages = cleared_messages + 1
+end) == dc_b, "rtc on_message set did not return channel")
+assert(dc_b:on_message(nil) == dc_b, "rtc on_message clear did not return channel")
+assert(dc_a:send("after-clear") == true, "rtc send after clear failed")
+pump_until(function()
+    return false
+end, 0.2)
+assert(cleared_messages == 0, "cleared rtc on_message callback fired")
+assert(dc_b:on_error(false) == dc_b, "rtc on_error clear did not return channel")
+assert(a:on_state(false) == a, "rtc peer on_state clear did not return peer")
+print("rtc callback clearing ok")
+
 assert(dc_a:close() == true, "channel close failed")
 assert(dc_a:is_closed(), "channel not closed")
 assert(a:close() == true, "peer a close failed")
