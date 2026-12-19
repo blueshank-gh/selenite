@@ -35,7 +35,99 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+      format: ${{ steps.detect.outputs.format }}
+      reason: ${{ steps.detect.outputs.reason }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect changes
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VARIANTS: ${{ inputs.variants }}
+          HEAD_SHA: ${{ github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          code=false
+          format=false
+          reason="non-code change"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ -n "$INPUT_VARIANTS" ]; then
+            code=true
+            format=true
+            reason="manual or called run"
+          elif [ "$EVENT_NAME" = "push" ] && [ "$PUSH_AFTER" = "0000000000000000000000000000000000000000" ]; then
+            reason="branch deletion"
+          else
+            files=""
+            classify=true
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              if ! files=$(git diff --name-only "$PR_BASE...$HEAD_SHA" 2>/dev/null); then
+                classify=false
+                reason="pull request diff unavailable"
+              fi
+            elif [ "$EVENT_NAME" = "push" ]; then
+              if [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ]; then
+                classify=false
+                reason="new branch"
+              elif ! git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+                classify=false
+                reason="push before commit unavailable"
+              elif ! files=$(git diff --name-only "$PUSH_BEFORE" "$PUSH_AFTER" 2>/dev/null); then
+                classify=false
+                reason="push diff unavailable"
+              fi
+            else
+              classify=false
+              reason="unknown event"
+            fi
+            if [ "$classify" = "true" ]; then
+              while IFS= read -r file; do
+                [ -n "$file" ] || continue
+                case "$file" in
+                  src/*|tests/*|third_party/*|tools/*|CMakeLists.txt|CMakePresets.json|.gitmodules|entry_point.cpp|.github/workflows/*)
+                    code=true
+                    ;;
+                esac
+                case "$file" in
+                  src/*|include/*|entry_point.cpp|.clang-format|requirements-clang-format.txt)
+                    format=true
+                    ;;
+                esac
+              done <<< "$files"
+              if [ "$code" = "true" ]; then
+                format=true
+                reason="code or workflow change"
+              elif [ "$format" = "true" ]; then
+                reason="format input change"
+              else
+                reason="non-code change"
+              fi
+            else
+              code=true
+              format=true
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "format=$format" >> "$GITHUB_OUTPUT"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          echo "CI plan: code=$code format=$format reason=$reason"
+
   format:
+    needs: [changes]
+    if: needs.changes.outputs.format == 'true'
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
@@ -95,6 +187,8 @@ jobs:
           }
 
   version:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -130,6 +224,8 @@ jobs:
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
   plan:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     outputs:
@@ -147,7 +243,8 @@ jobs:
 
   build-windows:
     name: windows-${{ matrix.arch }}-${{ matrix.variant }}
-    needs: [format, plan]
+    needs: [changes, format, plan]
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-2022
     timeout-minutes: 45
     env:
@@ -323,7 +420,8 @@ jobs:
 
   build-linux:
     name: linux-${{ matrix.arch }}-${{ matrix.variant }}
-    needs: [format, plan]
+    needs: [changes, format, plan]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -511,7 +609,8 @@ jobs:
 
   sanitize-linux-asan:
     name: linux-x64-asan-ubsan
-    needs: [format]
+    needs: [changes, format]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -555,7 +654,8 @@ jobs:
 
   sanitize-rtc:
     name: linux-x64-rtc-asan-ubsan
-    needs: [format]
+    needs: [changes, format]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -689,7 +789,8 @@ jobs:
 
   sanitize-linux-tsan:
     name: linux-x64-tsan
-    needs: [format]
+    needs: [changes, format]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -724,7 +825,8 @@ jobs:
             -R '^(runtime_io_pool|runtime_event_layer|http_stream_lifecycle|h2_client_behaviors|alpn_negotiation|dyn_sol_symbol_resolution|e2e_(raw_sharded|raw_stress|http_sharded|http_compression|ws_sharded|rpc_sharded|sharded_stress|sharded_shutdown.*|raw_shutdown.*|shutdown_pending.*|late_events|stress|runtime_io|http2_sharded|shutdown.*))$'
 
   package:
-    needs: [version, build-windows, build-linux]
+    needs: [changes, version, build-windows, build-linux]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
     runs-on: windows-2022
     timeout-minutes: 20
     outputs:

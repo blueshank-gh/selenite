@@ -26,10 +26,13 @@ end
 
 local tcp_received = nil
 local udp_received = nil
+local accepted_socket = nil
 local errors = {}
 
 local server = selenite.raw.tcp_listen("127.0.0.1", 19091, {
     on_accept = function(self, socket)
+        accepted_socket = socket
+        assert(socket:id() > 0, "accepted socket id missing")
         socket:on_data(function(conn, chunk)
             conn:send(chunk)
         end)
@@ -47,6 +50,7 @@ local server = selenite.raw.tcp_listen("127.0.0.1", 19091, {
     write_timeout_ms = 5000,
 })
 assert(server ~= nil, "tcp_listen returned nil")
+assert(server:id() > 0, "listener id missing")
 
 -- give the listener a moment to bind before connecting
 selenite.util.sleep(0.05)
@@ -77,7 +81,17 @@ assert(#errors == 0, "tcp transport errors: " .. table.concat(errors, "; "))
 assert(tcp_received == "hello selenite", "tcp echo mismatch: " .. tostring(tcp_received))
 print("tcp echo ok: " .. tcp_received)
 
+assert(client:id() > 0, "client id missing")
+local not_listener, not_listener_err = client:connections()
+assert(not_listener == nil and not_listener_err == "not_listener", "non-listener connections() did not fail")
+local active = server:connections()
+assert(type(active) == "table" and #active == 1, "listener connections count mismatch")
+assert(active[1] == accepted_socket, "listener connection identity mismatch")
+assert(active[1]:id() == accepted_socket:id(), "listener connection id mismatch")
+print("raw listener connections ok")
+
 client:close()
+assert(pump_until(function() return #server:connections() == 0 end, 5.0), "listener connections did not drain")
 server:close()
 pump_until(function() return false end, 0.02)
 

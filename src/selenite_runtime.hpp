@@ -156,6 +156,8 @@ namespace selenite
         asio::steady_timer write_timer;
         std::array<char, k_buffer_size> read_buffer{};
         asio::ip::udp::endpoint udp_last_peer;
+        std::mutex listener_connections_mutex;
+        std::vector<std::weak_ptr<Handle>> listener_connections;
         std::vector<std::string> write_queue;
         std::size_t write_head = 0;
         std::string active_write;

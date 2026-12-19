@@ -260,6 +260,14 @@ namespace selenite
                         return 1;
                     };
                 }
+                else if (std::strcmp(key, "connections") == 0)
+                {
+                    fn = [](lua_State* L) {
+                        auto state = static_cast<StateBox<HttpServerState>*>(luaL_checkudata(L, 1, "selenite.http.server"))->state;
+                        push_ws_connections_table(L, state->children);
+                        return 1;
+                    };
+                }
                 else if (std::strcmp(key, "configure") == 0)
                 {
                     fn = &http_server_configure;

@@ -126,9 +126,12 @@ namespace selenite
             std::vector<std::weak_ptr<WsSocketState>> items;
 
             void add(const std::shared_ptr<WsSocketState>& socket);
+            std::vector<std::shared_ptr<WsSocketState>> connections();
             void close_transports();
             void close_all(lua_State* L, const std::shared_ptr<Runtime>& rt);
         };
+
+        void push_ws_connections_table(lua_State* L, const std::shared_ptr<WsChildList>& children);
 
         struct HttpServerState : AuxHandle
         {

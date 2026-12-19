@@ -61,6 +61,53 @@ namespace selenite
             items.push_back(socket);
         }
 
+        std::vector<std::shared_ptr<WsSocketState>> WsChildList::connections()
+        {
+            std::vector<std::shared_ptr<WsSocketState>> live;
+            std::lock_guard<std::mutex> lock(mutex);
+            items.erase(
+                std::remove_if(items.begin(), items.end(), [](const std::weak_ptr<WsSocketState>& item) { return item.expired(); }), items.end());
+            for (const auto& item : items)
+            {
+                if (auto socket = item.lock())
+                {
+                    if (!socket->closed.load() && socket->self_ref != LUA_NOREF)
+                    {
+                        live.push_back(std::move(socket));
+                    }
+                }
+            }
+            return live;
+        }
+
+        void push_ws_connections_table(lua_State* L, const std::shared_ptr<WsChildList>& children)
+        {
+            std::vector<std::shared_ptr<WsSocketState>> live;
+            if (children)
+            {
+                live = children->connections();
+            }
+            lua_createtable(L, static_cast<int>(live.size()), 0);
+            int index = 1;
+            for (const auto& socket : live)
+            {
+                if (!socket || socket->closed.load() || socket->self_ref == LUA_NOREF)
+                {
+                    continue;
+                }
+                int top = lua_gettop(L);
+                if (push_self_reference(L, socket->self_ref))
+                {
+                    lua_rawseti(L, -2, index);
+                    ++index;
+                }
+                else
+                {
+                    lua_settop(L, top);
+                }
+            }
+        }
+
         void WsChildList::close_transports()
         {
             std::vector<std::shared_ptr<WsSocketState>> live;
@@ -770,6 +817,14 @@ namespace selenite
                 if (std::strcmp(key, "close") == 0 || std::strcmp(key, "stop") == 0)
                 {
                     fn = &ws_server_close;
+                }
+                else if (std::strcmp(key, "connections") == 0)
+                {
+                    fn = [](lua_State* L) {
+                        auto state = static_cast<StateBox<WsServerState>*>(luaL_checkudata(L, 1, "selenite.ws.server"))->state;
+                        push_ws_connections_table(L, state->children);
+                        return 1;
+                    };
                 }
                 else if (std::strcmp(key, "port") == 0)
                 {

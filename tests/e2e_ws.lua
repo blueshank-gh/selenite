@@ -14,10 +14,13 @@ local binary_received = nil
 local client_opened = false
 local client_protocol = nil
 local server_protocol = nil
+local server_socket = nil
 
 local server = selenite.ws.listen("127.0.0.1", 0, {
     subprotocols = { "chat" },
     on_open = function(self)
+        server_socket = self
+        assert(self:id() > 0, "server socket id missing")
         server_protocol = self:protocol()
         assert(self:is_open(), "server socket not open")
         assert(not self:is_closed(), "server socket reported closed")
@@ -70,9 +73,16 @@ print("websocket echo ok: " .. text_received)
 print("websocket binary ok: " .. binary_received)
 print("websocket subprotocol ok: " .. tostring(client_protocol))
 
+local active = server:connections()
+assert(type(active) == "table" and #active == 1, "websocket server connections count mismatch")
+assert(active[1] == server_socket, "websocket server connection identity mismatch")
+assert(active[1]:id() == server_socket:id(), "websocket server connection id mismatch")
+print("websocket server connections ok")
+
 client:close()
 assert(client:is_closed(), "client socket not closed after close")
 assert(not client:is_open(), "client socket still open after close")
+assert(pump_until(function() return #server:connections() == 0 end, 5.0), "websocket server connections did not drain")
 server:close()
 pump_until(function() return false end, 0.1)
 

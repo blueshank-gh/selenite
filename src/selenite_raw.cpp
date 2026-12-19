@@ -197,6 +197,21 @@ namespace selenite
             return make_handle_on_shard(rt, kind, *shard);
         }
 
+        void track_listener_child(const std::shared_ptr<Handle>& listener, const std::shared_ptr<Handle>& child)
+        {
+            if (!listener || !child)
+            {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(listener->listener_connections_mutex);
+            listener->listener_connections.erase(
+                std::remove_if(
+                    listener->listener_connections.begin(), listener->listener_connections.end(),
+                    [](const std::weak_ptr<Handle>& item) { return item.expired(); }),
+                listener->listener_connections.end());
+            listener->listener_connections.push_back(child);
+        }
+
         void close_handle_from_owner(const std::shared_ptr<Runtime>& rt, const std::shared_ptr<Handle>& h)
         {
             if (!rt || rt->closed.load() || !h || h->transport_io_stopped())
@@ -337,6 +352,62 @@ namespace selenite
             return 1;
         }
 
+        int handle_id(lua_State* L)
+        {
+            std::shared_ptr<Handle> h = check_handle(L, 1);
+            lua_pushinteger(L, static_cast<lua_Integer>(h->id));
+            return 1;
+        }
+
+        int handle_connections(lua_State* L)
+        {
+            std::shared_ptr<Handle> h = check_handle(L, 1);
+            if (h->kind != handle_kind::tcp_listener)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "not_listener");
+                return 2;
+            }
+            std::vector<std::shared_ptr<Handle>> live;
+            {
+                std::lock_guard<std::mutex> lock(h->listener_connections_mutex);
+                h->listener_connections.erase(
+                    std::remove_if(
+                        h->listener_connections.begin(), h->listener_connections.end(),
+                        [](const std::weak_ptr<Handle>& item) {
+                            auto child = item.lock();
+                            return !child || child->closed.load();
+                        }),
+                    h->listener_connections.end());
+                for (const auto& item : h->listener_connections)
+                {
+                    if (auto child = item.lock())
+                    {
+                        if (!child->closed.load() && child->self_ref != LUA_NOREF)
+                        {
+                            live.push_back(std::move(child));
+                        }
+                    }
+                }
+            }
+            lua_createtable(L, static_cast<int>(live.size()), 0);
+            int index = 1;
+            for (const auto& child : live)
+            {
+                int top = lua_gettop(L);
+                if (push_self_reference(L, child->self_ref))
+                {
+                    lua_rawseti(L, -2, index);
+                    ++index;
+                }
+                else
+                {
+                    lua_settop(L, top);
+                }
+            }
+            return 1;
+        }
+
         int handle_send(lua_State* L)
         {
             std::shared_ptr<Handle> h = check_handle(L, 1);
@@ -450,6 +521,10 @@ namespace selenite
                 fn = &handle_send_to;
             else if (std::strcmp(key, "close") == 0)
                 fn = &handle_close;
+            else if (std::strcmp(key, "id") == 0)
+                fn = &handle_id;
+            else if (std::strcmp(key, "connections") == 0)
+                fn = &handle_connections;
             else if (std::strcmp(key, "on_connect") == 0)
                 fn = &handle_on_connect;
             else if (std::strcmp(key, "on_accept") == 0)
@@ -775,6 +850,7 @@ namespace selenite
                                     child->tls_context = tls_context;
                                     store_raw_options(inherited, *child);
                                     child->tls_stream = std::make_unique<asio::ssl::stream<asio::ip::tcp::socket>>(std::move(*stream));
+                                    track_listener_child(self, child);
                                     deliver(child);
                                 });
                             continue_accept();
@@ -804,6 +880,7 @@ namespace selenite
                     }
                     store_raw_options(inherited, *child);
                     child->tcp_socket = std::move(sock);
+                    track_listener_child(self, child);
                     deliver(child);
                     continue_accept();
                 }));

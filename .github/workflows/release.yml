@@ -16,13 +16,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
-    runs-on: windows-2022
-    timeout-minutes: 30
+  resolve:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
       actions: read
+    outputs:
+      ready: ${{ steps.resolve.outputs.ready }}
+      version: ${{ steps.resolve.outputs.version }}
+      run_id: ${{ steps.resolve.outputs.run_id }}
+      tag: ${{ steps.resolve.outputs.tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -79,6 +84,15 @@ jobs:
           $runId = $null
           if ($eventName -eq "workflow_run") {
             $runId = $env:RUN_ID_CTX
+            $artifactsResponse = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$runId/artifacts?per_page=100"
+            if ($LASTEXITCODE -ne 0) {
+              throw "failed to query artifacts for ci run $runId"
+            }
+            $artifact = @(($artifactsResponse | ConvertFrom-Json).artifacts |
+              Where-Object { $_.name -eq "selenite-$version" -and -not $_.expired }) | Select-Object -First 1
+            if (-not $artifact) {
+              throw "ci run $runId did not produce selenite-$version"
+            }
           }
           else {
             $response = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs?head_sha=$env:RUN_SHA&per_page=100"
@@ -123,30 +137,37 @@ jobs:
           Set-Output "run_id" "$runId"
           Set-Output "tag" "$tag"
 
+  publish:
+    needs: [resolve]
+    if: needs.resolve.outputs.ready == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    steps:
       - name: Download package
-        if: steps.resolve.outputs.ready == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: selenite-${{ steps.resolve.outputs.version }}
+          name: selenite-${{ needs.resolve.outputs.version }}
           path: dist
-          run-id: ${{ steps.resolve.outputs.run_id }}
+          run-id: ${{ needs.resolve.outputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Create checksum
-        if: steps.resolve.outputs.ready == 'true'
         shell: pwsh
         run: |
-          $name = "selenite-${{ steps.resolve.outputs.version }}.zip"
+          $name = "selenite-${{ needs.resolve.outputs.version }}.zip"
           $hash = (Get-FileHash -LiteralPath "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $name" | Set-Content -LiteralPath "dist/$name.sha256" -Encoding ascii
 
       - name: Check existing release
         id: existing
-        if: steps.resolve.outputs.ready == 'true' && github.event_name != 'workflow_dispatch'
+        if: github.event_name != 'workflow_dispatch'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.resolve.outputs.tag }}
+          TAG_NAME: ${{ needs.resolve.outputs.tag }}
         run: |
           $exists = $false
           gh release view $env:TAG_NAME --repo "$env:GITHUB_REPOSITORY" *> $null
@@ -156,39 +177,39 @@ jobs:
           "exists=$($exists.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Create GitHub Release
-        if: steps.resolve.outputs.ready == 'true' && github.event_name != 'workflow_dispatch' && steps.existing.outputs.exists != 'true'
+        if: github.event_name != 'workflow_dispatch' && steps.existing.outputs.exists != 'true'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
-          name: selenite ${{ steps.resolve.outputs.tag }}
-          tag_name: ${{ steps.resolve.outputs.tag }}
+          name: selenite ${{ needs.resolve.outputs.tag }}
+          tag_name: ${{ needs.resolve.outputs.tag }}
           files: |
-            dist/selenite-${{ steps.resolve.outputs.version }}.zip
-            dist/selenite-${{ steps.resolve.outputs.version }}.zip.sha256
+            dist/selenite-${{ needs.resolve.outputs.version }}.zip
+            dist/selenite-${{ needs.resolve.outputs.version }}.zip.sha256
           fail_on_unmatched_files: true
           generate_release_notes: true
 
       - name: Upload assets to existing release
-        if: steps.resolve.outputs.ready == 'true' && github.event_name != 'workflow_dispatch' && steps.existing.outputs.exists == 'true'
+        if: github.event_name != 'workflow_dispatch' && steps.existing.outputs.exists == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.resolve.outputs.tag }}
+          TAG_NAME: ${{ needs.resolve.outputs.tag }}
         run: |
           gh release upload $env:TAG_NAME `
-            "dist/selenite-${{ steps.resolve.outputs.version }}.zip" `
-            "dist/selenite-${{ steps.resolve.outputs.version }}.zip.sha256" `
+            "dist/selenite-${{ needs.resolve.outputs.version }}.zip" `
+            "dist/selenite-${{ needs.resolve.outputs.version }}.zip.sha256" `
             --clobber --repo "$env:GITHUB_REPOSITORY"
           if ($LASTEXITCODE -ne 0) {
             throw "failed to upload assets to existing release"
           }
 
       - name: Upload dry-run package
-        if: steps.resolve.outputs.ready == 'true' && github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: release-dry-run-${{ steps.resolve.outputs.version }}
+          name: release-dry-run-${{ needs.resolve.outputs.version }}
           path: |
-            dist/selenite-${{ steps.resolve.outputs.version }}.zip
-            dist/selenite-${{ steps.resolve.outputs.version }}.zip.sha256
+            dist/selenite-${{ needs.resolve.outputs.version }}.zip
+            dist/selenite-${{ needs.resolve.outputs.version }}.zip.sha256
           if-no-files-found: error
           retention-days: 7
