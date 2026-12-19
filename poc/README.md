@@ -1,0 +1,101 @@
+# PoC
+
+`poc` serves the Selenite documentation as a self-contained website built on Selenite and LuaJIT.
+
+The server loads the wiki Markdown from `../wiki`, renders every page to HTML on startup, builds a search index with `selenite.codecs.json`, and serves the result through `selenite.http.serve`.\
+It uses no web framework, template engine, or static site generator.
+
+## Run
+
+Install LuaJIT 2.1 and ensure `luajit` is on `PATH`.\
+The repository does not bundle a Lua runtime.
+
+Clone the wiki checkout into `wiki/` at the repository root because the main repository ignores it:
+
+```bash
+git clone https://github.com/blueshank-gh/selenite.wiki.git wiki
+```
+
+Build the Selenite module on Windows, then start the server:
+
+```powershell
+cmake --preset windows-x64
+cmake --build --preset release --parallel
+luajit poc\server.lua
+```
+
+Build the Selenite module on Linux, then start the server:
+
+```bash
+cmake --preset linux-x64
+cmake --build --preset linux-x64-release --parallel
+luajit poc/server.lua
+```
+
+- The server auto-detects the LuaJIT module under `build/windows-x64`, `build/windows-x86`, `build/linux-x64`, and `build/linux-x86`.
+- Pass `SELENITE_MODULE_PATH` to load a module from another location.
+- The default address is `127.0.0.1:8080`, and the default docs directory is `../wiki` relative to `poc/`.
+- Pass `--docs <path>` to serve another directory containing `_Sidebar.md` and the Markdown pages.
+- Open `http://127.0.0.1:8080/` for the landing page and `http://127.0.0.1:8080/docs/HTTP` for a documentation page.
+
+## Options
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `--host` | string | `127.0.0.1` | Bind address |
+| `--port` | integer | `8080` | Bind port, `0` picks an ephemeral port |
+| `--docs` | path | `../wiki` | Directory containing `_Sidebar.md` and the Markdown pages |
+| `--help` | flag | none | Print usage and exit |
+| `SELENITE_MODULE_PATH` | path | auto-detected | Shared library for `luaopen_selenite` |
+| `SELENITE_DOCS_DIR` | path | `../wiki` | Docs directory when `--docs` is omitted |
+| `POC_HOST` | string | `127.0.0.1` | Default host when `--host` is omitted |
+| `POC_PORT` | integer | `8080` | Default port when `--port` is omitted |
+| `POC_QUIET` | `1` | unset | Disable request logging |
+
+## Routes
+
+| Route | Response |
+| --- | --- |
+| `/` | Landing page with live process stats |
+| `/docs` | Redirect to `/docs/Home` |
+| `/docs/:page` | Rendered wiki page, case-insensitive page lookup |
+| `/assets/*` | Stylesheet, script, and font |
+| `/logo.png` | Repository wordmark |
+| `/icon.png` | Wiki site icon and favicon |
+| `/api/search.json` | Search index built from the Markdown pages |
+| `/api/stats` | JSON process, runtime, and docs counters |
+| `/health` | Health check JSON |
+
+- `GET` and `HEAD` are registered for every route, and other methods return `405`.
+- All responses send no-cache headers, CSS and script URLs carry content hashes, and documentation pages and assets include `ETag` with `If-None-Match` `304` support.
+- HTML, JSON, CSS, and JavaScript responses use Selenite response compression with `compression = true` when the body meets `compression_min_bytes`.
+- Security headers and request counting run as server middleware.
+
+## Files
+
+| File | Role |
+| --- | --- |
+| `server.lua` | Module bootstrap, CLI parsing, routes, middleware, caching, and runtime loop |
+| `site.lua` | Wiki loading, sidebar parsing, link resolution, search index, and asset loading |
+| `markdown.lua` | Markdown block and inline renderer |
+| `highlight.lua` | Lua, JSON, and shell syntax highlighter for fenced code blocks |
+| `views.lua` | Landing page, documentation layout, TOC, pager, and error page HTML |
+| `assets/style.css` | Responsive light and dark theme stylesheet |
+| `assets/app.js` | Theme toggle, mobile sidebar, code copy buttons, TOC scroll tracking, and search modal |
+| `assets/visitor.ttf` | Visitor TT1 BRK display font for titles and headings |
+| `../wiki/icon.png` | Site icon and favicon served at `/icon.png` |
+
+## Markdown support
+
+- Headings, paragraphs, hard breaks with trailing `\`, horizontal rules, blockquotes, nested ordered and unordered lists, and tables.
+- Fenced code blocks with language labels, copy buttons, and syntax highlighting for `lua`, `json`, `bash`, `powershell`, and `text`.
+- Inline code, links with wiki page resolution, emphasis, and raw HTML blocks.
+- Wiki links such as `[HTTP](HTTP)` and `[Runtime](Runtime)` resolve to `/docs/HTTP` and `/docs/Runtime`.
+- Pages render once at startup, so restart the server after editing files in `../wiki`.
+
+## See also
+
+- [Getting Started](../wiki/Getting-Started.md) for build presets and module loading.
+- [HTTP](../wiki/HTTP.md) for the server options, handlers, and response methods.
+- [Codecs](../wiki/Codecs.md) for JSON encoding and HTML escaping.
+- [Runtime](../wiki/Runtime.md) for the `selenite.runtime()` callback model.
