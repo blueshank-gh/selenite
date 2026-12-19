@@ -582,7 +582,7 @@ namespace selenite
                 }
                 return segments;
             }
-        }
+        } // namespace
 
         PathParamMatch match_route_path(const std::string& pattern, const std::string& path)
         {
@@ -594,8 +594,7 @@ namespace selenite
             {
                 path_segments.pop_back();
             }
-            auto match_from = [&](auto&& self, std::size_t pattern_index, std::size_t path_index) -> bool
-            {
+            auto match_from = [&](auto&& self, std::size_t pattern_index, std::size_t path_index) -> bool {
                 if (pattern_index == pattern_segments.size())
                 {
                     return path_index == path_segments.size();

@@ -82,7 +82,9 @@ For Cloudflare, create an Origin CA certificate for the hostname, store it on th
 Wiki changes are detected through `git ls-remote` against the wiki remote, fetched into the wiki checkout, and applied with a server restart.\
 The updater writes its state, CI status, and module details to the status file, which `/api/status` and the landing page status panel read.\
 Changes limited to Lua, assets, and docs fast-forward the checkout and restart the service even when CI skips the build jobs.\
-Changes to C++ or build inputs wait for CI for the matching commit and fetch the `linux-x64-release` CI artifact when a GitHub token is available, with a local `selenite_vjit` build as the fallback.\
+Changes to C++ or build inputs wait for a successful CI run for the matching commit before the server rebuilds the `selenite_vjit` module.\
+A failed or skipped CI run leaves the current module and server untouched, and the status panel reports `CI failed`.\
+After CI succeeds, the updater downloads the `linux-x64-release` CI artifact when a GitHub token is available, and otherwise builds `selenite_vjit` locally on the server.\
 Pass a token path with `--token-file` or `GITHUB_TOKEN_FILE`, or store it at `/etc/selenite-poc/github-token`.\
 The token stays outside the repository, is read from the file at startup, and is used only for artifact downloads and higher GitHub API rate limits.\
 Keep the token file readable only by the updater user, and never commit it.\

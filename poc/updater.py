@@ -608,7 +608,7 @@ def main():
                 changed_list = changed_files(repo, old_sha, remote_sha)
                 module_changed = needs_module(changed_list)
 
-                if module_changed and client.token:
+                if module_changed:
                     client.refresh()
                     status["ci"] = client.status_payload()
                     run = client.run_for_sha(remote_sha)
@@ -618,40 +618,38 @@ def main():
                         continue
                     if run.get("conclusion") != "success":
                         reason = f"CI {run.get('conclusion') or run.get('status')}"
-                        state["failed_sha"] = remote_sha
-                        state["failed_reason"] = reason
-                        state["failed_until"] = time.time() + args.failure_cooldown
-                        write_json(state_file, state)
                         set_state(status, status_file, "ci_failed", f"{reason} for {remote_sha[:7]}")
                         time.sleep(args.interval)
                         continue
-                    set_state(status, status_file, "downloading", f"Fetching CI artifact for {remote_sha[:7]}")
-                    log(f"downloading CI artifact for {remote_sha[:7]}")
-                    artifact = client.artifact(run["id"])
-                    if not artifact:
-                        raise RuntimeError(f"CI run {run['id']} has no {ARTIFACT_NAME} artifact")
                     destination = module_dir / remote_sha / MODULE_NAME
-                    module_dir.mkdir(parents=True, exist_ok=True)
-                    temp_dir = Path(tempfile.mkdtemp(prefix="artifact-", dir=str(module_dir)))
-                    try:
-                        zip_path = temp_dir / "artifact.zip"
-                        client.download_artifact(artifact, zip_path)
-                        install_artifact_module(zip_path, destination)
-                    finally:
-                        shutil.rmtree(temp_dir, ignore_errors=True)
-                    new_module = {"path": str(destination), "source": "ci", "sha": remote_sha}
-                    fast_forward(repo, remote_sha, args.reset_dirty)
-                elif module_changed:
-                    set_state(status, status_file, "building", f"Building {MODULE_NAME} for {remote_sha[:7]} locally")
-                    log(f"building {MODULE_NAME} for {remote_sha[:7]} locally")
-                    fast_forward(repo, remote_sha, args.reset_dirty)
-                    destination = module_dir / remote_sha / MODULE_NAME
-                    try:
-                        build_module(repo, args.build_target, destination)
-                    except Exception:
-                        git_output(repo, ["reset", "--hard", old_sha], check=False)
-                        raise
-                    new_module = {"path": str(destination), "source": "local", "sha": remote_sha}
+                    if client.token:
+                        artifact = client.artifact(run["id"])
+                        if artifact:
+                            set_state(status, status_file, "downloading", f"Fetching CI artifact for {remote_sha[:7]}")
+                            log(f"downloading CI artifact for {remote_sha[:7]}")
+                            module_dir.mkdir(parents=True, exist_ok=True)
+                            temp_dir = Path(tempfile.mkdtemp(prefix="artifact-", dir=str(module_dir)))
+                            try:
+                                zip_path = temp_dir / "artifact.zip"
+                                client.download_artifact(artifact, zip_path)
+                                install_artifact_module(zip_path, destination)
+                            finally:
+                                shutil.rmtree(temp_dir, ignore_errors=True)
+                            new_module = {"path": str(destination), "source": "ci", "sha": remote_sha}
+                        else:
+                            log("CI artifact not available; falling back to local build")
+                    if new_module:
+                        fast_forward(repo, remote_sha, args.reset_dirty)
+                    else:
+                        set_state(status, status_file, "building", f"Building {MODULE_NAME} for {remote_sha[:7]} locally")
+                        log(f"building {MODULE_NAME} for {remote_sha[:7]} locally")
+                        fast_forward(repo, remote_sha, args.reset_dirty)
+                        try:
+                            build_module(repo, args.build_target, destination)
+                        except Exception:
+                            git_output(repo, ["reset", "--hard", old_sha], check=False)
+                            raise
+                        new_module = {"path": str(destination), "source": "local", "sha": remote_sha}
                 else:
                     fast_forward(repo, remote_sha, args.reset_dirty)
 
