@@ -475,4 +475,127 @@
 			openSearch();
 		}
 	});
+
+	const statusPanel = document.querySelector("[data-status-panel]");
+	if (statusPanel) {
+		const statusEndpoint = statusPanel.getAttribute("data-status-endpoint") || "/api/status";
+		const stateLabels = {
+			starting: "Starting",
+			checking: "Checking",
+			idle: "Up to date",
+			pulling: "Pulling",
+			waiting_ci: "Waiting for CI",
+			downloading: "Fetching CI artifact",
+			building: "Rebuilding module",
+			restarting: "Restarting",
+			ci_failed: "CI failed",
+			error: "Update error",
+			unavailable: "Updater offline",
+			offline: "Status unavailable",
+		};
+
+		function statusText(selector, value) {
+			const element = statusPanel.querySelector(selector);
+			if (element) {
+				element.textContent = value === undefined || value === null || value === "" ? "unknown" : String(value);
+			}
+		}
+
+		function formatChecked(value) {
+			if (!value) {
+				return "unknown";
+			}
+			const time = Date.parse(value);
+			if (Number.isNaN(time)) {
+				return String(value);
+			}
+			const seconds = Math.max(0, Math.floor((Date.now() - time) / 1000));
+			if (seconds < 5) {
+				return "just now";
+			}
+			if (seconds < 60) {
+				return seconds + "s ago";
+			}
+			if (seconds < 3600) {
+				return Math.floor(seconds / 60) + "m ago";
+			}
+			if (seconds < 86400) {
+				return Math.floor(seconds / 3600) + "h ago";
+			}
+			return Math.floor(seconds / 86400) + "d ago";
+		}
+
+		function updateStatusPanel(data) {
+			const version = data && data.version ? data.version : {};
+			const updater = data && data.updater ? data.updater : {};
+			const ci = updater.ci || {};
+			const moduleInfo = updater.module || {};
+			const available = updater.available !== false;
+			const state = available ? (updater.state || "idle") : "unavailable";
+			statusPanel.setAttribute("data-state", state);
+			statusText("[data-status-state]", stateLabels[state] || state);
+			statusText("[data-status-message]", available ? updater.message || "Idle" : "Updater status is unavailable");
+			statusText("[data-status-version]", version.display);
+			const commitParts = [];
+			if (version.sha) {
+				commitParts.push(version.sha);
+			}
+			if (version.branch) {
+				commitParts.push("on " + version.branch);
+			}
+			if (version.dirty) {
+				commitParts.push("(dirty)");
+			}
+			statusText("[data-status-commit]", commitParts.length > 0 ? commitParts.join(" ") : "unknown");
+			const moduleSource = version.module_source || moduleInfo.source || "local";
+			const moduleSha = version.module_sha || moduleInfo.sha || "";
+			statusText("[data-status-module]", moduleSha ? moduleSource + " " + moduleSha : moduleSource);
+			let ciLabel = "No CI data";
+			if (ci.status) {
+				const status = String(ci.status);
+				const conclusion = ci.conclusion ? String(ci.conclusion) : "";
+				ciLabel = status === "completed" ? conclusion || "completed" : status;
+				if (ci.short) {
+					ciLabel += " " + ci.short;
+				}
+			}
+			const ciElement = statusPanel.querySelector("[data-status-ci]");
+			if (ciElement) {
+				ciElement.textContent = ciLabel;
+				if (ci.url && /^https?:\/\//.test(ci.url)) {
+					ciElement.setAttribute("href", ci.url);
+					ciElement.setAttribute("target", "_blank");
+					ciElement.setAttribute("rel", "noopener");
+				} else {
+					ciElement.removeAttribute("href");
+					ciElement.removeAttribute("target");
+					ciElement.removeAttribute("rel");
+				}
+			}
+			statusText("[data-status-checked]", formatChecked(updater.checked_at || updater.updated_at));
+		}
+
+		function pollStatus() {
+			fetch(statusEndpoint, { cache: "no-store" })
+				.then(function (response) {
+					if (!response.ok) {
+						throw new Error("status " + response.status);
+					}
+					return response.json();
+				})
+				.then(updateStatusPanel)
+				.catch(function () {
+					statusPanel.setAttribute("data-state", "offline");
+					statusText("[data-status-state]", stateLabels.offline);
+					statusText("[data-status-message]", "The status endpoint did not respond");
+				});
+		}
+
+		pollStatus();
+		window.setInterval(function () {
+			if (!document.hidden) {
+				pollStatus();
+			}
+		}, 5000);
+	}
 })();

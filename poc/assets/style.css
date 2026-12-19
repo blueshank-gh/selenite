@@ -758,6 +758,86 @@ kbd {
 	word-break: break-word;
 }
 
+.deploy-panel {
+	margin: 0 0 20px;
+	padding: 14px 16px;
+	border: 1px solid var(--border);
+	background: var(--surface-2);
+}
+
+.deploy-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+
+.deploy-dot {
+	width: 8px;
+	height: 8px;
+	flex: 0 0 auto;
+	background: var(--muted);
+}
+
+.deploy-state {
+	color: var(--text);
+	font-size: 0.78rem;
+	font-weight: 700;
+	letter-spacing: 0.07em;
+	text-transform: uppercase;
+}
+
+.deploy-message {
+	color: var(--muted);
+	font-size: 0.84rem;
+}
+
+.deploy-meta {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px 16px;
+	margin-top: 10px;
+	color: var(--muted);
+	font-size: 0.78rem;
+}
+
+.deploy-meta code,
+.deploy-ci {
+	font-family: var(--font-mono);
+	font-size: 0.76rem;
+	color: var(--text-soft);
+}
+
+.deploy-ci[href] {
+	color: var(--accent);
+}
+
+.deploy-panel[data-state="idle"] .deploy-dot {
+	background: #3a9d6a;
+}
+
+.deploy-panel[data-state="starting"] .deploy-dot,
+.deploy-panel[data-state="checking"] .deploy-dot,
+.deploy-panel[data-state="pulling"] .deploy-dot,
+.deploy-panel[data-state="waiting_ci"] .deploy-dot,
+.deploy-panel[data-state="downloading"] .deploy-dot,
+.deploy-panel[data-state="building"] .deploy-dot,
+.deploy-panel[data-state="restarting"] .deploy-dot {
+	background: #d99a2b;
+}
+
+.deploy-panel[data-state="error"] .deploy-dot,
+.deploy-panel[data-state="ci_failed"] .deploy-dot,
+.deploy-panel[data-state="offline"] .deploy-dot {
+	background: #c75a5a;
+}
+
+.proof-links {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px 20px;
+}
+
 .inline-link {
 	display: inline-flex;
 	align-items: center;

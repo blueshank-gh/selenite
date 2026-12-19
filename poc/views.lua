@@ -127,6 +127,89 @@ local function format_uptime(seconds)
 	return tostring(math.floor(seconds / 3600)) .. "h " .. tostring(math.floor((seconds % 3600) / 60)) .. "m"
 end
 
+local function version_display(site)
+	if site.version and site.version.display then
+		return tostring(site.version.display)
+	end
+	return tostring(site.selenite.version or "unknown")
+end
+
+local STATUS_LABELS = {
+	starting = "Starting",
+	checking = "Checking",
+	idle = "Up to date",
+	pulling = "Pulling",
+	waiting_ci = "Waiting for CI",
+	downloading = "Fetching CI artifact",
+	building = "Rebuilding module",
+	restarting = "Restarting",
+	ci_failed = "CI failed",
+	error = "Update error",
+	unavailable = "Updater offline",
+}
+
+local function status_label(state)
+	return STATUS_LABELS[state] or tostring(state)
+end
+
+local function ci_label(ci)
+	if type(ci) ~= "table" then
+		return "No CI data"
+	end
+	local status = ci.status and tostring(ci.status) or ""
+	local conclusion = ci.conclusion and tostring(ci.conclusion) or nil
+	if status == "" then
+		return "No CI data"
+	end
+	local label = status == "completed" and (conclusion or "completed") or status
+	if ci.short then
+		label = label .. " " .. tostring(ci.short)
+	end
+	return label
+end
+
+local function render_status_panel(site, updater)
+	local available = type(updater) == "table" and updater.available ~= false
+	local state = available and tostring(updater.state or "idle") or "unavailable"
+	local message = available and tostring(updater.message or "") or "Updater status is unavailable"
+	local ci = available and type(updater.ci) == "table" and updater.ci or nil
+	local ci_url = ci and type(ci.url) == "string" and ci.url:match("^https?://") and ci.url or nil
+	local version = site.version or {}
+	local commit_parts = {}
+	if version.sha then
+		commit_parts[#commit_parts + 1] = tostring(version.sha)
+	end
+	if version.branch then
+		commit_parts[#commit_parts + 1] = "on " .. tostring(version.branch)
+	end
+	if version.dirty then
+		commit_parts[#commit_parts + 1] = "(dirty)"
+	end
+	local commit_text = #commit_parts > 0 and table.concat(commit_parts, " ") or "unknown"
+	local module_info = available and type(updater.module) == "table" and updater.module or {}
+	local module_source = version.module_source or module_info.source or "local"
+	local module_sha = version.module_sha or module_info.sha
+	local module_text = tostring(module_source)
+	if module_sha then
+		module_text = module_text .. " " .. tostring(module_sha)
+	end
+	local checked_at = available and tostring(updater.checked_at or updater.updated_at or "unknown") or "unknown"
+	local ci_attr = ci_url and (' href="' .. site.escape(ci_url) .. '" target="_blank" rel="noopener"') or ""
+	return table.concat({
+		'<div class="deploy-panel" data-status-panel data-status-endpoint="/api/status" data-state="', site.escape(state), '">',
+		'<div class="deploy-head"><span class="deploy-dot" aria-hidden="true"></span>',
+		'<strong class="deploy-state" data-status-state>', site.escape(status_label(state)), "</strong>",
+		'<span class="deploy-message" data-status-message>', site.escape(message), "</span></div>",
+		'<div class="deploy-meta">',
+		'<span>Version <code data-status-version>', site.escape(version_display(site)), "</code></span>",
+		'<span>Commit <code data-status-commit>', site.escape(commit_text), "</code></span>",
+		'<span>CI <a class="deploy-ci" data-status-ci', ci_attr, ">", site.escape(ci_label(ci)), "</a></span>",
+		'<span>Module <span data-status-module>', site.escape(module_text), "</span></span>",
+		'<span>Checked <span data-status-checked>', site.escape(checked_at), "</span></span>",
+		"</div></div>",
+	})
+end
+
 local function code_window(site, code, language, title)
 	local lang = language:lower()
 	return table.concat({
@@ -213,7 +296,7 @@ local function topbar(site, mode)
 end
 
 local function footer(site)
-	local version = tostring(site.selenite.version or "unknown")
+	local version = version_display(site)
 	local runtime = tostring(site.runtime_name or _VERSION)
 	return table.concat({
 		'<footer class="site-footer">',
@@ -261,9 +344,9 @@ local function render_features(site)
 	return table.concat(out)
 end
 
-function Views.Landing(site, stats, render_ms)
+function Views.Landing(site, stats, render_ms, updater)
 	local summary = site:Summary()
-	local version = tostring(site.selenite.version or "unknown")
+	local version = version_display(site)
 	local runtime = tostring(site.runtime_name or _VERSION)
 	local render_label = type(render_ms) == "string" and render_ms or string.format("%.2f ms", render_ms or 0)
 	local out = {
@@ -301,11 +384,12 @@ function Views.Landing(site, stats, render_ms)
 		'<div class="live-card"><span>Requests handled</span><strong>', tostring(stats.requests), "</strong></div>",
 		'<div class="live-card"><span>Process uptime</span><strong>', site.escape(format_uptime(stats.uptime_seconds)), "</strong></div>",
 		'<div class="live-card"><span>Landing render</span><strong>', site.escape(render_label), "</strong></div>",
-		'<div class="live-card"><span>Selenite module</span><strong>', site.escape(version), "</strong></div>",
+		'<div class="live-card"><span>Selenite version</span><strong>', site.escape(version), "</strong></div>",
 		'<div class="live-card"><span>Lua runtime</span><strong>', site.escape(runtime), "</strong></div>",
 		'<div class="live-card"><span>Indexed pages</span><strong>', tostring(summary.pages), "</strong></div>",
 		"</div>",
-		'<a class="inline-link" href="/api/stats">Inspect the live JSON stats', icon("arrow"), "</a>",
+		render_status_panel(site, updater),
+		'<div class="proof-links"><a class="inline-link" href="/api/stats">Inspect the live JSON stats', icon("arrow"), '</a><a class="inline-link" href="/api/status">Read the deployment status', icon("arrow"), "</a></div>",
 		"</div>",
 		'<div class="proof-code">', code_window(site, PROOF_CODE, "lua", "poc/server.lua"), "</div>",
 		"</div></section>",

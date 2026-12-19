@@ -313,6 +313,12 @@ function Site.new(selenite, options)
 	end
 	local icon_ok, icon_err = load_image_asset("icon.png", options.icon_path, CONTENT_TYPES.png)
 	if not icon_ok then
+		icon_ok, icon_err = load_image_asset("icon.png", self.docs_dir .. "/logo.png", CONTENT_TYPES.png)
+	end
+	if not icon_ok then
+		icon_ok, icon_err = load_image_asset("icon.png", options.logo_path, CONTENT_TYPES.png)
+	end
+	if not icon_ok then
 		return nil, icon_err
 	end
 

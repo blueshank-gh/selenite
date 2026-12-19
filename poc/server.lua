@@ -20,6 +20,16 @@ local function file_exists(path)
 	return false
 end
 
+local function read_text_file(path)
+	local file, err = io.open(path, "rb")
+	if not file then
+		return nil, err
+	end
+	local data = file:read("*a")
+	file:close()
+	return data
+end
+
 local function hash_text(text)
 	local hash = 5381
 	for i = 1, #text do
@@ -45,12 +55,19 @@ local function usage()
 		"  --host <address>   Bind address, default 127.0.0.1",
 		"  --port <number>    Bind port, default 8080, 0 picks an ephemeral port",
 		"  --docs <path>      Markdown docs directory, default ../wiki",
+		"  --tls-cert <path>  PEM certificate file, enables HTTPS when paired with --tls-key",
+		"  --tls-key <path>   PEM private key file, enables HTTPS when paired with --tls-cert",
+		"  --status-file <path>  Updater status JSON file",
 		"  --help             Show this help",
 		"",
 		"Environment:",
 		"  SELENITE_MODULE_PATH  Override the Selenite shared library path",
 		"  SELENITE_DOCS_DIR     Override the Markdown docs directory",
 		"  POC_HOST, POC_PORT    Override the default bind address and port",
+		"  POC_TLS_CERT, POC_TLS_KEY  Certificate and key paths for HTTPS",
+		"  POC_STATUS_FILE       Updater status JSON file",
+		"  POC_MODULE_SOURCE     Module origin label, such as ci or local",
+		"  POC_MODULE_SHA        Commit SHA the loaded module was built from",
 		"  POC_QUIET=1           Disable request logging",
 	}
 	print(table.concat(lines, "\n"))
@@ -61,6 +78,9 @@ local function parse_options(argv)
 		host = os.getenv("POC_HOST") or "127.0.0.1",
 		port = tonumber(os.getenv("POC_PORT") or "8080"),
 		docs = os.getenv("SELENITE_DOCS_DIR"),
+		tls_cert = os.getenv("POC_TLS_CERT"),
+		tls_key = os.getenv("POC_TLS_KEY"),
+		status_file = os.getenv("POC_STATUS_FILE"),
 	}
 	local index = 1
 	while index <= #argv do
@@ -68,7 +88,7 @@ local function parse_options(argv)
 		if flag == "--help" or flag == "-h" then
 			usage()
 			return nil
-		elseif flag == "--host" or flag == "--port" or flag == "--docs" then
+		elseif flag == "--host" or flag == "--port" or flag == "--docs" or flag == "--tls-cert" or flag == "--tls-key" or flag == "--status-file" then
 			local value = argv[index + 1]
 			if not value then
 				error("missing value for " .. flag, 0)
@@ -77,8 +97,14 @@ local function parse_options(argv)
 				options.host = value
 			elseif flag == "--port" then
 				options.port = tonumber(value)
-			else
+			elseif flag == "--docs" then
 				options.docs = value
+			elseif flag == "--tls-cert" then
+				options.tls_cert = value
+			elseif flag == "--tls-key" then
+				options.tls_key = value
+			else
+				options.status_file = value
 			end
 			index = index + 2
 		else
@@ -93,6 +119,24 @@ local function parse_options(argv)
 	end
 	if not options.docs or options.docs == "" then
 		options.docs = REPO_DIR .. "/wiki"
+	end
+	if options.tls_cert == "" then
+		options.tls_cert = nil
+	end
+	if options.tls_key == "" then
+		options.tls_key = nil
+	end
+	if options.status_file == "" then
+		options.status_file = nil
+	end
+	if options.tls_cert and not options.tls_key then
+		error("--tls-key is required with --tls-cert", 0)
+	end
+	if options.tls_key and not options.tls_cert then
+		error("--tls-cert is required with --tls-key", 0)
+	end
+	if not options.status_file then
+		options.status_file = REPO_DIR .. "/.poc-status.json"
 	end
 	return options
 end
@@ -170,7 +214,14 @@ local function main()
 	local runtime_name = (rawget(_G, "jit") and rawget(_G, "jit").version) or _VERSION
 
 	local Site = require("site")
+	local Version = require("version")
 	local Views = require("views")
+
+	local version_info = Version.Collect(selenite, {
+		repo_dir = REPO_DIR,
+		module_source = os.getenv("POC_MODULE_SOURCE"),
+		module_sha = os.getenv("POC_MODULE_SHA"),
+	})
 
 	local site, site_err = Site.new(selenite, {
 		docs_dir = options.docs,
@@ -181,6 +232,7 @@ local function main()
 		error(tostring(site_err), 0)
 	end
 	site.runtime_name = runtime_name
+	site.version = version_info
 
 	local page_cache = {}
 	for _, page in ipairs(site.page_list) do
@@ -190,6 +242,35 @@ local function main()
 			html = html,
 			etag = make_etag(html),
 		}
+	end
+
+	local scheme = "http"
+	local tls_options = {}
+	if options.tls_cert then
+		local cert_pem, cert_err = read_text_file(options.tls_cert)
+		if not cert_pem then
+			error("cannot read TLS certificate " .. options.tls_cert .. ": " .. tostring(cert_err), 0)
+		end
+		local key_pem, key_err = read_text_file(options.tls_key)
+		if not key_pem then
+			error("cannot read TLS key " .. options.tls_key .. ": " .. tostring(key_err), 0)
+		end
+		tls_options.tls = true
+		tls_options.cert_pem = cert_pem
+		tls_options.key_pem = key_pem
+		scheme = "https"
+	end
+
+	local function read_updater_status()
+		local text = read_text_file(options.status_file)
+		if not text or text == "" then
+			return nil
+		end
+		local ok, value = pcall(selenite.codecs.json.decode, text)
+		if ok and type(value) == "table" then
+			return value
+		end
+		return nil
 	end
 
 	local started_at = os.date("!%Y-%m-%dT%H:%M:%SZ")
@@ -251,7 +332,14 @@ local function main()
 		return {
 			ok = true,
 			module = "selenite",
-			version = tostring(selenite.version or "unknown"),
+			version = version_info.display,
+			module_version = version_info.base,
+			git_sha = version_info.sha,
+			git_branch = version_info.branch,
+			git_tag = version_info.tag,
+			git_dirty = version_info.dirty,
+			module_source = version_info.module_source,
+			module_sha = version_info.module_sha,
 			lua = runtime_name,
 			pages = #site.page_list,
 			modules = site.module_count,
@@ -262,12 +350,13 @@ local function main()
 			started_at = started_at,
 			host = options.host,
 			port = server and server:port() or options.port,
+			scheme = scheme,
+			tls = scheme == "https",
 			compression = true,
 		}
 	end
 
-	local serve_err
-	server, serve_err = selenite.http.serve(options.host, options.port, {
+	local serve_options = {
 		compression = true,
 		compression_min_bytes = 256,
 		expose_errors = false,
@@ -282,7 +371,12 @@ local function main()
 			end
 			not_found(req, res)
 		end,
-	})
+	}
+	for key, value in pairs(tls_options) do
+		serve_options[key] = value
+	end
+	local serve_err
+	server, serve_err = selenite.http.serve(options.host, options.port, serve_options)
 	if not server then
 		local detail = type(serve_err) == "table" and serve_err.message or serve_err
 		error("failed to bind " .. options.host .. ":" .. tostring(options.port) .. (detail and (": " .. tostring(detail)) or ""), 0)
@@ -313,7 +407,7 @@ local function main()
 	register("/", function(req, res)
 		local stats = build_stats()
 		local render_start = selenite.util.now()
-		local html = Views.Landing(site, stats, "__LANDING_RENDER_MS__")
+		local html = Views.Landing(site, stats, "__LANDING_RENDER_MS__", read_updater_status())
 		local elapsed_ms = (selenite.util.now() - render_start) * 1000
 		html = html:gsub("__LANDING_RENDER_MS__", string.format("%.2f ms", elapsed_ms))
 		send_html(req, res, 200, html, "no-store", nil)
@@ -380,6 +474,41 @@ local function main()
 		res:send(json)
 	end)
 
+	register("/api/status", function(req, res)
+		local payload = {
+			ok = true,
+			version = version_info,
+			runtime = runtime_name,
+			requests = request_count,
+			uptime_seconds = math.floor(selenite.util.now() - started_mono),
+			started_at = started_at,
+			now = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+			server = {
+				host = options.host,
+				port = server and server:port() or options.port,
+				scheme = scheme,
+				tls = scheme == "https",
+			},
+			updater = read_updater_status() or {
+				available = false,
+				state = "unavailable",
+				message = "Updater status is unavailable",
+			},
+		}
+		local json, encode_err = selenite.codecs.json.encode(payload, { pretty = true })
+		if not json then
+			res:status(500)
+			res:header("content-type", "application/json; charset=utf-8")
+			res:header("cache-control", "no-store")
+			res:send('{"ok":false}')
+			return
+		end
+		res:status(200)
+		res:header("content-type", "application/json; charset=utf-8")
+		res:header("cache-control", "no-store")
+		res:send(json)
+	end)
+
 	register("/health", function(req, res)
 		res:header("cache-control", "no-store")
 		res:status(200)
@@ -390,12 +519,13 @@ local function main()
 	if display_host == "0.0.0.0" or display_host == "::" then
 		display_host = "127.0.0.1"
 	end
-	print(string.format("Selenite docs PoC listening on http://%s:%d", display_host, server:port()))
-	print(string.format("  module:   Selenite %s", tostring(selenite.version or "unknown")))
+	print(string.format("Selenite docs PoC listening on %s://%s:%d", scheme, display_host, server:port()))
+	print(string.format("  version:  %s", version_info.display))
 	print(string.format("  runtime:  %s", runtime_name))
 	print(string.format("  library:  %s", tostring(module_path or "preloaded")))
 	print(string.format("  docs:     %d pages, %d Lua examples from %s", #site.page_list, site.lua_examples, options.docs))
-	print("  routes:   /, /docs/:page, /assets/*, /api/search.json, /api/stats, /health")
+	print(string.format("  tls:      %s", scheme == "https" and "enabled" or "disabled"))
+	print("  routes:   /, /docs/:page, /assets/*, /api/search.json, /api/stats, /api/status, /health")
 
 	while true do
 		selenite.runtime()

@@ -48,6 +48,7 @@ Makefile
 # Local tooling state
 /.cache/
 /.clangd
+/.poc-status.json
 
 # Packaging
 *.zip
