@@ -510,18 +510,38 @@ namespace selenite
 
         namespace
         {
-            struct RoutePatternSegment
+            struct RoutePatternNode
             {
                 enum class Kind
                 {
                     Literal,
                     Param,
-                    Wildcard
+                    Wildcard,
+                    Group
                 };
 
                 Kind kind = Kind::Literal;
                 std::string text;
                 bool optional = false;
+                std::vector<RoutePatternNode> children;
+            };
+
+            struct RoutePatternInstruction
+            {
+                enum class Kind
+                {
+                    Literal,
+                    Param,
+                    Wildcard,
+                    GroupStart,
+                    GroupEnd
+                };
+
+                Kind kind = Kind::Literal;
+                std::string text;
+                bool optional = false;
+                std::size_t group_end = 0;
+                bool terminal_wildcard = false;
             };
 
             bool strip_optional_trailing_slash(const std::string& pattern, std::string& out)
@@ -544,43 +564,244 @@ namespace selenite
                 return false;
             }
 
-            std::vector<RoutePatternSegment> parse_route_pattern(const std::string& pattern, bool& optional_trailing_slash)
+            RoutePatternNode make_route_segment_node(const std::string& segment)
+            {
+                RoutePatternNode node;
+                if (segment == "*")
+                {
+                    node.kind = RoutePatternNode::Kind::Wildcard;
+                    node.text = segment;
+                }
+                else if (segment.size() > 1 && segment.front() == ':')
+                {
+                    node.kind = RoutePatternNode::Kind::Param;
+                    if (segment.size() > 2 && segment.back() == '?')
+                    {
+                        node.optional = true;
+                        node.text = segment.substr(1, segment.size() - 2);
+                    }
+                    else
+                    {
+                        node.text = segment.substr(1);
+                    }
+                }
+                else
+                {
+                    node.kind = RoutePatternNode::Kind::Literal;
+                    node.text = segment;
+                }
+                return node;
+            }
+
+            bool route_braces_balanced(const std::string& pattern)
+            {
+                int depth = 0;
+                for (char c : pattern)
+                {
+                    if (c == '{')
+                    {
+                        ++depth;
+                    }
+                    else if (c == '}')
+                    {
+                        if (depth == 0)
+                        {
+                            return false;
+                        }
+                        --depth;
+                    }
+                }
+                return depth == 0;
+            }
+
+            bool parse_route_sequence(const std::string& pattern, std::size_t& position, bool stop_on_close, std::vector<RoutePatternNode>& nodes)
+            {
+                std::string literal;
+                bool slot_active = false;
+                if (position < pattern.size() && pattern[position] == '/')
+                {
+                    ++position;
+                    slot_active = true;
+                }
+                while (position < pattern.size())
+                {
+                    char c = pattern[position];
+                    if (c == '}' && stop_on_close)
+                    {
+                        if (slot_active)
+                        {
+                            nodes.push_back(make_route_segment_node(literal));
+                        }
+                        return true;
+                    }
+                    if (c == '{')
+                    {
+                        if (slot_active && !literal.empty())
+                        {
+                            nodes.push_back(make_route_segment_node(literal));
+                            literal.clear();
+                        }
+                        slot_active = false;
+                        ++position;
+                        RoutePatternNode group;
+                        group.kind = RoutePatternNode::Kind::Group;
+                        if (!parse_route_sequence(pattern, position, true, group.children))
+                        {
+                            return false;
+                        }
+                        if (position >= pattern.size() || pattern[position] != '}')
+                        {
+                            return false;
+                        }
+                        ++position;
+                        if (!group.children.empty())
+                        {
+                            nodes.push_back(std::move(group));
+                        }
+                        continue;
+                    }
+                    if (c == '/')
+                    {
+                        if (slot_active)
+                        {
+                            nodes.push_back(make_route_segment_node(literal));
+                            literal.clear();
+                        }
+                        slot_active = true;
+                        ++position;
+                        continue;
+                    }
+                    literal.push_back(c);
+                    slot_active = true;
+                    ++position;
+                }
+                if (stop_on_close)
+                {
+                    return false;
+                }
+                if (slot_active)
+                {
+                    nodes.push_back(make_route_segment_node(literal));
+                }
+                return true;
+            }
+
+            std::vector<RoutePatternNode> parse_route_pattern(const std::string& pattern, bool& optional_trailing_slash)
             {
                 std::string stripped;
                 optional_trailing_slash = strip_optional_trailing_slash(pattern, stripped);
-                std::vector<std::string> raw_segments = split_path_segments(stripped);
-                std::vector<RoutePatternSegment> segments;
-                segments.reserve(raw_segments.size());
-                for (std::size_t index = 0; index < raw_segments.size(); ++index)
+                std::vector<RoutePatternNode> nodes;
+                if (route_braces_balanced(stripped))
                 {
-                    const std::string& segment = raw_segments[index];
-                    RoutePatternSegment parsed;
-                    if (segment == "*" && index + 1 == raw_segments.size())
+                    std::size_t position = 0;
+                    if (parse_route_sequence(stripped, position, false, nodes))
                     {
-                        parsed.kind = RoutePatternSegment::Kind::Wildcard;
-                        parsed.text = segment;
-                    }
-                    else if (segment.size() > 1 && segment.front() == ':')
-                    {
-                        parsed.kind = RoutePatternSegment::Kind::Param;
-                        if (segment.size() > 2 && segment.back() == '?')
+                        if (stripped.empty() && nodes.empty())
                         {
-                            parsed.optional = true;
-                            parsed.text = segment.substr(1, segment.size() - 2);
+                            nodes.push_back(make_route_segment_node(std::string()));
+                        }
+                        return nodes;
+                    }
+                    nodes.clear();
+                }
+                for (const std::string& segment : split_path_segments(stripped))
+                {
+                    nodes.push_back(make_route_segment_node(segment));
+                }
+                return nodes;
+            }
+
+            void emit_route_sequence(const std::vector<RoutePatternNode>& nodes, std::vector<RoutePatternInstruction>& instructions)
+            {
+                for (const RoutePatternNode& node : nodes)
+                {
+                    if (node.kind == RoutePatternNode::Kind::Group)
+                    {
+                        std::size_t start_index = instructions.size();
+                        RoutePatternInstruction start;
+                        start.kind = RoutePatternInstruction::Kind::GroupStart;
+                        instructions.push_back(std::move(start));
+                        emit_route_sequence(node.children, instructions);
+                        RoutePatternInstruction end;
+                        end.kind = RoutePatternInstruction::Kind::GroupEnd;
+                        instructions.push_back(std::move(end));
+                        instructions[start_index].group_end = instructions.size();
+                        continue;
+                    }
+                    RoutePatternInstruction instruction;
+                    if (node.kind == RoutePatternNode::Kind::Literal)
+                    {
+                        instruction.kind = RoutePatternInstruction::Kind::Literal;
+                    }
+                    else if (node.kind == RoutePatternNode::Kind::Param)
+                    {
+                        instruction.kind = RoutePatternInstruction::Kind::Param;
+                    }
+                    else
+                    {
+                        instruction.kind = RoutePatternInstruction::Kind::Wildcard;
+                    }
+                    instruction.text = node.text;
+                    instruction.optional = node.optional;
+                    instructions.push_back(std::move(instruction));
+                }
+            }
+
+            std::vector<RoutePatternInstruction> compile_route_pattern(const std::vector<RoutePatternNode>& nodes)
+            {
+                std::vector<RoutePatternInstruction> instructions;
+                emit_route_sequence(nodes, instructions);
+                for (std::size_t index = 0; index < instructions.size(); ++index)
+                {
+                    if (instructions[index].kind != RoutePatternInstruction::Kind::Wildcard)
+                    {
+                        continue;
+                    }
+                    bool terminal = true;
+                    for (std::size_t tail = index + 1; tail < instructions.size(); ++tail)
+                    {
+                        if (instructions[tail].kind != RoutePatternInstruction::Kind::GroupEnd)
+                        {
+                            terminal = false;
+                            break;
+                        }
+                    }
+                    instructions[index].terminal_wildcard = terminal;
+                }
+                return instructions;
+            }
+
+            void collect_route_specificity(
+                const std::vector<RoutePatternNode>& nodes, bool under_optional, bool parent_tail, std::vector<int>& specificity)
+            {
+                for (std::size_t index = 0; index < nodes.size(); ++index)
+                {
+                    const RoutePatternNode& node = nodes[index];
+                    bool tail = index + 1 == nodes.size() && parent_tail;
+                    if (node.kind == RoutePatternNode::Kind::Group)
+                    {
+                        collect_route_specificity(node.children, true, tail, specificity);
+                    }
+                    else if (node.kind == RoutePatternNode::Kind::Wildcard && tail)
+                    {
+                        specificity.push_back(1);
+                    }
+                    else if (node.kind == RoutePatternNode::Kind::Param)
+                    {
+                        if (node.optional)
+                        {
+                            specificity.push_back(2);
                         }
                         else
                         {
-                            parsed.text = segment.substr(1);
+                            specificity.push_back(under_optional ? 2 : 3);
                         }
                     }
                     else
                     {
-                        parsed.kind = RoutePatternSegment::Kind::Literal;
-                        parsed.text = segment;
+                        specificity.push_back(under_optional ? 4 : 5);
                     }
-                    segments.push_back(std::move(parsed));
                 }
-                return segments;
             }
         } // namespace
 
@@ -588,19 +809,32 @@ namespace selenite
         {
             PathParamMatch result;
             bool optional_trailing_slash = false;
-            std::vector<RoutePatternSegment> pattern_segments = parse_route_pattern(pattern, optional_trailing_slash);
+            std::vector<RoutePatternNode> pattern_nodes = parse_route_pattern(pattern, optional_trailing_slash);
+            std::vector<RoutePatternInstruction> instructions = compile_route_pattern(pattern_nodes);
             std::vector<std::string> path_segments = split_path_segments(path);
             if (optional_trailing_slash && path_segments.size() > 1 && path_segments.back().empty())
             {
                 path_segments.pop_back();
             }
-            auto match_from = [&](auto&& self, std::size_t pattern_index, std::size_t path_index) -> bool {
-                if (pattern_index == pattern_segments.size())
+            auto match_from = [&](auto&& self, std::size_t instruction_index, std::size_t path_index) -> bool {
+                if (instruction_index == instructions.size())
                 {
                     return path_index == path_segments.size();
                 }
-                const RoutePatternSegment& segment = pattern_segments[pattern_index];
-                if (segment.kind == RoutePatternSegment::Kind::Wildcard)
+                const RoutePatternInstruction& instruction = instructions[instruction_index];
+                if (instruction.kind == RoutePatternInstruction::Kind::GroupStart)
+                {
+                    if (self(self, instruction_index + 1, path_index))
+                    {
+                        return true;
+                    }
+                    return self(self, instruction.group_end, path_index);
+                }
+                if (instruction.kind == RoutePatternInstruction::Kind::GroupEnd)
+                {
+                    return self(self, instruction_index + 1, path_index);
+                }
+                if (instruction.kind == RoutePatternInstruction::Kind::Wildcard && instruction.terminal_wildcard)
                 {
                     std::string rest;
                     for (std::size_t tail = path_index; tail < path_segments.size(); ++tail)
@@ -614,28 +848,28 @@ namespace selenite
                     result.params.emplace_back("rest", std::move(rest));
                     return true;
                 }
-                if (segment.kind == RoutePatternSegment::Kind::Literal)
+                if (instruction.kind == RoutePatternInstruction::Kind::Literal || instruction.kind == RoutePatternInstruction::Kind::Wildcard)
                 {
-                    if (path_index >= path_segments.size() || path_segments[path_index] != segment.text)
+                    if (path_index >= path_segments.size() || path_segments[path_index] != instruction.text)
                     {
                         return false;
                     }
-                    return self(self, pattern_index + 1, path_index + 1);
+                    return self(self, instruction_index + 1, path_index + 1);
                 }
                 if (path_index < path_segments.size())
                 {
-                    result.params.emplace_back(segment.text, path_segments[path_index]);
-                    if (self(self, pattern_index + 1, path_index + 1))
+                    result.params.emplace_back(instruction.text, path_segments[path_index]);
+                    if (self(self, instruction_index + 1, path_index + 1))
                     {
                         return true;
                     }
                     result.params.pop_back();
                 }
-                if (!segment.optional)
+                if (!instruction.optional)
                 {
                     return false;
                 }
-                return self(self, pattern_index + 1, path_index);
+                return self(self, instruction_index + 1, path_index);
             };
             if (match_from(match_from, 0, 0))
             {
@@ -656,22 +890,9 @@ namespace selenite
         std::vector<int> route_specificity(const std::string& pattern)
         {
             bool optional_trailing_slash = false;
+            std::vector<RoutePatternNode> nodes = parse_route_pattern(pattern, optional_trailing_slash);
             std::vector<int> specificity;
-            for (const RoutePatternSegment& segment : parse_route_pattern(pattern, optional_trailing_slash))
-            {
-                if (segment.kind == RoutePatternSegment::Kind::Wildcard)
-                {
-                    specificity.push_back(1);
-                }
-                else if (segment.kind == RoutePatternSegment::Kind::Param)
-                {
-                    specificity.push_back(segment.optional ? 2 : 3);
-                }
-                else
-                {
-                    specificity.push_back(4);
-                }
-            }
+            collect_route_specificity(nodes, false, true, specificity);
             return specificity;
         }
 
@@ -680,8 +901,8 @@ namespace selenite
             const std::size_t count = std::max(candidate.size(), current.size());
             for (std::size_t index = 0; index < count; ++index)
             {
-                const int candidate_rank = index < candidate.size() ? candidate[index] : 3;
-                const int current_rank = index < current.size() ? current[index] : 3;
+                const int candidate_rank = index < candidate.size() ? candidate[index] : 5;
+                const int current_rank = index < current.size() ? current[index] : 5;
                 if (candidate_rank != current_rank)
                 {
                     return candidate_rank > current_rank;

@@ -145,24 +145,55 @@ server:close()
 target_b:close()
 pump_until(function() return false end, 0.1)
 
+local function bind_listener(base_port)
+    for offset = 0, 30 do
+        local state = { failed = false }
+        local port = base_port + offset
+        local listener = assert(selenite.raw.tcp_listen("127.0.0.1", port, {
+            on_accept = function(_, socket)
+                state.accepted = socket
+            end,
+            on_error = function(_, err)
+                if err ~= nil and err.code == "bind_error" then
+                    state.failed = true
+                end
+            end,
+        }))
+        local deadline = selenite.util.now() + 0.05
+        while selenite.util.now() < deadline and not state.failed do
+            selenite.runtime()
+            selenite.util.sleep(0.002)
+        end
+        selenite.runtime()
+        if not state.failed then
+            return listener, port, state
+        end
+        listener:close()
+        selenite.runtime()
+        selenite.util.sleep(0.002)
+    end
+    error("could not bind tcp listener at base port " .. tostring(base_port))
+end
+
 local function overflow_case(mode, capacity, port)
     local connected = false
-    local accepted = nil
     local events = 0
-    local listener = assert(selenite.raw.tcp_listen("127.0.0.1", port, {
-        on_accept = function(_, socket)
-            accepted = socket
-        end,
-    }))
-    local client = assert(selenite.raw.tcp_connect("127.0.0.1", port, {
+    local connect_error = nil
+    local listener, bound_port, state = bind_listener(port)
+    local client = assert(selenite.raw.tcp_connect("127.0.0.1", bound_port, {
         on_connect = function()
             connected = true
         end,
         on_data = function()
             events = events + 1
         end,
+        on_error = function(_, err)
+            connect_error = err
+        end,
     }))
-    assert(pump_until(function() return connected and accepted ~= nil end, 5.0), "raw pair did not connect")
+    assert(pump_until(function() return connected and state.accepted ~= nil end, 5.0),
+        "raw pair did not connect: " .. tostring(connect_error and connect_error.code))
+    local accepted = state.accepted
 
     local configured = selenite.runtime.configure({ capacity = capacity, overflow = mode })
     assert(configured ~= nil, "runtime configure returned nil")
