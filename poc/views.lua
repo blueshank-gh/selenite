@@ -2,6 +2,8 @@ local Highlight = require("highlight")
 
 local Views = {}
 
+local REPO_URL = "https://github.com/blueshank-gh/selenite"
+
 local ICONS = {
 	http = '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a15 15 0 0 1 0 18"/><path d="M12 3a15 15 0 0 0 0 18"/>',
 	websocket = '<path d="M5 12a7 7 0 0 1 14 0"/><path d="M8 12a4 4 0 0 1 8 0"/><circle cx="12" cy="12" r="1.5"/><path d="M12 14v6"/>',
@@ -287,6 +289,7 @@ local function topbar(site, mode)
 	else
 		out[#out + 1] = '<a href="/#modules">Modules</a><a href="/docs/Getting-Started">Docs</a><a href="/docs/HTTP">API</a>'
 	end
+	out[#out + 1] = '<a href="' .. REPO_URL .. '" target="_blank" rel="noopener">GitHub</a>'
 	out[#out + 1] = "</nav>"
 	out[#out + 1] = '<div class="topbar-actions">'
 	out[#out + 1] = search_trigger()
@@ -302,7 +305,7 @@ local function footer(site)
 		'<footer class="site-footer">',
 		'<div class="container footer-inner">',
 		'<div class="footer-brand"><img class="footer-logo" src="', asset_url(site, "/logo.png"), '" alt="Selenite"></div>',
-		'<div class="footer-links"><a href="/docs/Getting-Started">Getting Started</a><a href="/docs/HTTP">HTTP</a><a href="/docs/WebSocket">WebSocket</a><a href="/docs/Home">Documentation</a></div>',
+		'<div class="footer-links"><a href="/docs/Getting-Started">Getting Started</a><a href="/docs/HTTP">HTTP</a><a href="/docs/WebSocket">WebSocket</a><a href="/docs/Home">Documentation</a><a href="' .. REPO_URL .. '" target="_blank" rel="noopener">GitHub</a></div>',
 		'<p class="footer-note">Served by Selenite ', site.escape(version), " on ", site.escape(runtime), ".</p>",
 		"</div></footer>",
 	})
