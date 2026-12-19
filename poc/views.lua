@@ -474,7 +474,7 @@ function Views.Landing(site, stats, render_ms, updater)
 		'<div class="live-card"><span>Chat messages</span><strong>', tostring(chat_stats.messages or 0), "</strong></div>",
 		"</div>",
 		render_status_panel(site, updater),
-		'<div class="proof-links"><a class="inline-link" href="#chat">Jump to the live WebSocket chat', icon("arrow"), '</a><a class="inline-link" href="/api/stats">Inspect the live JSON stats', icon("arrow"), '</a><a class="inline-link" href="/api/status">Read the deployment status', icon("arrow"), "</a></div>",
+		'<div class="proof-links"><a class="inline-link" href="/api/stats">Inspect the live JSON stats', icon("arrow"), '</a><a class="inline-link" href="/api/status">Read the deployment status', icon("arrow"), "</a></div>",
 		"</div>",
 		'<div class="proof-code">', code_window(site, PROOF_CODE, "lua", "poc/server.lua"), "</div>",
 		"</div></section>",
