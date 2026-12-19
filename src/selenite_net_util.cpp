@@ -508,51 +508,144 @@ namespace selenite
             return segments;
         }
 
+        namespace
+        {
+            struct RoutePatternSegment
+            {
+                enum class Kind
+                {
+                    Literal,
+                    Param,
+                    Wildcard
+                };
+
+                Kind kind = Kind::Literal;
+                std::string text;
+                bool optional = false;
+            };
+
+            bool strip_optional_trailing_slash(const std::string& pattern, std::string& out)
+            {
+                if (pattern == "/?" || pattern == "?")
+                {
+                    out = "/";
+                    return true;
+                }
+                if (pattern.size() >= 2 && pattern[pattern.size() - 2] == '/' && pattern.back() == '?')
+                {
+                    out = pattern.substr(0, pattern.size() - 2);
+                    if (out.empty())
+                    {
+                        out = "/";
+                    }
+                    return true;
+                }
+                out = pattern;
+                return false;
+            }
+
+            std::vector<RoutePatternSegment> parse_route_pattern(const std::string& pattern, bool& optional_trailing_slash)
+            {
+                std::string stripped;
+                optional_trailing_slash = strip_optional_trailing_slash(pattern, stripped);
+                std::vector<std::string> raw_segments = split_path_segments(stripped);
+                std::vector<RoutePatternSegment> segments;
+                segments.reserve(raw_segments.size());
+                for (std::size_t index = 0; index < raw_segments.size(); ++index)
+                {
+                    const std::string& segment = raw_segments[index];
+                    RoutePatternSegment parsed;
+                    if (segment == "*" && index + 1 == raw_segments.size())
+                    {
+                        parsed.kind = RoutePatternSegment::Kind::Wildcard;
+                        parsed.text = segment;
+                    }
+                    else if (segment.size() > 1 && segment.front() == ':')
+                    {
+                        parsed.kind = RoutePatternSegment::Kind::Param;
+                        if (segment.size() > 2 && segment.back() == '?')
+                        {
+                            parsed.optional = true;
+                            parsed.text = segment.substr(1, segment.size() - 2);
+                        }
+                        else
+                        {
+                            parsed.text = segment.substr(1);
+                        }
+                    }
+                    else
+                    {
+                        parsed.kind = RoutePatternSegment::Kind::Literal;
+                        parsed.text = segment;
+                    }
+                    segments.push_back(std::move(parsed));
+                }
+                return segments;
+            }
+        }
+
         PathParamMatch match_route_path(const std::string& pattern, const std::string& path)
         {
             PathParamMatch result;
-            std::vector<std::string> pattern_segments = split_path_segments(pattern);
+            bool optional_trailing_slash = false;
+            std::vector<RoutePatternSegment> pattern_segments = parse_route_pattern(pattern, optional_trailing_slash);
             std::vector<std::string> path_segments = split_path_segments(path);
-
-            std::size_t index = 0;
-            for (; index < pattern_segments.size(); ++index)
+            if (optional_trailing_slash && path_segments.size() > 1 && path_segments.back().empty())
             {
-                const std::string& segment = pattern_segments[index];
-                if (segment == "*" && index + 1 == pattern_segments.size())
+                path_segments.pop_back();
+            }
+            auto match_from = [&](auto&& self, std::size_t pattern_index, std::size_t path_index) -> bool
+            {
+                if (pattern_index == pattern_segments.size())
+                {
+                    return path_index == path_segments.size();
+                }
+                const RoutePatternSegment& segment = pattern_segments[pattern_index];
+                if (segment.kind == RoutePatternSegment::Kind::Wildcard)
                 {
                     std::string rest;
-                    for (std::size_t tail = index; tail < path_segments.size(); ++tail)
+                    for (std::size_t tail = path_index; tail < path_segments.size(); ++tail)
                     {
-                        if (tail > index)
+                        if (tail > path_index)
                         {
                             rest.push_back('/');
                         }
                         rest += path_segments[tail];
                     }
                     result.params.emplace_back("rest", std::move(rest));
-                    result.matched = true;
-                    return result;
+                    return true;
                 }
-                if (index >= path_segments.size())
+                if (segment.kind == RoutePatternSegment::Kind::Literal)
                 {
-                    return result;
+                    if (path_index >= path_segments.size() || path_segments[path_index] != segment.text)
+                    {
+                        return false;
+                    }
+                    return self(self, pattern_index + 1, path_index + 1);
                 }
-                if (segment.size() > 1 && segment.front() == ':')
+                if (path_index < path_segments.size())
                 {
-                    result.params.emplace_back(segment.substr(1), path_segments[index]);
-                    continue;
+                    result.params.emplace_back(segment.text, path_segments[path_index]);
+                    if (self(self, pattern_index + 1, path_index + 1))
+                    {
+                        return true;
+                    }
+                    result.params.pop_back();
                 }
-                if (segment != path_segments[index])
+                if (!segment.optional)
                 {
-                    return result;
+                    return false;
                 }
-            }
-
-            if (index != path_segments.size())
+                return self(self, pattern_index + 1, path_index);
+            };
+            if (match_from(match_from, 0, 0))
             {
-                return result;
+                result.matched = true;
             }
-            result.matched = true;
+            else
+            {
+                result.params.clear();
+            }
             return result;
         }
 
@@ -563,20 +656,21 @@ namespace selenite
 
         std::vector<int> route_specificity(const std::string& pattern)
         {
+            bool optional_trailing_slash = false;
             std::vector<int> specificity;
-            for (const std::string& segment : split_path_segments(pattern))
+            for (const RoutePatternSegment& segment : parse_route_pattern(pattern, optional_trailing_slash))
             {
-                if (segment == "*")
+                if (segment.kind == RoutePatternSegment::Kind::Wildcard)
                 {
                     specificity.push_back(1);
                 }
-                else if (segment.size() > 1 && segment.front() == ':')
+                else if (segment.kind == RoutePatternSegment::Kind::Param)
                 {
-                    specificity.push_back(2);
+                    specificity.push_back(segment.optional ? 2 : 3);
                 }
                 else
                 {
-                    specificity.push_back(3);
+                    specificity.push_back(4);
                 }
             }
             return specificity;
@@ -587,8 +681,8 @@ namespace selenite
             const std::size_t count = std::max(candidate.size(), current.size());
             for (std::size_t index = 0; index < count; ++index)
             {
-                const int candidate_rank = index < candidate.size() ? candidate[index] : 2;
-                const int current_rank = index < current.size() ? current[index] : 2;
+                const int candidate_rank = index < candidate.size() ? candidate[index] : 3;
+                const int current_rank = index < current.size() ? current[index] : 3;
                 if (candidate_rank != current_rank)
                 {
                     return candidate_rank > current_rank;
