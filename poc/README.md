@@ -78,7 +78,8 @@ For Cloudflare, create an Origin CA certificate for the hostname, store it on th
 
 ## Auto-update
 
-`poc/updater.py` watches the configured Git branch, the wiki checkout, and the GitHub Actions run for each commit.\
+`poc/updater.py` watches the configured Git branch, the separate wiki repository checkout, and the GitHub Actions run for each commit.\
+Wiki changes are detected through `git ls-remote` against the wiki remote, fetched into the wiki checkout, and applied with a server restart.\
 The updater writes its state, CI status, and module details to the status file, which `/api/status` and the landing page status panel read.\
 Changes limited to Lua, assets, and docs fast-forward the checkout and restart the service even when CI skips the build jobs.\
 Changes to C++ or build inputs wait for CI for the matching commit and fetch the `linux-x64-release` CI artifact when a GitHub token is available, with a local `selenite_vjit` build as the fallback.\

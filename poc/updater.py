@@ -560,12 +560,14 @@ def main():
 
             if dirty and remote_sha == local_sha:
                 status["dirty"] = dirty.splitlines()[:5]
-                set_state(status, status_file, "idle", f"Serving {local_sha[:7]} with local working tree changes")
-                if save_state:
-                    write_json(state_file, state)
-                time.sleep(args.interval)
-                continue
-            status.pop("dirty", None)
+                if not wiki_changed:
+                    set_state(status, status_file, "idle", f"Serving {local_sha[:7]} with local working tree changes")
+                    if save_state:
+                        write_json(state_file, state)
+                    time.sleep(args.interval)
+                    continue
+            else:
+                status.pop("dirty", None)
 
             if remote_sha == local_sha and not wiki_changed:
                 ci = status.get("ci") or {}
@@ -677,8 +679,9 @@ def main():
                     atomic_write(module_env, previous_env, 0o644)
                 elif module_env.exists():
                     module_env.unlink()
-                git_output(repo, ["reset", "--hard", old_sha], check=False)
-                if wiki_dir and previous_wiki and wiki_remote:
+                if repo_changed:
+                    git_output(repo, ["reset", "--hard", old_sha], check=False)
+                if wiki_changed and wiki_dir and previous_wiki and wiki_remote:
                     git_output(wiki_dir, ["reset", "--hard", previous_wiki], check=False)
                 try:
                     restart_service(args.service, args.health_url)
