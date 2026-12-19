@@ -558,21 +558,59 @@ def main():
             else:
                 save_state = False
 
+            wiki_updated = False
+            if wiki_changed and wiki_dir:
+                previous_wiki = wiki_current
+                set_state(status, status_file, "pulling", "Updating wiki documentation")
+                log(f"updating wiki to {(wiki_remote or 'unknown')[:7]}")
+                try:
+                    sync_wiki(wiki_dir, args.wiki_url, wiki_remote)
+                    set_state(status, status_file, "restarting", f"Restarting {args.service} for wiki update")
+                    log(f"restarting {args.service} for wiki update")
+                    restart_service(args.service, args.health_url)
+                except Exception:
+                    if previous_wiki:
+                        git_output(wiki_dir, ["reset", "--hard", previous_wiki], check=False)
+                    try:
+                        restart_service(args.service, args.health_url)
+                    except Exception:
+                        pass
+                    raise
+                state["wiki_sha"] = wiki_remote
+                state["last_update"] = {
+                    "sha": local_sha,
+                    "short": local_sha[:7],
+                    "at": utc_now(),
+                    "source": "wiki",
+                    "files": ["wiki"],
+                }
+                write_json(state_file, state)
+                status["last_update"] = state["last_update"]
+                log(f"updated wiki documentation at {wiki_remote[:7]}")
+                wiki_current = wiki_remote
+                wiki_changed = False
+                wiki_updated = True
+
             if dirty and remote_sha == local_sha:
                 status["dirty"] = dirty.splitlines()[:5]
-                if not wiki_changed:
+                if wiki_updated:
+                    set_state(status, status_file, "idle", f"Updated wiki documentation at {local_sha[:7]} with local working tree changes")
+                else:
                     set_state(status, status_file, "idle", f"Serving {local_sha[:7]} with local working tree changes")
-                    if save_state:
-                        write_json(state_file, state)
-                    time.sleep(args.interval)
-                    continue
+                if save_state:
+                    write_json(state_file, state)
+                time.sleep(args.interval)
+                continue
             else:
                 status.pop("dirty", None)
 
             if remote_sha == local_sha and not wiki_changed:
                 ci = status.get("ci") or {}
-                message = f"Up to date at {local_sha[:7]} on {args.branch}"
-                if ci.get("head_sha") == local_sha and ci.get("status") in ACTIVE_STATES:
+                if wiki_updated:
+                    message = f"Updated wiki documentation at {local_sha[:7]}"
+                else:
+                    message = f"Up to date at {local_sha[:7]} on {args.branch}"
+                if not wiki_updated and ci.get("head_sha") == local_sha and ci.get("status") in ACTIVE_STATES:
                     message = f"Up to date at {local_sha[:7]}; CI is {ci.get('status')}"
                 set_state(status, status_file, "idle", message)
                 if save_state:
@@ -590,7 +628,6 @@ def main():
 
             repo_changed = remote_sha != local_sha
             previous_env = read_text(module_env)
-            previous_wiki = wiki_current
             changed_list = []
             new_module = None
             old_sha = local_sha
@@ -653,12 +690,6 @@ def main():
                 else:
                     fast_forward(repo, remote_sha, args.reset_dirty)
 
-            if wiki_changed and wiki_dir:
-                if status.get("state") == "idle":
-                    set_state(status, status_file, "pulling", "Updating wiki documentation")
-                log(f"updating wiki to {(wiki_remote or 'unknown')[:7]}")
-                sync_wiki(wiki_dir, args.wiki_url, wiki_remote)
-
             staged_module_path = state.get("module_path")
             staged_module_source = state.get("module_source")
             staged_module_sha = state.get("module_sha")
@@ -679,8 +710,6 @@ def main():
                     module_env.unlink()
                 if repo_changed:
                     git_output(repo, ["reset", "--hard", old_sha], check=False)
-                if wiki_changed and wiki_dir and previous_wiki and wiki_remote:
-                    git_output(wiki_dir, ["reset", "--hard", previous_wiki], check=False)
                 try:
                     restart_service(args.service, args.health_url)
                 except Exception:
@@ -692,14 +721,8 @@ def main():
             state["module_path"] = staged_module_path
             state["module_source"] = staged_module_source
             state["module_sha"] = staged_module_sha
-            if wiki_remote and wiki_changed:
-                state["wiki_sha"] = wiki_remote
-            elif wiki_current:
-                state["wiki_sha"] = wiki_current
             if new_module:
                 source = new_module["source"]
-            elif not repo_changed and wiki_changed:
-                source = "wiki"
             else:
                 source = "pull"
             state["last_update"] = {
@@ -718,8 +741,6 @@ def main():
             message = f"Updated to {remote_sha[:7]} on {args.branch}"
             if new_module:
                 message += f" ({new_module['source']} module)"
-            elif not repo_changed and wiki_changed:
-                message = f"Updated wiki documentation at {remote_sha[:7]}"
             set_state(status, status_file, "idle", message)
             log(message)
             if args.self_service and "poc/updater.py" in changed_list:
