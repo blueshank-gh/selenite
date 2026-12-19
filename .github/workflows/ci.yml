@@ -4,7 +4,7 @@ on:
   push:
     branches:
       - "**"
-    tags-ignore:
+    tags:
       - "v*"
   pull_request:
   workflow_dispatch:
@@ -59,6 +59,7 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.event.after }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
           code=false
@@ -69,7 +70,11 @@ jobs:
             format=true
             reason="manual or called run"
           elif [ "$EVENT_NAME" = "push" ] && [ "$PUSH_AFTER" = "0000000000000000000000000000000000000000" ]; then
-            reason="branch deletion"
+            reason="ref deletion"
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            code=true
+            format=true
+            reason="release tag"
           else
             files=""
             classify=true
