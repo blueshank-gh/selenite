@@ -32,7 +32,7 @@ local FEATURE_CARDS = {
 		icon = "websocket",
 		title = "WebSocket",
 		text = "RFC 6455 client and server on Asio with TLS, subprotocol negotiation, and HTTP upgrade routes.",
-		links = { { label = "WebSocket guide", href = "/docs/WebSocket" } },
+		links = { { label = "WebSocket guide", href = "/docs/WebSocket" }, { label = "Live chat demo", href = "/#chat" } },
 	},
 	{
 		icon = "raw",
@@ -113,6 +113,42 @@ while true do
     selenite.runtime()
     selenite.util.sleep(0.01)
 end]]
+
+local CHAT_CODE = [[local clients = {}
+local history = {}
+
+local function broadcast(message)
+    local data = selenite.codecs.json.encode(message)
+    for id, client in pairs(clients) do
+        client.socket:send(data)
+    end
+end
+
+server:ws("/ws/chat", {
+    on_open = function(socket)
+        clients[socket:id()] = { socket = socket, name = "guest" }
+        socket:send(selenite.codecs.json.encode({
+            type = "welcome", history = history,
+        }))
+        broadcast({ type = "presence", clients = #server:connections() })
+    end,
+    on_message = function(socket, data)
+        local client = clients[socket:id()]
+        local ok, frame = pcall(selenite.codecs.json.decode, data)
+        if not ok or not client or frame.type ~= "message" then
+            return
+        end
+        local message = {
+            type = "message", name = client.name, text = frame.text,
+        }
+        history[#history + 1] = message
+        broadcast(message)
+    end,
+    on_close = function(socket)
+        clients[socket:id()] = nil
+        broadcast({ type = "presence", clients = #server:connections() })
+    end,
+})]]
 
 local function icon(name, class_name)
 	return '<svg class="' .. (class_name or "icon") .. '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' .. ICONS[name] .. "</svg>"
@@ -289,6 +325,7 @@ local function topbar(site, mode)
 	else
 		out[#out + 1] = '<a href="/#modules">Modules</a><a href="/docs/Getting-Started">Docs</a><a href="/docs/HTTP">API</a>'
 	end
+	out[#out + 1] = '<a href="/#chat">Chat</a>'
 	out[#out + 1] = '<a href="' .. REPO_URL .. '" target="_blank" rel="noopener">GitHub</a>'
 	out[#out + 1] = "</nav>"
 	out[#out + 1] = '<div class="topbar-actions">'
@@ -305,7 +342,7 @@ local function footer(site)
 		'<footer class="site-footer">',
 		'<div class="container footer-inner">',
 		'<div class="footer-brand"><img class="footer-logo" src="', asset_url(site, "/logo.png"), '" alt="Selenite"></div>',
-		'<div class="footer-links"><a href="/docs/Getting-Started">Getting Started</a><a href="/docs/HTTP">HTTP</a><a href="/docs/WebSocket">WebSocket</a><a href="/docs/Home">Documentation</a><a href="' .. REPO_URL .. '" target="_blank" rel="noopener">GitHub</a></div>',
+		'<div class="footer-links"><a href="/docs/Getting-Started">Getting Started</a><a href="/docs/HTTP">HTTP</a><a href="/docs/WebSocket">WebSocket</a><a href="/#chat">Live chat</a><a href="/docs/Home">Documentation</a><a href="' .. REPO_URL .. '" target="_blank" rel="noopener">GitHub</a></div>',
 		'<p class="footer-note">Served by Selenite ', site.escape(version), " on ", site.escape(runtime), ".</p>",
 		"</div></footer>",
 	})
@@ -347,11 +384,54 @@ local function render_features(site)
 	return table.concat(out)
 end
 
+local function render_chat(site, stats)
+	local chat_stats = type(stats) == "table" and type(stats.chat) == "table" and stats.chat or {}
+	local clients = tostring(chat_stats.clients or 0)
+	return table.concat({
+		'<section class="section chat-section" id="chat" data-chat-root data-chat-state="connecting">',
+		'<div class="container">',
+		'<div class="chat-layout">',
+		'<div class="chat-intro">',
+		'<div class="section-heading">',
+		"<h2>Chat through Selenite in real time.</h2>",
+		'<p class="section-lede">The same HTTP server and TLS listener upgrades <code>/ws/chat</code> connections with <code>server:ws</code>.<br>Messages are broadcast from Lua to every connected socket and stay in memory for the life of the process.</p>',
+		"</div>",
+		'<div class="chat-meta">',
+		'<span class="chat-connection"><span class="chat-dot" aria-hidden="true"></span><span data-chat-connection>Connecting to /ws/chat...</span></span>',
+		'<span class="chat-divider" aria-hidden="true"></span>',
+		'<span><strong data-chat-clients>', clients, "</strong> online</span>",
+		'<span class="chat-divider" aria-hidden="true"></span>',
+		'<span><code>/ws/chat</code></span>',
+		"</div>",
+		'<div class="chat-shell">',
+		'<div class="chat-toolbar">',
+		'<label class="chat-field" for="chat-name"><span>Display name</span><input id="chat-name" data-chat-name type="text" maxlength="24" value="guest" autocomplete="off" spellcheck="false"></label>',
+		'<p class="chat-toolbar-note">50 message history, cleared on restart. Reconnect is automatic.</p>',
+		"</div>",
+		'<div class="chat-room">',
+		'<div class="chat-messages" data-chat-messages aria-live="polite"><p class="chat-empty" data-chat-empty>Connecting to the room...</p></div>',
+		'<form class="chat-form" data-chat-form autocomplete="off">',
+		'<input class="chat-input" data-chat-input type="text" maxlength="500" placeholder="Write a message..." aria-label="Message" disabled>',
+		'<button class="button button-primary chat-send" type="submit" data-chat-send disabled>Send</button>',
+		"</form>",
+		'<div class="chat-hint"><span data-chat-hint>Connecting to /ws/chat...</span><span><span data-chat-count>0</span>/500</span></div>',
+		"</div></div>",
+		"</div>",
+		'<div class="chat-code">',
+		code_window(site, CHAT_CODE, "lua", "poc/chat.lua"),
+		'<p class="chat-code-note">The full module adds presence events, names, rate limits, validation, and UTF-8 safe truncation.</p>',
+		"</div>",
+		"</div>",
+		"</div></section>",
+	})
+end
+
 function Views.Landing(site, stats, render_ms, updater)
 	local summary = site:Summary()
 	local version = version_display(site)
 	local runtime = tostring(site.runtime_name or _VERSION)
 	local render_label = type(render_ms) == "string" and render_ms or string.format("%.2f ms", render_ms or 0)
+	local chat_stats = type(stats.chat) == "table" and stats.chat or {}
 	local out = {
 		head(site, "Selenite - Networking for Lua, with a C++ core", "Selenite is a Lua-agnostic communication library. Async HTTP, WebSocket, raw sockets, RPC, messaging, WebRTC, and crypto helpers with a C++ network core."),
 		'<body class="landing-page">',
@@ -390,12 +470,15 @@ function Views.Landing(site, stats, render_ms, updater)
 		'<div class="live-card"><span>Selenite version</span><strong>', site.escape(version), "</strong></div>",
 		'<div class="live-card"><span>Lua runtime</span><strong>', site.escape(runtime), "</strong></div>",
 		'<div class="live-card"><span>Indexed pages</span><strong>', tostring(summary.pages), "</strong></div>",
+		'<div class="live-card"><span>Chat clients</span><strong>', tostring(chat_stats.clients or 0), "</strong></div>",
+		'<div class="live-card"><span>Chat messages</span><strong>', tostring(chat_stats.messages or 0), "</strong></div>",
 		"</div>",
 		render_status_panel(site, updater),
-		'<div class="proof-links"><a class="inline-link" href="/api/stats">Inspect the live JSON stats', icon("arrow"), '</a><a class="inline-link" href="/api/status">Read the deployment status', icon("arrow"), "</a></div>",
+		'<div class="proof-links"><a class="inline-link" href="#chat">Jump to the live WebSocket chat', icon("arrow"), '</a><a class="inline-link" href="/api/stats">Inspect the live JSON stats', icon("arrow"), '</a><a class="inline-link" href="/api/status">Read the deployment status', icon("arrow"), "</a></div>",
 		"</div>",
 		'<div class="proof-code">', code_window(site, PROOF_CODE, "lua", "poc/server.lua"), "</div>",
 		"</div></section>",
+		render_chat(site, stats),
 		'<section class="section cta-section"><div class="container"><div class="cta-panel">',
 		'<div><h2>One module, one runtime loop,<br class="cta-break">zero web frameworks.</h2><p>Build the Selenite module, load it from LuaJIT, and run the server under <code>poc/</code>.<br>The README lists the exact commands for Windows and Linux.</p></div>',
 		'<div class="cta-actions"><a class="button button-primary" href="/docs/Getting-Started">Read Getting Started', icon("arrow"), '</a><a class="button button-secondary" href="/docs/Home">Browse the documentation</a></div>',

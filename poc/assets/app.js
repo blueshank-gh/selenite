@@ -598,4 +598,300 @@
 			}
 		}, 5000);
 	}
+
+	const chatRoot = document.querySelector("[data-chat-root]");
+	if (chatRoot) {
+		const chatMessages = chatRoot.querySelector("[data-chat-messages]");
+		const chatForm = chatRoot.querySelector("[data-chat-form]");
+		const chatInput = chatRoot.querySelector("[data-chat-input]");
+		const chatSend = chatRoot.querySelector("[data-chat-send]");
+		const chatName = chatRoot.querySelector("[data-chat-name]");
+		const chatConnection = chatRoot.querySelector("[data-chat-connection]");
+		const chatClients = chatRoot.querySelector("[data-chat-clients]");
+		const chatHint = chatRoot.querySelector("[data-chat-hint]");
+		const chatCount = chatRoot.querySelector("[data-chat-count]");
+		let chatSocket = null;
+		let chatClientId = null;
+		let chatRetry = 1000;
+		let chatRetryTimer = null;
+		let chatClosedByPage = false;
+
+		function chatSetState(state, label) {
+			chatRoot.setAttribute("data-chat-state", state);
+			if (chatConnection) {
+				chatConnection.textContent = label;
+			}
+		}
+
+		function chatSetHint(text) {
+			if (chatHint) {
+				chatHint.textContent = text;
+			}
+		}
+
+		function chatScroll(force) {
+			if (!chatMessages) {
+				return;
+			}
+			const nearBottom = chatMessages.scrollHeight - chatMessages.scrollTop - chatMessages.clientHeight < 80;
+			if (force || nearBottom) {
+				chatMessages.scrollTop = chatMessages.scrollHeight;
+			}
+		}
+
+		function chatClearEmpty() {
+			if (!chatMessages) {
+				return;
+			}
+			const empty = chatMessages.querySelector("[data-chat-empty]");
+			if (empty) {
+				empty.remove();
+			}
+		}
+
+		function chatAppendSystem(text) {
+			if (!chatMessages) {
+				return;
+			}
+			chatClearEmpty();
+			const row = document.createElement("p");
+			row.className = "chat-system";
+			row.textContent = text;
+			chatMessages.appendChild(row);
+			chatScroll(false);
+		}
+
+		function chatFormatTime(iso) {
+			const date = new Date(iso);
+			if (Number.isNaN(date.getTime())) {
+				return "";
+			}
+			return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+		}
+
+		function chatAppendMessage(message) {
+			if (!chatMessages) {
+				return;
+			}
+			chatClearEmpty();
+			const article = document.createElement("article");
+			article.className = "chat-message";
+			if (message.client === chatClientId) {
+				article.setAttribute("data-own", "true");
+			}
+			if (message.client !== undefined && message.client !== null) {
+				article.setAttribute("data-client", String(message.client));
+			}
+			const head = document.createElement("div");
+			head.className = "chat-message-head";
+			const author = document.createElement("span");
+			author.className = "chat-author";
+			author.textContent = message.name || "guest";
+			const time = document.createElement("span");
+			time.className = "chat-time";
+			time.textContent = chatFormatTime(message.at);
+			head.appendChild(author);
+			head.appendChild(time);
+			const body = document.createElement("p");
+			body.className = "chat-text";
+			body.textContent = message.text || "";
+			article.appendChild(head);
+			article.appendChild(body);
+			chatMessages.appendChild(article);
+			chatScroll(message.client === chatClientId);
+		}
+
+		function chatRenderHistory(history) {
+			if (!chatMessages) {
+				return;
+			}
+			chatMessages.textContent = "";
+			if (Array.isArray(history)) {
+				history.forEach(chatAppendMessage);
+			}
+		}
+
+		function chatUpdateNames(client, name) {
+			if (!chatMessages) {
+				return;
+			}
+			chatMessages.querySelectorAll("[data-client]").forEach(function (item) {
+				if (item.getAttribute("data-client") === String(client)) {
+					const author = item.querySelector(".chat-author");
+					if (author) {
+						author.textContent = name;
+					}
+				}
+			});
+		}
+
+		function chatSendFrame(payload) {
+			if (!chatSocket || chatSocket.readyState !== WebSocket.OPEN) {
+				return false;
+			}
+			chatSocket.send(JSON.stringify(payload));
+			return true;
+		}
+
+		function chatSetEnabled(enabled) {
+			if (chatInput) {
+				chatInput.disabled = !enabled;
+			}
+			if (chatSend) {
+				chatSend.disabled = !enabled;
+			}
+		}
+
+		function chatNameValue() {
+			const value = chatName && chatName.value ? chatName.value.trim() : "";
+			return value === "" ? "guest" : value.slice(0, 24);
+		}
+
+		function chatConnect() {
+			if (chatSocket && (chatSocket.readyState === WebSocket.OPEN || chatSocket.readyState === WebSocket.CONNECTING)) {
+				return;
+			}
+			window.clearTimeout(chatRetryTimer);
+			const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+			const url = protocol + "//" + window.location.host + "/ws/chat";
+			chatSetState("connecting", "Connecting to /ws/chat...");
+			chatSetHint("Connecting to /ws/chat...");
+			chatSetEnabled(false);
+			let socket;
+			try {
+				socket = new WebSocket(url);
+			} catch (error) {
+				chatSetState("offline", "WebSocket unavailable");
+				chatSetHint("This browser could not open a WebSocket.");
+				return;
+			}
+			chatSocket = socket;
+			socket.addEventListener("open", function () {
+				chatRetry = 1000;
+				chatSetState("online", "Connected");
+				chatSetHint("Connected as " + chatNameValue() + ".");
+				chatSetEnabled(true);
+				chatSendFrame({ type: "join", name: chatNameValue() });
+				if (chatInput) {
+					chatInput.focus();
+				}
+			});
+			socket.addEventListener("message", function (event) {
+				let frame;
+				try {
+					frame = JSON.parse(event.data);
+				} catch (error) {
+					return;
+				}
+				if (!frame || typeof frame !== "object") {
+					return;
+				}
+				if (frame.type === "welcome") {
+					chatClientId = frame.client;
+					chatRenderHistory(frame.history);
+					if (chatClients) {
+						chatClients.textContent = String(frame.clients || 0);
+					}
+					chatAppendSystem("Connected to /ws/chat as " + chatNameValue() + ".");
+				} else if (frame.type === "message") {
+					chatAppendMessage(frame);
+				} else if (frame.type === "name") {
+					chatUpdateNames(frame.client, frame.name || "guest");
+					if (frame.client === chatClientId && chatName) {
+						chatName.value = frame.name || "guest";
+					}
+				} else if (frame.type === "presence") {
+					if (chatClients) {
+						chatClients.textContent = String(frame.clients || 0);
+					}
+				} else if (frame.type === "error") {
+					chatAppendSystem("Server: " + (frame.message || "request rejected"));
+				}
+			});
+			socket.addEventListener("close", function () {
+				chatSocket = null;
+				chatSetEnabled(false);
+				if (chatClosedByPage) {
+					return;
+				}
+				const delay = chatRetry;
+				chatSetState("reconnecting", "Reconnecting...");
+				chatSetHint("Connection lost. Reconnecting in " + Math.round(delay / 1000) + "s...");
+				chatRetryTimer = window.setTimeout(function () {
+					chatRetry = Math.min(chatRetry * 2, 10000);
+					chatConnect();
+				}, delay);
+			});
+			socket.addEventListener("error", function () {
+				chatSetHint("WebSocket error. Waiting for reconnect...");
+			});
+		}
+
+		if (chatName) {
+			let stored = "";
+			try {
+				stored = localStorage.getItem("selenite-chat-name") || "";
+			} catch (error) {}
+			if (stored) {
+				chatName.value = stored.slice(0, 24);
+			}
+			chatName.addEventListener("change", function () {
+				const name = chatNameValue();
+				chatName.value = name;
+				try {
+					localStorage.setItem("selenite-chat-name", name);
+				} catch (error) {}
+				if (chatSendFrame({ type: "join", name: name })) {
+					chatSetHint("Connected as " + name + ".");
+					chatAppendSystem("You are now " + name + ".");
+				}
+			});
+			chatName.addEventListener("keydown", function (event) {
+				if (event.key === "Enter") {
+					event.preventDefault();
+					chatName.blur();
+				}
+			});
+		}
+
+		if (chatInput) {
+			chatInput.addEventListener("input", function () {
+				if (chatCount) {
+					chatCount.textContent = String(chatInput.value.length);
+				}
+			});
+		}
+
+		if (chatForm) {
+			chatForm.addEventListener("submit", function (event) {
+				event.preventDefault();
+				if (!chatInput) {
+					return;
+				}
+				const text = chatInput.value.trim();
+				if (text === "") {
+					return;
+				}
+				if (!chatSendFrame({ type: "message", text: text })) {
+					chatSetHint("Not connected. Waiting for reconnect...");
+					return;
+				}
+				chatInput.value = "";
+				if (chatCount) {
+					chatCount.textContent = "0";
+				}
+				chatInput.focus();
+			});
+		}
+
+		window.addEventListener("pagehide", function () {
+			chatClosedByPage = true;
+			window.clearTimeout(chatRetryTimer);
+			if (chatSocket) {
+				chatSocket.close();
+			}
+		});
+
+		chatConnect();
+	}
 })();

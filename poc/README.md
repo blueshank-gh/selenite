@@ -37,6 +37,7 @@ luajit poc/server.lua
 - The default address is `127.0.0.1:8080`, and the default docs directory is `../wiki` relative to `poc/`.
 - Pass `--docs <path>` to serve another directory containing `_Sidebar.md` and the Markdown pages.
 - Open `http://127.0.0.1:8080/` for the landing page and `http://127.0.0.1:8080/docs/HTTP` for a documentation page.
+- The live WebSocket chat demo appears on the landing page under `#chat`, and `/chat` redirects there.
 
 ## Options
 
@@ -106,15 +107,17 @@ python3 poc/updater.py \
 
 | Route | Response |
 | --- | --- |
-| `/` | Landing page with live process stats |
+| `/` | Landing page with live process stats and a dedicated WebSocket chat section |
+| `/chat` | Redirect to `/#chat` |
+| `/ws/chat` | WebSocket upgrade endpoint for the chat room |
 | `/docs` | Redirect to `/docs/Home` |
 | `/docs/:page` | Rendered wiki page, case-insensitive page lookup |
 | `/assets/*` | Stylesheet, script, and font |
 | `/logo.png` | Repository wordmark |
 | `/icon.png` | Wiki site icon and favicon |
 | `/api/search.json` | Search index built from the Markdown pages |
-| `/api/stats` | JSON process, runtime, version, and docs counters |
-| `/api/status` | JSON version, server, CI, and updater state |
+| `/api/stats` | JSON process, runtime, version, chat, and docs counters |
+| `/api/status` | JSON version, server, CI, chat, and updater state |
 | `/health` | Health check JSON |
 
 - `GET` and `HEAD` are registered for every route, and other methods return `405`.
@@ -122,19 +125,29 @@ python3 poc/updater.py \
 - HTML, JSON, CSS, and JavaScript responses use Selenite response compression with `compression = true` when the body meets `compression_min_bytes`.
 - Security headers and request counting run as server middleware.
 
+## Live chat
+
+The landing page includes a dedicated WebSocket chat section at `/#chat` backed by `server:ws("/ws/chat")` on the same HTTP server and TLS listener.\
+`poc/chat.lua` tracks connected sockets, keeps the last 50 messages in memory, and broadcasts JSON frames to every client.\
+The chat section shows a condensed `server:ws` handler next to the running room.\
+Messages cap at 500 bytes, display names at 24 bytes, connected clients at 100, and each socket is limited to 5 messages per 2 seconds.\
+Frames use `welcome`, `join`, `name`, `message`, `presence`, and `error` types.\
+The browser reconnects with backoff after a server restart, and history clears when the process restarts.
+
 ## Files
 
 | File | Role |
 | --- | --- |
 | `server.lua` | Module bootstrap, CLI parsing, routes, middleware, caching, and runtime loop |
+| `chat.lua` | WebSocket upgrade handler, in-memory history, rate limits, and broadcast |
 | `site.lua` | Wiki loading, sidebar parsing, link resolution, search index, and asset loading |
 | `markdown.lua` | Markdown block and inline renderer |
 | `highlight.lua` | Lua, JSON, and shell syntax highlighter for fenced code blocks |
-| `views.lua` | Landing page, documentation layout, TOC, pager, error page, and status panel HTML |
+| `views.lua` | Landing page with embedded chat, documentation layout, TOC, pager, error page, and status panel HTML |
 | `version.lua` | Git tag, commit, branch, dirty state, and display version resolution |
 | `updater.py` | Auto-pull, CI artifact fetch, local build fallback, and status writer |
 | `assets/style.css` | Responsive light and dark theme stylesheet |
-| `assets/app.js` | Theme toggle, mobile sidebar, code copy buttons, TOC scroll tracking, search modal, and status polling |
+| `assets/app.js` | Theme toggle, sidebar, code copy, TOC tracking, search modal, chat client, and status polling |
 | `assets/visitor.ttf` | Visitor TT1 BRK display font for titles and headings |
 | `../wiki/icon.png` | Site icon and favicon served at `/icon.png` |
 

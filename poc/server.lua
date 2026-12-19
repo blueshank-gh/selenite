@@ -213,9 +213,10 @@ local function main()
 
 	local runtime_name = (rawget(_G, "jit") and rawget(_G, "jit").version) or _VERSION
 
-	local Site = require("site")
-	local Version = require("version")
-	local Views = require("views")
+local Chat = require("chat")
+local Site = require("site")
+local Version = require("version")
+local Views = require("views")
 
 	local version_info = Version.Collect(selenite, {
 		repo_dir = REPO_DIR,
@@ -328,6 +329,8 @@ local function main()
 		send_html(req, res, 404, html, "no-cache", nil)
 	end
 
+	local chat = nil
+
 	local function build_stats()
 		return {
 			ok = true,
@@ -353,6 +356,11 @@ local function main()
 			scheme = scheme,
 			tls = scheme == "https",
 			compression = true,
+			chat = chat and chat.Stats() or {
+				clients = 0,
+				messages = 0,
+				history = 0,
+			},
 		}
 	end
 
@@ -399,6 +407,8 @@ local function main()
 		end)
 	end
 
+	chat = Chat.Attach(selenite, server)
+
 	local function register(path, handler)
 		server:get(path, handler)
 		server:head(path, handler)
@@ -419,6 +429,11 @@ local function main()
 	end
 	register("/docs", redirect_to_home)
 	register("/docs/", redirect_to_home)
+
+	register("/chat", function(req, res)
+		res:header("cache-control", "no-store")
+		res:redirect("/#chat", 302)
+	end)
 
 	register("/docs/:page", function(req, res)
 		local entry = page_cache[(req.params.page or ""):lower()]
@@ -494,6 +509,11 @@ local function main()
 				state = "unavailable",
 				message = "Updater status is unavailable",
 			},
+			chat = chat and chat.Stats() or {
+				clients = 0,
+				messages = 0,
+				history = 0,
+			},
 		}
 		local json, encode_err = selenite.codecs.json.encode(payload, { pretty = true })
 		if not json then
@@ -525,7 +545,7 @@ local function main()
 	print(string.format("  library:  %s", tostring(module_path or "preloaded")))
 	print(string.format("  docs:     %d pages, %d Lua examples from %s", #site.page_list, site.lua_examples, options.docs))
 	print(string.format("  tls:      %s", scheme == "https" and "enabled" or "disabled"))
-	print("  routes:   /, /docs/:page, /assets/*, /api/search.json, /api/stats, /api/status, /health")
+	print("  routes:   /, /#chat, /chat, /ws/chat, /docs/:page, /assets/*, /api/search.json, /api/stats, /api/status, /health")
 
 	while true do
 		selenite.runtime()
