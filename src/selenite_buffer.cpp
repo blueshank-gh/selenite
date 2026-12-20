@@ -49,28 +49,34 @@ namespace selenite
 
         std::uint64_t check_uint64(lua_State* L, int index)
         {
-#if LUA_VERSION_NUM >= 502
-            int isnum = 0;
-            lua_Integer value = lua_tointegerx(L, index, &isnum);
-            if (isnum)
+            long long value = 0;
+            if (lua_util::lua_to_int64(L, index, value))
             {
                 return static_cast<std::uint64_t>(value);
             }
-#endif
-            return static_cast<std::uint64_t>(luaL_checknumber(L, index));
+            const double number = static_cast<double>(luaL_checknumber(L, index));
+            if (!std::isfinite(number) || number != std::floor(number) || number < 0.0 || number > 18446744073709551615.0)
+            {
+                luaL_argerror(L, index, "integer out of range");
+                return 0;
+            }
+            return static_cast<std::uint64_t>(number);
         }
 
         std::int64_t check_int64(lua_State* L, int index)
         {
-#if LUA_VERSION_NUM >= 502
-            int isnum = 0;
-            lua_Integer value = lua_tointegerx(L, index, &isnum);
-            if (isnum)
+            long long value = 0;
+            if (lua_util::lua_to_int64(L, index, value))
             {
                 return static_cast<std::int64_t>(value);
             }
-#endif
-            return static_cast<std::int64_t>(luaL_checknumber(L, index));
+            const double number = static_cast<double>(luaL_checknumber(L, index));
+            if (!std::isfinite(number) || number != std::floor(number) || number < -9223372036854775808.0 || number > 9223372036854775807.0)
+            {
+                luaL_argerror(L, index, "integer out of range");
+                return 0;
+            }
+            return static_cast<std::int64_t>(number);
         }
 
         void push_uint32(lua_State* L, std::uint32_t value)
@@ -89,6 +95,18 @@ namespace selenite
         {
             if (value >= static_cast<std::int64_t>(std::numeric_limits<lua_Integer>::min())
                 && value <= static_cast<std::int64_t>(std::numeric_limits<lua_Integer>::max()))
+            {
+                lua_pushinteger(L, static_cast<lua_Integer>(value));
+            }
+            else
+            {
+                lua_pushnumber(L, static_cast<lua_Number>(value));
+            }
+        }
+
+        void push_uint64(lua_State* L, std::uint64_t value)
+        {
+            if (value <= static_cast<std::uint64_t>(std::numeric_limits<lua_Integer>::max()))
             {
                 lua_pushinteger(L, static_cast<lua_Integer>(value));
             }
@@ -510,7 +528,7 @@ namespace selenite
             {
                 return fail(L, "underflow", "not enough bytes");
             }
-            lua_pushnumber(L, static_cast<lua_Number>(raw));
+            push_uint64(L, raw);
             return 1;
         }
 

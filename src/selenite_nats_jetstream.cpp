@@ -757,6 +757,7 @@ namespace selenite
             const std::string& consumer, std::size_t batch, long timeout_ms, long expires_ms, bool no_wait)
         {
             auto pull = std::make_shared<NatsPull>();
+            pull->gc_cleanup = false;
             pull->runtime = rt;
             pull->client = client;
             if (!client || !rt)
@@ -844,29 +845,9 @@ namespace selenite
             return pull;
         }
 
-        void nats_consumeop_luau_dtor(lua_State*, void* memory)
-        {
-            NatsConsumeOpBox* box = static_cast<NatsConsumeOpBox*>(memory);
-            std::shared_ptr<NatsConsumeOp> op = std::move(box->op);
-            box->~NatsConsumeOpBox();
-            if (!op)
-            {
-                return;
-            }
-            auto cleanup = [op](lua_State* L) { op->release(L); };
-            if (op->runtime)
-            {
-                op->runtime->defer_gc_cleanup(std::move(cleanup));
-            }
-            else
-            {
-                cleanup(nullptr);
-            }
-        }
-
         void push_consumeop_userdata(lua_State* L, const std::shared_ptr<NatsConsumeOp>& op)
         {
-            void* memory = new_userdata_box<NatsConsumeOpBox>(L, &nats_consumeop_luau_dtor);
+            void* memory = new_userdata_box<NatsConsumeOpBox>(L, &simple_box_luau_dtor<NatsConsumeOpBox>);
             new (memory) NatsConsumeOpBox{ op };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.nats.consumeop");
             lua_setmetatable(L, -2);

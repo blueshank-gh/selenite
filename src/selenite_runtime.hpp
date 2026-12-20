@@ -99,6 +99,7 @@ namespace selenite
         std::uint64_t generation = 0;
         std::weak_ptr<Runtime> runtime;
         std::atomic<bool> closed{ false };
+        bool gc_cleanup = true;
         int self_ref = LUA_NOREF;
 
         virtual ~AuxHandle() = default;

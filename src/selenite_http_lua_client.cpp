@@ -776,6 +776,7 @@ namespace selenite
             }
 
             auto state = std::make_shared<HttpRequestState>();
+            state->gc_cleanup = false;
             state->id = rt->next_id.fetch_add(1);
             state->runtime = rt;
             state->method = ascii_upper(method);
@@ -917,6 +918,7 @@ namespace selenite
             }
 
             auto state = std::make_shared<HttpStreamState>();
+            state->gc_cleanup = false;
             state->id = rt->next_id.fetch_add(1);
             state->runtime = rt;
             state->method = ascii_upper(method);

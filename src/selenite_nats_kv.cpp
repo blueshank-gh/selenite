@@ -92,29 +92,9 @@ namespace selenite
             return lua_yield(L, 1);
         }
 
-        void nats_kvop_luau_dtor(lua_State*, void* memory)
-        {
-            NatsKvOpBox* box = static_cast<NatsKvOpBox*>(memory);
-            std::shared_ptr<NatsKvOp> op = std::move(box->op);
-            box->~NatsKvOpBox();
-            if (!op)
-            {
-                return;
-            }
-            auto cleanup = [op](lua_State* L) { op->release(L); };
-            if (op->runtime)
-            {
-                op->runtime->defer_gc_cleanup(std::move(cleanup));
-            }
-            else
-            {
-                cleanup(nullptr);
-            }
-        }
-
         void push_kvop_userdata(lua_State* L, const std::shared_ptr<NatsKvOp>& op)
         {
-            void* memory = new_userdata_box<NatsKvOpBox>(L, &nats_kvop_luau_dtor);
+            void* memory = new_userdata_box<NatsKvOpBox>(L, &simple_box_luau_dtor<NatsKvOpBox>);
             new (memory) NatsKvOpBox{ op };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.nats.kvop");
             lua_setmetatable(L, -2);

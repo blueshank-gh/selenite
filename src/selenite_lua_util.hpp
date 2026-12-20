@@ -40,8 +40,25 @@ namespace selenite
             out = static_cast<long long>(value);
             return true;
 #else
-            out = static_cast<long long>(lua_tointeger(L, index));
-            return true;
+            if constexpr (sizeof(lua_Integer) < sizeof(long long))
+            {
+                const double value = static_cast<double>(lua_tonumber(L, index));
+                if (!std::isfinite(value) || value != std::floor(value))
+                {
+                    return false;
+                }
+                if (value < -9007199254740992.0 || value > 9007199254740992.0)
+                {
+                    return false;
+                }
+                out = static_cast<long long>(value);
+                return true;
+            }
+            else
+            {
+                out = static_cast<long long>(lua_tointeger(L, index));
+                return true;
+            }
 #endif
         }
 
@@ -61,7 +78,25 @@ namespace selenite
             }
             return static_cast<long long>(value);
 #else
-            return static_cast<long long>(luaL_checkinteger(L, index));
+            if constexpr (sizeof(lua_Integer) < sizeof(long long))
+            {
+                const double value = static_cast<double>(luaL_checknumber(L, index));
+                if (!std::isfinite(value) || value != std::floor(value))
+                {
+                    luaL_argerror(L, index, "number has no integer representation");
+                    return 0;
+                }
+                if (value < -9007199254740992.0 || value > 9007199254740992.0)
+                {
+                    luaL_argerror(L, index, "integer out of range");
+                    return 0;
+                }
+                return static_cast<long long>(value);
+            }
+            else
+            {
+                return static_cast<long long>(luaL_checkinteger(L, index));
+            }
 #endif
         }
 
@@ -455,6 +490,13 @@ namespace selenite
             if (!state)
             {
                 return;
+            }
+            if constexpr (requires(T& value) { value.gc_cleanup; })
+            {
+                if (!state->gc_cleanup)
+                {
+                    return;
+                }
             }
             if constexpr (requires(T& value) { value.cleaned.exchange(true); })
             {

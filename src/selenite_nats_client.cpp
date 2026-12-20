@@ -1913,6 +1913,7 @@ namespace selenite
             long timeout_ms, const std::string& header_block)
         {
             auto request = std::make_shared<NatsRequest>();
+            request->gc_cleanup = false;
             request->id = rt->next_id.fetch_add(1);
             request->sid = state->next_sid.fetch_add(1);
             request->inbox = state->inbox_prefix + "." + random_token();
@@ -2304,6 +2305,7 @@ namespace selenite
             }
 
             auto flush = std::make_shared<NatsFlush>();
+            flush->gc_cleanup = false;
             flush->id = rt->next_id.fetch_add(1);
             flush->runtime = rt;
             flush->client = state;

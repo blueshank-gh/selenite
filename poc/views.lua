@@ -443,7 +443,7 @@ function Views.Landing(site, stats, render_ms, updater)
 		'<h1>Networking for Lua,<span class="headline-gradient">with a C++ core.</span></h1>',
 		'<p class="lede">Selenite exposes application-level networking to Lua and keeps the network core in C++. HTTP, WebSocket, raw sockets, RPC, message queues, and WebRTC share one owner-thread runtime loop.</p>',
 		'<div class="hero-actions"><a class="button button-primary" href="/docs/Getting-Started">Get started', icon("arrow"), '</a><a class="button button-secondary" href="/docs/HTTP">Explore the API</a></div>',
-		'<div class="hero-badges"><span class="badge">Lua 5.1 to 5.5</span><span class="badge">LuaJIT 2.1</span><span class="badge">Windows and Linux</span><span class="badge">C++20 core</span></div>',
+		'<div class="hero-badges"><span class="badge">Lua 5.1 to 5.5</span><span class="badge">LuaJIT 2.1</span><span class="badge">Luau</span><span class="badge">Windows and Linux</span><span class="badge">C++20 core</span></div>',
 		"</div>",
 		'<div class="hero-art">',
 		'<div class="logo-card"><img src="', asset_url(site, "/logo.png"), '" alt="Selenite logo"></div>',

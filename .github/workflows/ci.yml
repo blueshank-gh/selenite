@@ -254,7 +254,7 @@ jobs:
     timeout-minutes: 45
     env:
       SCCACHE_DIR: ${{ github.workspace }}/.sccache
-      SCCACHE_CACHE_SIZE: 200M
+      SCCACHE_CACHE_SIZE: 1G
     strategy:
       fail-fast: false
       matrix:
@@ -330,7 +330,7 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
+          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
           restore-keys: |
             sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
             sccache-${{ runner.os }}-${{ matrix.arch }}-
@@ -367,7 +367,7 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: test-runtimes
-          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.ps1', '.github/workflows/ci.yml') }}
+          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.ps1') }}
 
       - name: Build test runtimes
         if: matrix.variant == 'baseline' && steps.runtimes-cache.outputs.cache-hit != 'true'
@@ -383,7 +383,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: test-runtimes
-          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.ps1', '.github/workflows/ci.yml') }}
+          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.ps1') }}
 
       - name: Configure
         shell: cmd
@@ -407,7 +407,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
+          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
 
       - name: Test
         if: matrix.variant != 'baseline'
@@ -462,7 +462,7 @@ jobs:
     env:
       LUAJIT_COMMIT: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 200M
+      CCACHE_MAXSIZE: 500M
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: "true"
     strategy:
@@ -560,7 +560,7 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
           restore-keys: |
             ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
             ccache-${{ runner.os }}-${{ matrix.arch }}-
@@ -581,7 +581,7 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: test-runtimes
-          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.sh', '.github/workflows/ci.yml') }}
+          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.sh') }}
 
       - name: Build test runtimes
         if: matrix.variant == 'baseline' && steps.runtimes-cache.outputs.cache-hit != 'true'
@@ -593,7 +593,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: test-runtimes
-          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.sh', '.github/workflows/ci.yml') }}
+          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.sh') }}
 
       - name: Configure
         run: |
@@ -621,7 +621,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
 
       - name: Verify static dependencies
         shell: bash
@@ -770,7 +770,7 @@ jobs:
       USRSCTP_COMMIT: 07f871bda23943c43c9e74cc54f25130459de830
       PLOG_COMMIT: e5c033e317a01b2703d13aab42288d09b2efdafc
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 200M
+      CCACHE_MAXSIZE: 500M
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: "true"
     steps:
@@ -790,14 +790,14 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ runner.temp }}/rtc-asan/prefix
-          key: rtc-asan-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: rtc-asan-${{ runner.os }}-${{ env.LIBDATACHANNEL_COMMIT }}-${{ env.LIBJUICE_COMMIT }}-${{ env.USRSCTP_COMMIT }}-${{ env.PLOG_COMMIT }}
 
       - name: Restore compiler cache
         id: compiler-cache
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-x64-asan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
+          key: ccache-${{ runner.os }}-x64-asan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
           restore-keys: |
             ccache-${{ runner.os }}-x64-asan-
 
@@ -892,7 +892,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ runner.temp }}/rtc-asan/prefix
-          key: rtc-asan-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: rtc-asan-${{ runner.os }}-${{ env.LIBDATACHANNEL_COMMIT }}-${{ env.LIBJUICE_COMMIT }}-${{ env.USRSCTP_COMMIT }}-${{ env.PLOG_COMMIT }}
 
       - name: Configure
         env:
@@ -915,7 +915,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-x64-asan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
+          key: ccache-${{ runner.os }}-x64-asan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
 
       - name: Test
         env:
@@ -941,7 +941,7 @@ jobs:
     timeout-minutes: 30
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 200M
+      CCACHE_MAXSIZE: 500M
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: "true"
     steps:
@@ -961,7 +961,7 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-x64-tsan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
+          key: ccache-${{ runner.os }}-x64-tsan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
           restore-keys: |
             ccache-${{ runner.os }}-x64-tsan-
 
@@ -983,7 +983,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-x64-tsan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
+          key: ccache-${{ runner.os }}-x64-tsan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
 
       - name: Test
         env:
