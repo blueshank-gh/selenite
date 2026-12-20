@@ -154,6 +154,16 @@ namespace selenite
         EventTarget target;
     };
 
+    struct WebSocketDisconnectEvent
+    {
+        EventTarget target;
+    };
+
+    struct WebSocketReconnectEvent
+    {
+        EventTarget target;
+    };
+
     struct RpcCompletionEvent
     {
         EventTarget target;
@@ -443,13 +453,14 @@ namespace selenite
     using EventPayload = std::variant<
         SocketDataEvent, SocketConnectEvent, SocketAcceptEvent, SocketCloseEvent, SocketErrorEvent, SocketTimeoutEvent, HttpRequestEvent,
         HttpResponseEvent, StreamChunkEvent, StreamDrainEvent, WebSocketMessageEvent, WebSocketOpenEvent, WebSocketErrorEvent, WebSocketCloseEvent,
-        RpcCompletionEvent, RpcNotifyCleanupEvent, RpcRequestDispatchEvent, RpcRequestCancelEvent, PromiseDeliveryEvent, PromiseTimeoutEvent,
-        HttpChainCancelEvent, WsHandshakeTimeoutEvent, MqErrorEvent, MqConnectEvent, MqReconnectEvent, MqDisconnectEvent, MqPublishCompletionEvent,
-        MqMessageEvent, RedisClientConnectEvent, RedisClientDisconnectEvent, RedisClientErrorEvent, RedisRequestCompletionEvent,
-        RedisSubscriptionMessageEvent, RedisSubscriptionErrorEvent, NatsRequestCompletionEvent, NatsFlushCompletionEvent, NatsPullCompletionEvent,
-        NatsClientErrorEvent, NatsClientDisconnectEvent, NatsClientConnectEvent, NatsMessageEvent, NatsKvResultEvent, NatsConsumeResultEvent,
-        NatsObjectResultEvent, RtcChannelOpenEvent, RtcChannelMessageEvent, RtcChannelCloseEvent, RtcChannelErrorEvent, RtcPeerLocalDescriptionEvent,
-        RtcPeerLocalCandidateEvent, RtcPeerStateEvent, RtcPeerIceStateEvent, RtcPeerGatheringStateEvent, RtcPeerDataChannelEvent, GenericEvent>;
+        WebSocketDisconnectEvent, WebSocketReconnectEvent, RpcCompletionEvent, RpcNotifyCleanupEvent, RpcRequestDispatchEvent, RpcRequestCancelEvent,
+        PromiseDeliveryEvent, PromiseTimeoutEvent, HttpChainCancelEvent, WsHandshakeTimeoutEvent, MqErrorEvent, MqConnectEvent, MqReconnectEvent,
+        MqDisconnectEvent, MqPublishCompletionEvent, MqMessageEvent, RedisClientConnectEvent, RedisClientDisconnectEvent, RedisClientErrorEvent,
+        RedisRequestCompletionEvent, RedisSubscriptionMessageEvent, RedisSubscriptionErrorEvent, NatsRequestCompletionEvent, NatsFlushCompletionEvent,
+        NatsPullCompletionEvent, NatsClientErrorEvent, NatsClientDisconnectEvent, NatsClientConnectEvent, NatsMessageEvent, NatsKvResultEvent,
+        NatsConsumeResultEvent, NatsObjectResultEvent, RtcChannelOpenEvent, RtcChannelMessageEvent, RtcChannelCloseEvent, RtcChannelErrorEvent,
+        RtcPeerLocalDescriptionEvent, RtcPeerLocalCandidateEvent, RtcPeerStateEvent, RtcPeerIceStateEvent, RtcPeerGatheringStateEvent,
+        RtcPeerDataChannelEvent, GenericEvent>;
 
     struct EventTargetBase
     {

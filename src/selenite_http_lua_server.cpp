@@ -234,6 +234,13 @@ namespace selenite
                             {
                                 entry.handshake_timeout_ms = handshake_ms;
                             }
+                            entry.compression = table_bool(L, 3, "compression", false);
+                            long compression_min = table_integer(L, 3, "compression_min_bytes", k_default_compression_min_bytes);
+                            if (compression_min < 0)
+                            {
+                                compression_min = k_default_compression_min_bytes;
+                            }
+                            entry.compression_min_bytes = compression_min;
                         }
                         std::vector<WsRouteEntry> replaced;
                         {
@@ -429,6 +436,8 @@ namespace selenite
                         flow->children = state->children;
                         flow->send_queue_capacity = state->tunables.send_queue_capacity;
                         flow->max_message = state->tunables.max_body_bytes;
+                        flow->compression = matched_route.compression;
+                        flow->compression_min_bytes = matched_route.compression_min_bytes;
                         if (!rt->add_event_target(flow))
                         {
                             exchange->send(503, {}, "server closed");
@@ -506,7 +515,8 @@ namespace selenite
                         return;
                     }
                     ws_accept_and_upgrade(
-                        L, rt, exchange, refs, state->tunables.send_queue_capacity, state->tunables.max_body_bytes, std::string(), state->children);
+                        L, rt, exchange, refs, state->tunables.send_queue_capacity, state->tunables.max_body_bytes, matched_route.compression,
+                        matched_route.compression_min_bytes, std::string(), state->children);
                     return;
                 }
             }

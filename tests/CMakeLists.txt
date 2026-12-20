@@ -961,6 +961,18 @@ if(SELENITE_TEST_LUA)
             --module $<TARGET_FILE:selenite_vjit>
             --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_ws_tls.lua"
     )
+    add_test(NAME e2e_ws_compression
+        COMMAND selenite_e2e_host
+            --lua "${SELENITE_TEST_LUA}"
+            --module $<TARGET_FILE:selenite_vjit>
+            --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_ws_compression.lua"
+    )
+    add_test(NAME e2e_ws_reconnect
+        COMMAND selenite_e2e_host
+            --lua "${SELENITE_TEST_LUA}"
+            --module $<TARGET_FILE:selenite_vjit>
+            --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_ws_reconnect.lua"
+    )
     add_test(NAME e2e_rpc_tls
         COMMAND selenite_e2e_host
             --lua "${SELENITE_TEST_LUA}"
@@ -1170,6 +1182,8 @@ else()
     )
     add_test(NAME e2e_ws_protocol COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_ws_protocol.lua")
     add_test(NAME e2e_ws_tls COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_ws_tls.lua")
+    add_test(NAME e2e_ws_compression COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_ws_compression.lua")
+    add_test(NAME e2e_ws_reconnect COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_ws_reconnect.lua")
     add_test(NAME e2e_rpc_tls COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_rpc_tls.lua")
     if(SELENITE_ENABLE_TLS AND SELENITE_ENABLE_HTTP2)
         add_test(NAME e2e_http2 COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http2.lua")
@@ -1235,6 +1249,8 @@ endif()
         "rpc_async|e2e_rpc_async.lua|none"
         "ws|e2e_ws.lua|none"
         "ws_protocol|e2e_ws_protocol.lua|none"
+        "ws_compression|e2e_ws_compression.lua|none"
+        "ws_reconnect|e2e_ws_reconnect.lua|none"
         "await|e2e_await.lua|none"
         "stream|e2e_stream.lua|--stream-server"
         "late_events|e2e_late_events.lua|none"

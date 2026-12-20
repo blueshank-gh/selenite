@@ -35,6 +35,8 @@ namespace selenite
         constexpr long k_default_timeout_ms = 30000;
         constexpr long k_handler_wait_ms = 30000;
         constexpr long k_default_ws_handshake_ms = 5000;
+        constexpr long k_default_ws_heartbeat_timeout_ms = 10000;
+        constexpr long k_default_ws_reconnect_delay_ms = 250;
         constexpr long k_default_body_bytes = 8 * 1024 * 1024;
         constexpr long k_default_compression_min_bytes = 256;
         constexpr long k_default_response_bytes = 8 * 1024 * 1024;
@@ -109,6 +111,8 @@ namespace selenite
             int on_message_ref = LUA_NOREF;
             int on_close_ref = LUA_NOREF;
             int on_error_ref = LUA_NOREF;
+            bool compression = false;
+            long compression_min_bytes = k_default_compression_min_bytes;
         };
 
         struct WsHandlerRefs
@@ -217,12 +221,17 @@ namespace selenite
             std::shared_ptr<WsClient> connector;
             bool is_server = false;
             std::string protocol;
+            std::string compression_extension;
+            WsCompressionConfig compression_config;
+            std::size_t compression_min_bytes = k_default_compression_min_bytes;
             std::size_t outbound_capacity = k_default_ws_send_queue;
             std::size_t max_message = 0;
             int on_open_ref = LUA_NOREF;
             int on_message_ref = LUA_NOREF;
             int on_close_ref = LUA_NOREF;
             int on_error_ref = LUA_NOREF;
+            int on_disconnect_ref = LUA_NOREF;
+            int on_reconnect_ref = LUA_NOREF;
             std::atomic<bool> refs_released{ false };
 
             void stop_transport() override
@@ -257,6 +266,8 @@ namespace selenite
                 unref_ref(L, on_message_ref);
                 unref_ref(L, on_close_ref);
                 unref_ref(L, on_error_ref);
+                unref_ref(L, on_disconnect_ref);
+                unref_ref(L, on_reconnect_ref);
             }
 
             bool dispatch_event(Runtime& runtime, const std::shared_ptr<AuxHandle>& self, EventPayload& payload, lua_State* L) override;
@@ -277,8 +288,8 @@ namespace selenite
 
         bool ws_accept_and_upgrade(
             lua_State* L, const std::shared_ptr<Runtime>& rt, const std::shared_ptr<HttpExchange>& exchange, const WsHandlerRefs& refs,
-            std::size_t send_queue_capacity, std::size_t max_message, const std::string& supported_subprotocols,
-            const std::shared_ptr<WsChildList>& children);
+            std::size_t send_queue_capacity, std::size_t max_message, bool compression, long compression_min_bytes,
+            const std::string& supported_subprotocols, const std::shared_ptr<WsChildList>& children);
 
         struct HandshakeFlow : std::enable_shared_from_this<HandshakeFlow>, EventTargetBase
         {
@@ -288,6 +299,8 @@ namespace selenite
             WsHandlerRefs handlers;
             std::size_t send_queue_capacity = k_default_ws_send_queue;
             std::size_t max_message = 0;
+            bool compression = false;
+            long compression_min_bytes = k_default_compression_min_bytes;
             std::shared_ptr<WsChildList> children;
             std::mutex mutex;
             bool done = false;
@@ -383,7 +396,8 @@ namespace selenite
                 }
                 if (auto locked = rt.lock())
                 {
-                    ws_accept_and_upgrade(L, locked, exchange, handlers, send_queue_capacity, max_message, std::string(), children);
+                    ws_accept_and_upgrade(
+                        L, locked, exchange, handlers, send_queue_capacity, max_message, compression, compression_min_bytes, std::string(), children);
                 }
             }
 

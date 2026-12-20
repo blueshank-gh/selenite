@@ -21,6 +21,8 @@ namespace selenite
             std::string subprotocols;
             long max_body_bytes = k_default_body_bytes;
             std::size_t send_queue_capacity = k_default_ws_send_queue;
+            bool compression = false;
+            long compression_min_bytes = k_default_compression_min_bytes;
             std::shared_ptr<WsChildList> children;
 
             void stop_transport() override
@@ -195,6 +197,23 @@ namespace selenite
                 });
                 return true;
             }
+            if (std::holds_alternative<WebSocketDisconnectEvent>(payload))
+            {
+                {
+                    std::lock_guard<std::mutex> lock(socket->mutex);
+                    if (socket->connection && !socket->connection->is_open())
+                    {
+                        socket->connection.reset();
+                    }
+                }
+                invoke_aux_self(L, socket, socket->on_disconnect_ref, nullptr);
+                return true;
+            }
+            if (std::holds_alternative<WebSocketReconnectEvent>(payload))
+            {
+                invoke_aux_self(L, socket, socket->on_reconnect_ref, nullptr);
+                return true;
+            }
             if (std::holds_alternative<WebSocketCloseEvent>(payload))
             {
                 {
@@ -281,12 +300,43 @@ namespace selenite
                 event.target = make_event_target(*socket);
                 rt->post_event(make_stabilized_event(std::move(event)));
             };
+            callbacks.on_disconnect = [weak_socket]() {
+                auto socket = weak_socket.lock();
+                if (!socket)
+                {
+                    return;
+                }
+                auto rt = socket->runtime.lock();
+                if (!rt || socket->closed.load())
+                {
+                    return;
+                }
+                WebSocketDisconnectEvent event;
+                event.target = make_event_target(*socket);
+                rt->post_event(make_stabilized_event(std::move(event)));
+            };
+            callbacks.on_reconnect = [weak_socket]() {
+                auto socket = weak_socket.lock();
+                if (!socket)
+                {
+                    return;
+                }
+                auto rt = socket->runtime.lock();
+                if (!rt || socket->closed.load())
+                {
+                    return;
+                }
+                WebSocketReconnectEvent event;
+                event.target = make_event_target(*socket);
+                rt->post_event(make_stabilized_event(std::move(event)));
+            };
             return callbacks;
         }
 
         std::shared_ptr<WsSocketState> make_server_ws_socket(
             lua_State* L, const std::shared_ptr<Runtime>& rt, const WsHandlerRefs& refs, std::size_t send_queue_capacity, std::size_t max_message,
-            const std::string& protocol, const std::shared_ptr<WsChildList>& children)
+            const std::string& protocol, const WsCompressionConfig& compression_config, long compression_min_bytes,
+            const std::shared_ptr<WsChildList>& children)
         {
             auto socket = std::make_shared<WsSocketState>();
             socket->id = rt->next_id.fetch_add(1);
@@ -295,6 +345,9 @@ namespace selenite
             socket->outbound_capacity = send_queue_capacity;
             socket->max_message = max_message;
             socket->protocol = protocol;
+            socket->compression_config = compression_config;
+            socket->compression_min_bytes = compression_min_bytes > 0 ? static_cast<std::size_t>(compression_min_bytes) : 0;
+            socket->compression_extension = compression_config.active ? "permessage-deflate" : std::string();
             socket->on_open_ref = copy_lua_handler(L, refs.on_open_ref);
             socket->on_message_ref = copy_lua_handler(L, refs.on_message_ref);
             socket->on_close_ref = copy_lua_handler(L, refs.on_close_ref);
@@ -312,7 +365,12 @@ namespace selenite
             const std::string& protocol, std::string initial_data)
         {
             WsCallbacks callbacks = make_ws_callbacks(socket);
-            auto connection = std::make_shared<WsConnection>(stream, false, socket->max_message, socket->outbound_capacity, std::move(callbacks));
+            WsConnectionOptions options;
+            options.max_message = socket->max_message;
+            options.send_queue_capacity = socket->outbound_capacity;
+            options.compression = socket->compression_config;
+            options.compression_min_bytes = socket->compression_min_bytes;
+            auto connection = std::make_shared<WsConnection>(stream, false, std::move(options), std::move(callbacks));
             {
                 std::lock_guard<std::mutex> lock(socket->mutex);
                 socket->protocol = protocol;
@@ -401,11 +459,15 @@ namespace selenite
 
         bool upgrade_exchange_to_ws(
             lua_State* L, const std::shared_ptr<Runtime>& rt, const std::shared_ptr<HttpExchange>& exchange,
-            const std::shared_ptr<WsSocketState>& socket, const std::string& protocol)
+            const std::shared_ptr<WsSocketState>& socket, const std::string& protocol, const std::string& extension_response)
         {
             std::string accept = ws_accept_key(trim_ows(exchange->request().header("sec-websocket-key")));
             HttpHeaderList headers;
             headers.emplace_back("Sec-WebSocket-Accept", accept);
+            if (!extension_response.empty())
+            {
+                headers.emplace_back("Sec-WebSocket-Extensions", extension_response);
+            }
             bool started = exchange->upgrade_websocket(
                 protocol, headers, [rt, socket, protocol](std::shared_ptr<SocketStream> stream, std::string initial_data) {
                     start_server_ws_connection(rt, socket, stream, protocol, std::move(initial_data));
@@ -422,8 +484,8 @@ namespace selenite
 
         bool ws_accept_and_upgrade(
             lua_State* L, const std::shared_ptr<Runtime>& rt, const std::shared_ptr<HttpExchange>& exchange, const WsHandlerRefs& refs,
-            std::size_t send_queue_capacity, std::size_t max_message, const std::string& supported_subprotocols,
-            const std::shared_ptr<WsChildList>& children)
+            std::size_t send_queue_capacity, std::size_t max_message, bool compression, long compression_min_bytes,
+            const std::string& supported_subprotocols, const std::shared_ptr<WsChildList>& children)
         {
             int reject_status = 400;
             std::string reject_body;
@@ -433,8 +495,19 @@ namespace selenite
                 return true;
             }
             std::string selected = select_subprotocol(supported_subprotocols, exchange->request().header("sec-websocket-protocol"));
-            auto socket = make_server_ws_socket(L, rt, refs, send_queue_capacity, max_message, selected, children);
-            return upgrade_exchange_to_ws(L, rt, exchange, socket, selected);
+            WsCompressionConfig compression_config;
+            std::string extension_response;
+            if (compression && ws_compression_available())
+            {
+                if (!ws_select_compression(exchange->request().header("sec-websocket-extensions"), compression_config, extension_response))
+                {
+                    compression_config = WsCompressionConfig{};
+                    extension_response.clear();
+                }
+            }
+            auto socket = make_server_ws_socket(
+                L, rt, refs, send_queue_capacity, max_message, selected, compression_config, compression_min_bytes, children);
+            return upgrade_exchange_to_ws(L, rt, exchange, socket, selected, extension_response);
         }
 
     } // namespace net_detail
@@ -566,7 +639,8 @@ namespace selenite
             refs.on_error_ref = state->on_error_ref;
             ws_accept_and_upgrade(
                 L, rt, event->exchange, refs, state->send_queue_capacity,
-                state->max_body_bytes > 0 ? static_cast<std::size_t>(state->max_body_bytes) : 0, state->subprotocols, state->children);
+                state->max_body_bytes > 0 ? static_cast<std::size_t>(state->max_body_bytes) : 0, state->compression, state->compression_min_bytes,
+                state->subprotocols, state->children);
             return true;
         }
 
@@ -704,6 +778,25 @@ namespace selenite
             return 1;
         }
 
+        int ws_socket_compression(lua_State* L)
+        {
+            auto state = static_cast<StateBox<WsSocketState>*>(luaL_checkudata(L, 1, "selenite.ws.socket"))->state;
+            std::string compression;
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                if (state->connection)
+                {
+                    compression = state->connection->compression();
+                }
+                else
+                {
+                    compression = state->compression_extension;
+                }
+            }
+            push_string(L, compression);
+            return 1;
+        }
+
         int ws_socket_set_handler(lua_State* L, int WsSocketState::* slot)
         {
             auto state = static_cast<StateBox<WsSocketState>*>(luaL_checkudata(L, 1, "selenite.ws.socket"))->state;
@@ -742,6 +835,14 @@ namespace selenite
                 {
                     fn = [](lua_State* L) { return ws_socket_set_handler(L, &WsSocketState::on_error_ref); };
                 }
+                else if (std::strcmp(key, "on_disconnect") == 0)
+                {
+                    fn = [](lua_State* L) { return ws_socket_set_handler(L, &WsSocketState::on_disconnect_ref); };
+                }
+                else if (std::strcmp(key, "on_reconnect") == 0)
+                {
+                    fn = [](lua_State* L) { return ws_socket_set_handler(L, &WsSocketState::on_reconnect_ref); };
+                }
                 else if (std::strcmp(key, "send") == 0)
                 {
                     fn = &ws_socket_send;
@@ -765,6 +866,10 @@ namespace selenite
                 else if (std::strcmp(key, "protocol") == 0)
                 {
                     fn = &ws_socket_protocol;
+                }
+                else if (std::strcmp(key, "compression") == 0)
+                {
+                    fn = &ws_socket_compression;
                 }
                 else if (std::strcmp(key, "id") == 0)
                 {
@@ -971,6 +1076,8 @@ namespace selenite
             state->on_message_ref = take_handler(L, options_index, "on_message");
             state->on_close_ref = take_handler(L, options_index, "on_close");
             state->on_error_ref = take_handler(L, options_index, "on_error");
+            state->on_disconnect_ref = take_handler(L, options_index, "on_disconnect");
+            state->on_reconnect_ref = take_handler(L, options_index, "on_reconnect");
             read_nested_headers(L, options_index, client_options.headers);
             client_options.subprotocols = read_subprotocol_list(L, options_index, "subprotocols");
             client_options.timeout_ms = table_integer(L, options_index, "timeout_ms", k_default_timeout_ms);
@@ -984,6 +1091,24 @@ namespace selenite
             }
             client_options.send_queue_capacity = static_cast<std::size_t>(send_queue);
             state->outbound_capacity = client_options.send_queue_capacity;
+            client_options.compression = table_bool(L, options_index, "compression", false);
+            long compression_min = table_integer(L, options_index, "compression_min_bytes", k_default_compression_min_bytes);
+            if (compression_min < 0)
+            {
+                compression_min = k_default_compression_min_bytes;
+            }
+            client_options.compression_min_bytes = static_cast<std::size_t>(compression_min);
+            long heartbeat_interval = table_integer(L, options_index, "heartbeat_interval_ms", 0);
+            client_options.heartbeat_interval_ms = heartbeat_interval > 0 ? heartbeat_interval : 0;
+            long heartbeat_timeout = table_integer(L, options_index, "heartbeat_timeout_ms", k_default_ws_heartbeat_timeout_ms);
+            client_options.heartbeat_timeout_ms = heartbeat_timeout > 0 ? heartbeat_timeout : k_default_ws_heartbeat_timeout_ms;
+            client_options.reconnect = table_bool(L, options_index, "reconnect", false);
+            long reconnect_delay = table_integer(L, options_index, "reconnect_delay_ms", k_default_ws_reconnect_delay_ms);
+            client_options.reconnect_delay_ms = reconnect_delay > 0 ? reconnect_delay : 1;
+            long max_reconnect = table_integer(L, options_index, "max_reconnect_attempts", 0);
+            client_options.max_reconnect_attempts = max_reconnect > 0 ? max_reconnect : 0;
+            long reconnect_jitter = table_integer(L, options_index, "reconnect_jitter_ms", 0);
+            client_options.reconnect_jitter_ms = reconnect_jitter > 0 ? reconnect_jitter : 0;
             table_string(L, options_index, "server_name", client_options.server_name);
             table_string(L, options_index, "ca_pem", client_options.ca_pem);
             table_string(L, options_index, "cert_pem", client_options.cert_pem);
@@ -1007,6 +1132,11 @@ namespace selenite
                 [weak_state](std::shared_ptr<WsConnection> connection) {
                     if (auto locked = weak_state.lock())
                     {
+                        if (locked->closed.load())
+                        {
+                            connection->close();
+                            return;
+                        }
                         std::lock_guard<std::mutex> lock(locked->mutex);
                         locked->connection = std::move(connection);
                     }
@@ -1127,6 +1257,13 @@ namespace selenite
             send_queue = static_cast<long>(k_default_ws_send_queue);
         }
         state->send_queue_capacity = static_cast<std::size_t>(send_queue);
+        state->compression = table_bool(L, options_index, "compression", false);
+        long compression_min = table_integer(L, options_index, "compression_min_bytes", k_default_compression_min_bytes);
+        if (compression_min < 0)
+        {
+            compression_min = k_default_compression_min_bytes;
+        }
+        state->compression_min_bytes = compression_min;
         read_string_list(L, options_index, "subprotocols", state->subprotocols);
 
         bool tls = table_bool(L, options_index, "tls", false);
