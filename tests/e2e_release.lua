@@ -37,25 +37,29 @@ end
 assert(selenite.runtime().handles == baseline, "http await leaked handles: " .. selenite.runtime().handles .. " baseline " .. baseline)
 
 local completed = 0
+local callback_requests = {}
 for i = 1, 8 do
-    selenite.http.get(base .. "/ok", function(response, err)
+    callback_requests[i] = selenite.http.get(base .. "/ok", function(response, err)
         if response ~= nil and response.body == "ok" then
             completed = completed + 1
         end
     end)
 end
 assert(pump_until(function() return completed == 8 end, 5.0), "http callbacks did not complete")
+callback_requests = nil
 assert(selenite.runtime().handles == baseline, "http callback leaked handles: " .. selenite.runtime().handles .. " baseline " .. baseline)
 
 local streams_done = 0
+local stream_requests = {}
 for i = 1, 4 do
-    selenite.http.stream(base .. "/ok", function(update)
+    stream_requests[i] = selenite.http.stream(base .. "/ok", function(update)
         if update.done then
             streams_done = streams_done + 1
         end
     end)
 end
 assert(pump_until(function() return streams_done == 4 end, 5.0), "http streams did not finish")
+stream_requests = nil
 assert(selenite.runtime().handles == baseline, "http stream leaked handles: " .. selenite.runtime().handles .. " baseline " .. baseline)
 
 for i = 1, 8 do

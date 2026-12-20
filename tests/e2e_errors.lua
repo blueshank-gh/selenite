@@ -4,9 +4,10 @@ server:get("/ok", function(req, res)
 end)
 local base = "http://127.0.0.1:" .. tostring(server:port())
 
-selenite.http.get(base .. "/ok", function(response)
+local boom_one_request = selenite.http.get(base .. "/ok", function(response)
     error("boom-one")
 end)
+assert(boom_one_request ~= nil, "first request returned nil")
 
 local captured = nil
 local deadline = selenite.util.now() + 5.0
@@ -23,9 +24,10 @@ assert(captured ~= nil, "callback error was not returned")
 assert(captured.source == "callback", "unexpected source: " .. tostring(captured.source))
 assert(captured.message:find("boom%-one") ~= nil, "unexpected message: " .. tostring(captured.message))
 
-selenite.http.get(base .. "/ok", function(response)
+local boom_two_request = selenite.http.get(base .. "/ok", function(response)
     error("boom-two")
 end)
+assert(boom_two_request ~= nil, "second request returned nil")
 
 local handled = nil
 assert(selenite.runtime.on_error(function(err)

@@ -757,7 +757,6 @@ namespace selenite
             const std::string& consumer, std::size_t batch, long timeout_ms, long expires_ms, bool no_wait)
         {
             auto pull = std::make_shared<NatsPull>();
-            pull->gc_cleanup = false;
             pull->runtime = rt;
             pull->client = client;
             if (!client || !rt)
