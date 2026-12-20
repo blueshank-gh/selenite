@@ -6,6 +6,7 @@
 #include "selenite_rpc.hpp"
 #include "selenite_mq.hpp"
 #include "selenite_nats.hpp"
+#include "selenite_redis.hpp"
 #include "selenite_rtc.hpp"
 #include "selenite_util.hpp"
 #if SELENITE_ENABLE_SODIUM
@@ -55,6 +56,7 @@ namespace selenite
         rpc_setup_metatables(L);
         mq_setup_metatables(L);
         nats_setup_metatables(L);
+        redis_setup_metatables(L);
         rtc_setup_metatables(L);
 
         lua_createtable(L, 0, 8);
@@ -133,6 +135,10 @@ namespace selenite
         set_function(L, "kv", &nats_kv);
         set_function(L, "object_store", &nats_object_store);
         lua_setfield(L, -2, "nats");
+
+        lua_createtable(L, 0, 1);
+        set_function(L, "connect", &redis_connect);
+        lua_setfield(L, -2, "redis");
 
         lua_createtable(L, 0, 1);
         set_function(L, "peer", &rtc_peer);

@@ -42,9 +42,9 @@ local FEATURE_CARDS = {
 	},
 	{
 		icon = "rpc",
-		title = "RPC and messaging",
-		text = "JSON-RPC 2.0 over HTTP, an MQTT 3.1.1 client, and NATS core with JetStream, KV, and object store subsets.",
-		links = { { label = "RPC", href = "/docs/RPC" }, { label = "MQ", href = "/docs/MQ" }, { label = "NATS", href = "/docs/NATS" } },
+		title = "RPC, messaging, and Redis",
+		text = "JSON-RPC 2.0 over HTTP, an MQTT 3.1.1 client, NATS core with JetStream, KV, and object store subsets, and a RESP2 and RESP3 client for Redis and Valkey.",
+		links = { { label = "RPC", href = "/docs/RPC" }, { label = "MQ", href = "/docs/MQ" }, { label = "NATS", href = "/docs/NATS" }, { label = "Redis", href = "/docs/Redis" } },
 	},
 	{
 		icon = "rtc",
@@ -431,9 +431,8 @@ function Views.Landing(site, stats, render_ms, updater)
 	local version = version_display(site)
 	local runtime = tostring(site.runtime_name or _VERSION)
 	local render_label = type(render_ms) == "string" and render_ms or string.format("%.2f ms", render_ms or 0)
-	local chat_stats = type(stats.chat) == "table" and stats.chat or {}
 	local out = {
-		head(site, "Selenite - Networking for Lua, with a C++ core", "Selenite is a Lua-agnostic communication library. Async HTTP, WebSocket, raw sockets, RPC, messaging, WebRTC, and crypto helpers with a C++ network core."),
+		head(site, "Selenite - Networking for Lua, with a C++ core", "Selenite is a Lua-agnostic communication library. Async HTTP, WebSocket, raw sockets, RPC, MQTT, NATS, Redis and Valkey, WebRTC, and crypto helpers with a C++ network core."),
 		'<body class="landing-page">',
 		'<a class="skip-link" href="#main">Skip to content</a>',
 		topbar(site, "landing"),
@@ -441,7 +440,7 @@ function Views.Landing(site, stats, render_ms, updater)
 		'<section class="hero"><div class="container hero-grid">',
 		'<div class="hero-copy">',
 		'<h1>Networking for Lua,<span class="headline-gradient">with a C++ core.</span></h1>',
-		'<p class="lede">Selenite exposes application-level networking to Lua and keeps the network core in C++. HTTP, WebSocket, raw sockets, RPC, message queues, and WebRTC share one owner-thread runtime loop.</p>',
+		'<p class="lede">Selenite exposes application-level networking to Lua and keeps the network core in C++. HTTP, WebSocket, raw sockets, RPC, MQTT, NATS, Redis and Valkey, and WebRTC share one owner-thread runtime loop.</p>',
 		'<div class="hero-actions"><a class="button button-primary" href="/docs/Getting-Started">Get started', icon("arrow"), '</a><a class="button button-secondary" href="/docs/HTTP">Explore the API</a></div>',
 		'<div class="hero-badges"><span class="badge">Lua 5.1 to 5.5</span><span class="badge">LuaJIT 2.1</span><span class="badge">Luau</span><span class="badge">Windows and Linux</span><span class="badge">C++20 core</span></div>',
 		"</div>",
@@ -470,8 +469,6 @@ function Views.Landing(site, stats, render_ms, updater)
 		'<div class="live-card"><span>Selenite version</span><strong>', site.escape(version), "</strong></div>",
 		'<div class="live-card"><span>Lua runtime</span><strong>', site.escape(runtime), "</strong></div>",
 		'<div class="live-card"><span>Indexed pages</span><strong>', tostring(summary.pages), "</strong></div>",
-		'<div class="live-card"><span>Chat clients</span><strong>', tostring(chat_stats.clients or 0), "</strong></div>",
-		'<div class="live-card"><span>Chat messages</span><strong>', tostring(chat_stats.messages or 0), "</strong></div>",
 		"</div>",
 		render_status_panel(site, updater),
 		'<div class="proof-links"><a class="inline-link" href="/api/stats">Inspect the live JSON stats', icon("arrow"), '</a><a class="inline-link" href="/api/status">Read the deployment status', icon("arrow"), "</a></div>",

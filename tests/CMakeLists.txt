@@ -841,6 +841,13 @@ if(SELENITE_TEST_LUA)
             --module $<TARGET_FILE:selenite_vjit>
             --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_nats_auth.lua"
     )
+    add_test(NAME e2e_redis
+        COMMAND selenite_e2e_host
+            --lua "${SELENITE_TEST_LUA}"
+            --module $<TARGET_FILE:selenite_vjit>
+            --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_redis.lua"
+    )
+    set_tests_properties(e2e_redis PROPERTIES TIMEOUT 120)
     add_test(NAME e2e_buffer
         COMMAND selenite_e2e_host
             --lua "${SELENITE_TEST_LUA}"
@@ -1133,6 +1140,8 @@ else()
     add_test(NAME e2e_nats_js COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_nats_js.lua")
     add_test(NAME e2e_nats_reconnect COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_nats_reconnect.lua")
     add_test(NAME e2e_nats_auth COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_nats_auth.lua")
+    add_test(NAME e2e_redis COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_redis.lua")
+    set_tests_properties(e2e_redis PROPERTIES TIMEOUT 120)
     add_test(NAME e2e_buffer COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_buffer.lua")
     add_test(NAME e2e_codecs COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_codecs.lua")
     add_test(NAME e2e_util COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_util.lua")
@@ -1378,6 +1387,7 @@ endif()
         selenite_add_luau_e2e(nats_js e2e_nats_js.lua)
         selenite_add_luau_e2e(nats_reconnect e2e_nats_reconnect.lua)
         selenite_add_luau_e2e(nats_auth e2e_nats_auth.lua)
+        selenite_add_luau_e2e(redis e2e_redis.lua)
         selenite_add_luau_e2e(raw_sharded e2e_raw_sharded.lua)
         selenite_add_luau_e2e(ws_tls e2e_ws_tls.lua)
         selenite_add_luau_e2e(rpc_tls e2e_rpc_tls.lua)
@@ -1394,7 +1404,7 @@ endif()
         set_tests_properties(e2e_luau_raw_stress PROPERTIES TIMEOUT 120)
         set_tests_properties(e2e_luau_runtime_io e2e_luau_endpoint_cache PROPERTIES TIMEOUT 60)
         set_tests_properties(e2e_luau_shutdown e2e_luau_shutdown_gmod e2e_luau_raw_shutdown e2e_luau_raw_shutdown_gmod PROPERTIES TIMEOUT 30)
-        set_tests_properties(e2e_luau_mq e2e_luau_mq_reconnect e2e_luau_nats e2e_luau_nats_js e2e_luau_nats_reconnect e2e_luau_nats_auth PROPERTIES TIMEOUT 120)
+        set_tests_properties(e2e_luau_mq e2e_luau_mq_reconnect e2e_luau_nats e2e_luau_nats_js e2e_luau_nats_reconnect e2e_luau_nats_auth e2e_luau_redis PROPERTIES TIMEOUT 120)
 
         foreach(_workers 1 2 4)
             selenite_add_luau_e2e(sharded_shutdown_w${_workers} e2e_sharded_shutdown.lua)
