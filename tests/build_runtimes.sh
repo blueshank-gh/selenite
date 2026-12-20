@@ -21,8 +21,8 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-root="$(cd "$(dirname "$root")" 2>/dev/null || pwd)/$(basename "$root")"
 mkdir -p "$root"
+root="$(cd "$root" && pwd)"
 
 temp_base="${RUNNER_TEMP:-$(mktemp -d)}"
 work="$temp_base/selenite-runtimes-$arch"
@@ -101,6 +101,7 @@ project(luau_combined LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+file(TO_CMAKE_PATH "${LUAU_SOURCE}" LUAU_SOURCE)
 file(GLOB VM_SOURCES "${LUAU_SOURCE}/VM/src/*.cpp")
 file(GLOB COMPILER_SOURCES "${LUAU_SOURCE}/Compiler/src/*.cpp")
 file(GLOB AST_SOURCES "${LUAU_SOURCE}/Ast/src/*.cpp")
