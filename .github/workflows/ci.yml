@@ -102,7 +102,7 @@ jobs:
               while IFS= read -r file; do
                 [ -n "$file" ] || continue
                 case "$file" in
-                  src/*|tests/*|third_party/*|tools/*|CMakeLists.txt|CMakePresets.json|.gitmodules|entry_point.cpp|.github/workflows/*)
+                  src/*|tests/*|third_party/*|tools/*|cmake/*|CMakeLists.txt|CMakePresets.json|.gitmodules|entry_point.cpp|.github/workflows/*)
                     code=true
                     ;;
                 esac
@@ -457,8 +457,8 @@ jobs:
     name: linux-${{ matrix.arch }}-${{ matrix.variant }}
     needs: [changes, format, plan]
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
     env:
       LUAJIT_COMMIT: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -468,8 +468,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, x86]
+        arch: [x64, x86, arm64]
         variant: ${{ fromJSON(needs.plan.outputs.variants) }}
+        exclude:
+          - arch: arm64
+            variant: no-tls
+          - arch: arm64
+            variant: no-sodium
+          - arch: arm64
+            variant: no-rtc
+          - arch: arm64
+            variant: minimal
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -513,6 +522,10 @@ jobs:
           else
             sudo apt-get update
             packages="luajit libluajit-5.1-dev ccache autoconf autoconf-archive automake libtool"
+            if [ "${{ matrix.arch }}" = "arm64" ]; then
+              packages="$packages cmake ninja-build"
+              export VCPKG_FORCE_SYSTEM_BINARIES=1
+            fi
             if [ "$SELENITE_TLS" = "ON" ]; then
               packages="$packages libssl-dev"
             fi
@@ -527,7 +540,11 @@ jobs:
           cache="$GITHUB_WORKSPACE/.vcpkg-cache"
           mkdir -p "$cache"
           export VCPKG_BINARY_SOURCES="clear;files,$cache,readwrite"
-          triplet="$([ "${{ matrix.arch }}" = "x86" ] && echo x86-linux || echo x64-linux)"
+          case "${{ matrix.arch }}" in
+            x86) triplet=x86-linux ;;
+            arm64) triplet=arm64-linux ;;
+            *) triplet=x64-linux ;;
+          esac
           ports=("curl[core,http2]" "brotli" "zstd")
           if [ "$SELENITE_SODIUM" = "ON" ]; then
             ports+=("libsodium")
@@ -626,7 +643,11 @@ jobs:
       - name: Verify static dependencies
         shell: bash
         run: |
-          bits=$([ "${{ matrix.arch }}" = "x86" ] && echo linux86 || echo linux64)
+          case "${{ matrix.arch }}" in
+            x86) bits=linux86 ;;
+            arm64) bits=linuxarm64 ;;
+            *) bits=linux64 ;;
+          esac
           module="build/linux-${{ matrix.arch }}/bin/Release/selenite_vjit_${bits}.so"
           if readelf -d "$module" | grep -E 'NEEDED.*(libcurl|libnghttp2|libsodium|libssl|libcrypto|libdatachannel|libjuice|libusrsctp|libbrotli|libzstd|libstdc\+\+|libgcc_s)'; then
             echo "unexpected shared dependency in $module" >&2
@@ -641,7 +662,11 @@ jobs:
       - name: Verify outputs
         shell: bash
         run: |
-          bits=$([ "${{ matrix.arch }}" = "x86" ] && echo linux86 || echo linux64)
+          case "${{ matrix.arch }}" in
+            x86) bits=linux86 ;;
+            arm64) bits=linuxarm64 ;;
+            *) bits=linux64 ;;
+          esac
           missing=0
           for target in v51 v52 v53 v54 v55 vjit vluau; do
             name="selenite_${target}_${bits}.so"
@@ -664,6 +689,198 @@ jobs:
             build/linux-${{ matrix.arch }}/CTestTestfile.cmake
             build/linux-${{ matrix.arch }}/tests/CTestTestfile.cmake
             build/linux-${{ matrix.arch }}/tools/bench/CTestTestfile.cmake
+            test-runtimes
+          if-no-files-found: error
+          retention-days: 14
+
+  linux-arm:
+    name: linux-arm
+    needs: [changes, format]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      LUAJIT_COMMIT: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Restore vcpkg cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-${{ runner.os }}-arm-baseline-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-arm-baseline-
+            vcpkg-${{ runner.os }}-arm-
+
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-arm-baseline-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', 'cmake/toolchains/linux-arm.cmake') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-arm-baseline-
+            ccache-${{ runner.os }}-arm-
+
+      - name: Restore test runtimes cache
+        id: runtimes-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: test-runtimes
+          key: runtimes-${{ runner.os }}-arm-${{ hashFiles('tests/build_runtimes.sh') }}
+
+      - name: Install dependencies
+        run: |
+          host_arch=$(dpkg --print-architecture)
+          for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+            [ -f "$file" ] || continue
+            if ! grep -q 'arch=' "$file"; then
+              sudo sed -i "s|^deb |deb [arch=${host_arch}] |" "$file"
+            fi
+          done
+          for file in /etc/apt/sources.list.d/*.sources; do
+            [ -f "$file" ] || continue
+            if ! grep -q '^Architectures:' "$file"; then
+              sudo sed -i "/^Types:/a Architectures: ${host_arch}" "$file"
+            fi
+          done
+          printf 'deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports noble main restricted universe multiverse\ndeb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports noble-updates main restricted universe multiverse\ndeb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports noble-security main restricted universe multiverse\n' | sudo tee /etc/apt/sources.list.d/armhf-ports.list >/dev/null
+          sudo dpkg --add-architecture armhf
+          sudo apt-get update
+          sudo apt-get -o Dpkg::Options::="--force-overwrite" install -y --no-install-recommends \
+            cmake ninja-build ccache pkg-config autoconf autoconf-archive automake libtool \
+            gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
+            libc6:armhf libstdc++6:armhf
+          export VCPKG_FORCE_SYSTEM_BINARIES=1
+          vcpkg_root="${VCPKG_INSTALLATION_ROOT:-}"
+          if [ -z "$vcpkg_root" ] || [ ! -x "$vcpkg_root/vcpkg" ]; then
+            vcpkg_root="$RUNNER_TEMP/vcpkg"
+            git clone --depth 1 https://github.com/microsoft/vcpkg "$vcpkg_root"
+            "$vcpkg_root/bootstrap-vcpkg.sh" -disableMetrics
+          fi
+          cache="$GITHUB_WORKSPACE/.vcpkg-cache"
+          mkdir -p "$cache"
+          export VCPKG_BINARY_SOURCES="clear;files,$cache,readwrite"
+          "$vcpkg_root/vcpkg" install "curl[core,http2]" brotli zstd libsodium libdatachannel --triplet arm-linux --clean-after-build
+          prefix="$vcpkg_root/installed/arm-linux"
+          echo "SELENITE_CURL_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "SELENITE_OPENSSL_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "SELENITE_NGHTTP2_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "SELENITE_ZLIB_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "SELENITE_BROTLI_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "SELENITE_ZSTD_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "SELENITE_SODIUM_ROOT=$prefix" >> "$GITHUB_ENV"
+          echo "SELENITE_RTC_ROOT=$prefix" >> "$GITHUB_ENV"
+
+      - name: Save vcpkg cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.vcpkg-cache
+          key: vcpkg-${{ runner.os }}-arm-baseline-${{ hashFiles('.github/workflows/ci.yml') }}
+
+      - name: Build test runtimes
+        if: steps.runtimes-cache.outputs.cache-hit != 'true'
+        env:
+          CC: arm-linux-gnueabihf-gcc
+          CXX: arm-linux-gnueabihf-g++
+          HOST_CC: arm-linux-gnueabihf-gcc
+          CROSS: arm-linux-gnueabihf-
+        run: |
+          bash tests/build_runtimes.sh --arch arm
+
+      - name: Save test runtimes cache
+        if: steps.runtimes-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: test-runtimes
+          key: runtimes-${{ runner.os }}-arm-${{ hashFiles('tests/build_runtimes.sh') }}
+
+      - name: Configure
+        shell: bash
+        run: |
+          flags=(
+            "-DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/toolchains/linux-arm.cmake"
+            "-DCMAKE_C_COMPILER_LAUNCHER=ccache"
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+            "-DSELENITE_ENABLE_TLS=ON"
+            "-DSELENITE_ENABLE_SODIUM=ON"
+            "-DSELENITE_ENABLE_RTC=ON"
+            "-DSELENITE_STATIC_DEPS=ON"
+            "-DSELENITE_CURL_ROOT=$SELENITE_CURL_ROOT"
+            "-DOPENSSL_ROOT_DIR=$SELENITE_OPENSSL_ROOT"
+            "-DSELENITE_NGHTTP2_ROOT=$SELENITE_NGHTTP2_ROOT"
+            "-DSELENITE_ZLIB_ROOT=$SELENITE_ZLIB_ROOT"
+            "-DSELENITE_BROTLI_ROOT=$SELENITE_BROTLI_ROOT"
+            "-DSELENITE_ZSTD_ROOT=$SELENITE_ZSTD_ROOT"
+            "-DSELENITE_SODIUM_ROOT=$SELENITE_SODIUM_ROOT"
+            "-DSELENITE_RTC_ROOT=$SELENITE_RTC_ROOT"
+            "-DSELENITE_REQUIRE_TLS=ON"
+            "-DSELENITE_REQUIRE_SODIUM=ON"
+            "-DSELENITE_REQUIRE_RTC=ON"
+            "-DSELENITE_REQUIRE_BROTLI=ON"
+            "-DSELENITE_REQUIRE_ZSTD=ON"
+          )
+          cmake --preset linux-arm "${flags[@]}"
+
+      - name: Build
+        run: |
+          cmake --build --preset linux-arm-release --parallel
+
+      - name: Save compiler cache
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-arm-baseline-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', 'cmake/toolchains/linux-arm.cmake') }}
+
+      - name: Verify static dependencies
+        shell: bash
+        run: |
+          module="build/linux-arm/bin/Release/selenite_vjit_linuxarm.so"
+          if readelf -d "$module" | grep -E 'NEEDED.*(libcurl|libnghttp2|libsodium|libssl|libcrypto|libdatachannel|libjuice|libusrsctp|libbrotli|libzstd|libstdc\+\+|libgcc_s)'; then
+            echo "unexpected shared dependency in $module" >&2
+            exit 1
+          fi
+
+      - name: Verify outputs
+        shell: bash
+        run: |
+          missing=0
+          for target in v51 v52 v53 v54 v55 vjit vluau; do
+            name="selenite_${target}_linuxarm.so"
+            if ! find "build/linux-arm/bin/Release" -type f -name "$name" -print -quit | grep -q .; then
+              echo "missing build output: $name" >&2
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Test
+        run: |
+          ctest --test-dir build/linux-arm --output-on-failure --parallel 1
+
+      - name: Upload baseline binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-arm-release
+          path: |
+            build/linux-arm/bin/Release
+            build/linux-arm/CTestTestfile.cmake
+            build/linux-arm/tests/CTestTestfile.cmake
+            build/linux-arm/tools/bench/CTestTestfile.cmake
             test-runtimes
           if-no-files-found: error
           retention-days: 14
@@ -713,12 +930,12 @@ jobs:
     name: test-linux-${{ matrix.arch }}-${{ matrix.lua }}
     needs: [changes, format, build-linux]
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, x86]
+        arch: [x64, x86, arm64]
         lua: ["5.1", "5.2", "5.3", "5.4", "5.5", "luajit", "luau"]
     steps:
       - name: Checkout
@@ -994,7 +1211,7 @@ jobs:
             -R '^(runtime_io_pool|runtime_event_layer|http_stream_lifecycle|h2_client_behaviors|alpn_negotiation|dyn_sol_symbol_resolution|e2e_(raw_sharded|raw_stress|http_sharded|http_compression|ws_sharded|rpc_sharded|sharded_stress|sharded_shutdown.*|raw_shutdown.*|shutdown_pending.*|late_events|stress|runtime_io|http2_sharded|shutdown.*))$'
 
   package:
-    needs: [changes, version, build-windows, build-linux, test-windows, test-linux]
+    needs: [changes, version, build-windows, build-linux, linux-arm, test-windows, test-linux]
     if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
     runs-on: windows-2022
     timeout-minutes: 20
@@ -1031,6 +1248,18 @@ jobs:
           name: linux-x86-release
           path: artifacts/linux/x86
 
+      - name: Download Linux arm64 binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: linux-arm64-release
+          path: artifacts/linux/arm64
+
+      - name: Download Linux arm binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: linux-arm-release
+          path: artifacts/linux/arm
+
       - name: Stage package
         shell: pwsh
         run: |
@@ -1064,6 +1293,8 @@ jobs:
             Place (Find-Output "selenite_${target}_win86.dll") "windows/x86/selenite_${target}_win86.dll"
             Place (Find-Output "selenite_${target}_linux64.so") "linux/x64/selenite_${target}_linux64.so"
             Place (Find-Output "selenite_${target}_linux86.so") "linux/x86/selenite_${target}_linux86.so"
+            Place (Find-Output "selenite_${target}_linuxarm64.so") "linux/arm64/selenite_${target}_linuxarm64.so"
+            Place (Find-Output "selenite_${target}_linuxarm.so") "linux/arm/selenite_${target}_linuxarm.so"
           }
 
           Copy-Item -LiteralPath "README.md" -Destination "$stage/README.md" -Force
@@ -1127,6 +1358,8 @@ jobs:
               $required += "$root/windows/x86/selenite_${target}_win86.dll"
               $required += "$root/linux/x64/selenite_${target}_linux64.so"
               $required += "$root/linux/x86/selenite_${target}_linux86.so"
+              $required += "$root/linux/arm64/selenite_${target}_linuxarm64.so"
+              $required += "$root/linux/arm/selenite_${target}_linuxarm.so"
             }
             foreach ($item in $required) {
               if (-not ($archive.Entries | Where-Object { $_.FullName -eq $item })) {

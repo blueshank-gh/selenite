@@ -57,7 +57,7 @@ body:
     id: platform
     attributes:
       label: Platform
-      description: OS and architecture (linux x64, windows x86, windows x64).
+      description: OS and architecture (linux x64, linux arm64, windows x86, windows x64).
     validations:
       required: true
   - type: input

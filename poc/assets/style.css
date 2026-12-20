@@ -10,6 +10,31 @@
 	color-scheme: light;
 	--bg: #f6f8fc;
 	--bg-glow: rgba(78, 124, 190, 0.16);
+	--mountain-far: #dfe9f7;
+	--mountain-far-low: #c8dcf4;
+	--mountain-lit-top: #d6e6fa;
+	--mountain-lit-mid: #b4cdea;
+	--mountain-lit-bottom: #96b7e0;
+	--mountain-lit-bright: #e2eefc;
+	--mountain-mid: #a8c4e8;
+	--mountain-shade-top: #83a6d4;
+	--mountain-shade-bottom: #6489ba;
+	--mountain-shade-deep: #5277a8;
+	--mountain-snow-top: #ffffff;
+	--mountain-snow-bottom: #dbe9fb;
+	--snow-shadow-top: #d7e6fa;
+	--snow-shadow-bottom: #9fbde4;
+	--mountain-near: #567cae;
+	--foothill-top: #7fa4d2;
+	--foothill-bottom: #5a82b5;
+	--ridge-top: #4e76a9;
+	--ridge-bottom: #3a6190;
+	--near-top: #345884;
+	--near-bottom: #243f68;
+	--mountain-glow: rgba(126, 174, 234, 0.32);
+	--mountain-glow-end: rgba(126, 174, 234, 0);
+	--hero-card-bg: rgba(244, 248, 254, 0.78);
+	--hero-code-head-bg: rgba(228, 237, 250, 0.84);
 	--surface: #ffffff;
 	--surface-2: #eef3fb;
 	--surface-3: #e2ecf9;
@@ -29,6 +54,14 @@
 	--code-border: #1c2a45;
 	--code-text: #dbe6f7;
 	--code-muted: #8ea3c4;
+	--code-surface: #f1f5fc;
+	--code-surface-2: #e6eef9;
+	--code-surface-border: #cdd9eb;
+	--code-surface-text: #18243b;
+	--code-surface-muted: #586a83;
+	--code-button-bg: rgba(20, 38, 66, 0.05);
+	--code-button-hover-border: #8fa8c8;
+	--code-button-hover-text: #18243b;
 	--shadow-sm: none;
 	--shadow-md: none;
 	--shadow-lg: none;
@@ -39,23 +72,48 @@
 	--font-sans: "Inter", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
 	--font-display: "Visitor TT1 BRK", "Courier New", monospace;
 	--font-mono: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-	--tok-keyword: #c792ea;
-	--tok-string: #a5d6a7;
-	--tok-number: #f7b267;
-	--tok-comment: #6f85a8;
-	--tok-func: #82c7ff;
-	--tok-builtin: #7dd3fc;
-	--tok-property: #ffd580;
-	--tok-variable: #f0a6ca;
-	--tok-flag: #f7b267;
-	--tok-punct: #9fb3d1;
-	--tok-command: #a5d6ff;
+	--tok-keyword: #7a3fbf;
+	--tok-string: #1f7a4d;
+	--tok-number: #b45309;
+	--tok-comment: #6c7d96;
+	--tok-func: #1d5fa8;
+	--tok-builtin: #0e7490;
+	--tok-property: #9a6700;
+	--tok-variable: #b23a78;
+	--tok-flag: #b45309;
+	--tok-punct: #465a75;
+	--tok-command: #1f5fbf;
 }
 
 :root[data-theme="dark"] {
 	color-scheme: dark;
 	--bg: #0a1020;
 	--bg-glow: rgba(76, 130, 214, 0.22);
+	--mountain-far: #14243f;
+	--mountain-far-low: #0f1c33;
+	--mountain-lit-top: #2a4a78;
+	--mountain-lit-mid: #1e375e;
+	--mountain-lit-bottom: #152a4a;
+	--mountain-lit-bright: #3a619a;
+	--mountain-mid: #1a3156;
+	--mountain-shade-top: #142846;
+	--mountain-shade-bottom: #0c1a30;
+	--mountain-shade-deep: #081424;
+	--mountain-snow-top: #e6f0fd;
+	--mountain-snow-bottom: #93b6e2;
+	--snow-shadow-top: #b7d0f2;
+	--snow-shadow-bottom: #6f96c8;
+	--mountain-near: #060d1a;
+	--foothill-top: #172d4f;
+	--foothill-bottom: #10223d;
+	--ridge-top: #0e1d35;
+	--ridge-bottom: #091525;
+	--near-top: #070f1d;
+	--near-bottom: #030810;
+	--mountain-glow: rgba(92, 148, 228, 0.34);
+	--mountain-glow-end: rgba(92, 148, 228, 0);
+	--hero-card-bg: rgba(11, 19, 35, 0.68);
+	--hero-code-head-bg: rgba(7, 13, 25, 0.62);
 	--surface: #101a2e;
 	--surface-2: #15223a;
 	--surface-3: #1b2b48;
@@ -75,6 +133,25 @@
 	--code-border: #1b2942;
 	--code-text: #dbe6f7;
 	--code-muted: #8398b9;
+	--code-surface: #0b1222;
+	--code-surface-2: #070d19;
+	--code-surface-border: #1b2942;
+	--code-surface-text: #dbe6f7;
+	--code-surface-muted: #8398b9;
+	--code-button-bg: rgba(255, 255, 255, 0.04);
+	--code-button-hover-border: #3b537d;
+	--code-button-hover-text: #ffffff;
+	--tok-keyword: #c792ea;
+	--tok-string: #a5d6a7;
+	--tok-number: #f7b267;
+	--tok-comment: #6f85a8;
+	--tok-func: #82c7ff;
+	--tok-builtin: #7dd3fc;
+	--tok-property: #ffd580;
+	--tok-variable: #f0a6ca;
+	--tok-flag: #f7b267;
+	--tok-punct: #9fb3d1;
+	--tok-command: #a5d6ff;
 	--shadow-sm: none;
 	--shadow-md: none;
 	--shadow-lg: none;
@@ -356,7 +433,159 @@ kbd {
 }
 
 .hero {
-	padding: 72px 0 48px;
+	position: relative;
+	isolation: isolate;
+	overflow: hidden;
+	padding: 72px 0 168px;
+}
+
+.hero > .container {
+	position: relative;
+	z-index: 1;
+}
+
+.hero-mountains {
+	position: absolute;
+	inset: 0;
+	z-index: 0;
+	overflow: hidden;
+	pointer-events: none;
+}
+
+.mountain-layer {
+	position: absolute;
+	inset: 0;
+	will-change: transform;
+}
+
+.mountain-layer svg {
+	position: absolute;
+	right: 0;
+	bottom: -1px;
+	width: clamp(640px, 100%, 1500px);
+	height: auto;
+}
+
+.mountain-far {
+	z-index: 1;
+}
+
+.mountain-mid {
+	z-index: 2;
+}
+
+.mountain-foothills {
+	z-index: 3;
+}
+
+.mountain-ridges {
+	z-index: 4;
+}
+
+.mountain-near {
+	z-index: 5;
+}
+
+.mountain-foothills svg,
+.mountain-ridges svg,
+.mountain-near svg {
+	width: 100%;
+}
+
+.stop-far-top {
+	stop-color: var(--mountain-far);
+}
+
+.stop-far-bottom {
+	stop-color: var(--mountain-far-low);
+}
+
+.stop-glow {
+	stop-color: var(--mountain-glow);
+}
+
+.stop-glow-end {
+	stop-color: var(--mountain-glow-end);
+}
+
+.stop-lit-top {
+	stop-color: var(--mountain-lit-top);
+}
+
+.stop-lit-mid {
+	stop-color: var(--mountain-lit-mid);
+}
+
+.stop-lit-bottom {
+	stop-color: var(--mountain-lit-bottom);
+}
+
+.stop-shade-top {
+	stop-color: var(--mountain-shade-top);
+}
+
+.stop-shade-bottom {
+	stop-color: var(--mountain-shade-bottom);
+}
+
+.stop-snow-top {
+	stop-color: var(--mountain-snow-top);
+}
+
+.stop-snow-bottom {
+	stop-color: var(--mountain-snow-bottom);
+}
+
+.stop-snow-shadow-top {
+	stop-color: var(--snow-shadow-top);
+}
+
+.stop-snow-shadow-bottom {
+	stop-color: var(--snow-shadow-bottom);
+}
+
+.mountain-facet-bright {
+	fill: var(--mountain-lit-bright);
+	opacity: 0.42;
+}
+
+.mountain-facet-mid {
+	fill: var(--mountain-mid);
+	opacity: 0.55;
+}
+
+.mountain-facet-shade {
+	fill: var(--mountain-shade-top);
+	opacity: 0.6;
+}
+
+.mountain-facet-deep {
+	fill: var(--mountain-shade-deep);
+	opacity: 0.55;
+}
+
+.stop-foothill-top {
+	stop-color: var(--foothill-top);
+}
+
+.stop-foothill-bottom {
+	stop-color: var(--foothill-bottom);
+}
+
+.stop-ridge-top {
+	stop-color: var(--ridge-top);
+}
+
+.stop-ridge-bottom {
+	stop-color: var(--ridge-bottom);
+}
+
+.stop-near-top {
+	stop-color: var(--near-top);
+}
+
+.stop-near-bottom {
+	stop-color: var(--near-bottom);
 }
 
 .hero-grid {
@@ -425,6 +654,15 @@ kbd {
 	min-width: 0;
 }
 
+.hero-art .code-window {
+	background: var(--hero-card-bg);
+	backdrop-filter: blur(4px);
+}
+
+.hero-art .code-head {
+	background: var(--hero-code-head-bg);
+}
+
 .logo-card {
 	display: flex;
 	justify-content: center;
@@ -442,9 +680,9 @@ kbd {
 .code-window,
 .code-block {
 	overflow: hidden;
-	border: 1px solid var(--code-border);
+	border: 1px solid var(--code-surface-border);
 	border-radius: var(--radius-md);
-	background: var(--code-bg);
+	background: var(--code-surface);
 	box-shadow: var(--shadow-md);
 }
 
@@ -453,25 +691,25 @@ kbd {
 	align-items: center;
 	gap: 10px;
 	padding: 10px 14px;
-	border-bottom: 1px solid var(--code-border);
-	background: var(--code-bg-2);
-	color: var(--code-muted);
+	border-bottom: 1px solid var(--code-surface-border);
+	background: var(--code-surface-2);
+	color: var(--code-surface-muted);
 	font-size: 0.78rem;
 }
 
 .code-title,
 .code-lang {
 	font-family: var(--font-mono);
-	color: var(--code-muted);
+	color: var(--code-surface-muted);
 }
 
 .copy-button {
 	margin-left: auto;
 	padding: 4px 10px;
-	border: 1px solid var(--code-border);
+	border: 1px solid var(--code-surface-border);
 	border-radius: 0;
-	background: rgba(255, 255, 255, 0.04);
-	color: var(--code-muted);
+	background: var(--code-button-bg);
+	color: var(--code-surface-muted);
 	font-family: var(--font-sans);
 	font-size: 0.72rem;
 	font-weight: 400;
@@ -479,8 +717,8 @@ kbd {
 }
 
 .copy-button:hover {
-	border-color: #3b537d;
-	color: #ffffff;
+	border-color: var(--code-button-hover-border);
+	color: var(--code-button-hover-text);
 }
 
 .code-window pre,
@@ -488,7 +726,7 @@ kbd {
 	margin: 0;
 	padding: 18px 20px;
 	overflow-x: auto;
-	color: var(--code-text);
+	color: var(--code-surface-text);
 	font-size: 0.86rem;
 	line-height: 1.65;
 	tab-size: 4;
@@ -1657,8 +1895,10 @@ kbd {
 		grid-template-columns: minmax(0, 1fr);
 	}
 
-	.hero-art {
-		max-width: 680px;
+	.mountain-layer svg {
+		width: auto;
+		height: 78%;
+		max-width: none;
 	}
 
 	.feature-grid {
@@ -1668,6 +1908,12 @@ kbd {
 	.cta-panel {
 		flex-direction: column;
 		align-items: flex-start;
+	}
+}
+
+@media (max-width: 640px) {
+	.mountain-layer svg {
+		right: -190px;
 	}
 }
 

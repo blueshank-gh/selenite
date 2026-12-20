@@ -27,6 +27,9 @@ cmake --preset linux-x64
 cmake --build --preset linux-x64-release --parallel
 ```
 
+Use `linux-x64`, `linux-x86`, `linux-arm64`, or `linux-arm` with the matching `<preset>-release` build preset.\
+Cross-compile 32-bit ARM on another Linux host with `-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/linux-arm.cmake`.
+
 Output is written under `build/<preset>/bin/<Config>/`, for example `build/windows-x64/bin/Release/`.\
 Build `debug` when the change touches lifecycle, timing, or queue behavior.
 
@@ -77,7 +80,7 @@ A good bug report answers:
 - What happened.
 - What you expected instead.
 - Which module and which Lua version (5.1, 5.2, 5.3, 5.4, or LuaJIT).
-- Platform and architecture, for example Windows x64 or Linux x64.
+- Platform and architecture, for example Windows x64, Linux x64, or Linux arm64.
 - Build configuration: `release` or `debug`, and whether TLS was enabled.
 - How to reproduce it, with the smallest snippet or script you have.
 - Any relevant log output, sanitized.

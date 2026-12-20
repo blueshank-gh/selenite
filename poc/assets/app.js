@@ -27,6 +27,36 @@
 		});
 	});
 
+	const parallaxRoot = document.querySelector("[data-parallax-root]");
+	if (parallaxRoot) {
+		const parallaxLayers = Array.from(parallaxRoot.querySelectorAll("[data-parallax]"));
+		const reducedMotion = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+		let parallaxTicking = false;
+		function applyParallax() {
+			parallaxTicking = false;
+			const offset = reducedMotion && reducedMotion.matches ? 0 : window.scrollY || window.pageYOffset || 0;
+			parallaxLayers.forEach(function (layer) {
+				const factor = parseFloat(layer.getAttribute("data-parallax")) || 0;
+				layer.style.transform = "translate3d(0, " + (offset * factor).toFixed(2) + "px, 0)";
+			});
+		}
+		function requestParallax() {
+			if (!parallaxTicking) {
+				parallaxTicking = true;
+				window.requestAnimationFrame(applyParallax);
+			}
+		}
+		window.addEventListener("scroll", requestParallax, { passive: true });
+		if (reducedMotion) {
+			if (reducedMotion.addEventListener) {
+				reducedMotion.addEventListener("change", requestParallax);
+			} else if (reducedMotion.addListener) {
+				reducedMotion.addListener(requestParallax);
+			}
+		}
+		applyParallax();
+	}
+
 	const body = document.body;
 	const sidebarToggle = document.querySelector("[data-sidebar-toggle]");
 	const sidebarBackdrop = document.querySelector("[data-sidebar-close]");

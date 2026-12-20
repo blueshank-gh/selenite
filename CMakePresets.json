@@ -107,6 +107,36 @@
       }
     },
     {
+      "name": "linux-arm64",
+      "displayName": "Linux AArch64",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-arm64",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "linux-arm",
+      "displayName": "Linux ARM 32-bit",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-arm",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
       "name": "linux-x86",
       "displayName": "Linux x86",
       "generator": "Ninja",
@@ -171,6 +201,16 @@
       "name": "linux-x86-release",
       "displayName": "Linux x86 Release",
       "configurePreset": "linux-x86"
+    },
+    {
+      "name": "linux-arm64-release",
+      "displayName": "Linux AArch64 Release",
+      "configurePreset": "linux-arm64"
+    },
+    {
+      "name": "linux-arm-release",
+      "displayName": "Linux ARM 32-bit Release",
+      "configurePreset": "linux-arm"
     }
   ],
   "testPresets": [
@@ -213,6 +253,22 @@
       "name": "linux-x86-release",
       "displayName": "Linux x86 Release",
       "configurePreset": "linux-x86",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-arm64-release",
+      "displayName": "Linux AArch64 Release",
+      "configurePreset": "linux-arm64",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-arm-release",
+      "displayName": "Linux ARM 32-bit Release",
+      "configurePreset": "linux-arm",
       "output": {
         "outputOnFailure": true
       }

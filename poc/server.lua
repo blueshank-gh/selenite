@@ -149,6 +149,8 @@ local function module_candidates()
 		REPO_DIR .. "/build/windows-x86/bin/Release/selenite_vjit_win86.dll",
 		REPO_DIR .. "/build/linux-x64/bin/Release/selenite_vjit_linux64.so",
 		REPO_DIR .. "/build/linux-x86/bin/Release/selenite_vjit_linux86.so",
+		REPO_DIR .. "/build/linux-arm64/bin/Release/selenite_vjit_linuxarm64.so",
+		REPO_DIR .. "/build/linux-arm/bin/Release/selenite_vjit_linuxarm.so",
 		REPO_DIR .. "/selenite.dll",
 		REPO_DIR .. "/selenite.so",
 		"selenite.dll",

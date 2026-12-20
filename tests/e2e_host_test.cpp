@@ -513,7 +513,13 @@ namespace
     #endif
         const char* ext = ".dll";
 #else
+    #if defined(__aarch64__)
+        const char* arch = "linuxarm64";
+    #elif defined(__arm__)
+        const char* arch = "linuxarm";
+    #else
         const char* arch = "linux64";
+    #endif
         const char* ext = ".so";
 #endif
         std::string candidate = exe_dir + "/selenite_" + tag + "_" + arch + ext;

@@ -32,7 +32,9 @@ cmake --build --preset linux-x64-release --parallel
 luajit poc/server.lua
 ```
 
-- The server auto-detects the LuaJIT module under `build/windows-x64`, `build/windows-x86`, `build/linux-x64`, and `build/linux-x86`.
+Use `linux-x64`, `linux-x86`, `linux-arm64`, or `linux-arm` with the matching `*-release` build preset on Linux.
+
+- The server auto-detects the LuaJIT module under `build/windows-x64`, `build/windows-x86`, `build/linux-x64`, `build/linux-x86`, `build/linux-arm64`, and `build/linux-arm`.
 - Pass `SELENITE_MODULE_PATH` to load a module from another location.
 - The default address is `127.0.0.1:8080`, and the default docs directory is `../wiki` relative to `poc/`.
 - Pass `--docs <path>` to serve another directory containing `_Sidebar.md` and the Markdown pages.
@@ -86,6 +88,8 @@ Changes limited to Lua, assets, and docs fast-forward the checkout and restart t
 Changes to C++ or build inputs wait for a successful CI run for the matching commit before the server rebuilds the `selenite_vjit` module.\
 A failed or skipped CI run leaves the current module and server untouched, and the status panel reports `CI failed`.\
 After CI succeeds, the updater downloads the `linux-x64-release` CI artifact when a GitHub token is available, and otherwise builds `selenite_vjit` locally on the server.\
+The updater targets Linux x64 servers.\
+Other architectures run the PoC from a local build.\
 Pass a token path with `--token-file` or `GITHUB_TOKEN_FILE`, or store it at `/etc/selenite-poc/github-token`.\
 The token stays outside the repository, is read from the file at startup, and is used only for artifact downloads and higher GitHub API rate limits.\
 Keep the token file readable only by the updater user, and never commit it.\

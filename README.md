@@ -22,7 +22,7 @@ The intended surface covers HTTP, WebSocket, raw TCP and UDP, RPC, message queue
 
 ## Requirements
 
-- Windows 10 or 11 on x86 or x64, or Linux on x86 or x64.
+- Windows 10 or 11 on x86 or x64, or Linux on x86, x64, ARM, or AArch64.
 - A C++20 compiler: MSVC 2022, GCC 12 or newer, or Clang 15 or newer.
 - CMake 3.25 or newer.
 - A host process that supplies Lua 5.1, 5.2, 5.3, 5.4, 5.5, LuaJIT 2.1, or Luau 0.750 or newer.
@@ -45,8 +45,9 @@ cmake --build --preset release --parallel
 ```
 
 - Run the configure preset before the matching build preset.
-- Use `windows-x86` for 32-bit Windows and `linux-x64` or `linux-x86` on Linux, with matching build presets.
+- Use `windows-x86` for 32-bit Windows and `linux-x64`, `linux-x86`, `linux-arm64`, or `linux-arm` on Linux, with matching build presets.
 - Linux x86 builds need the 32-bit multilib toolchain and CI supplies native dependencies from a vcpkg static prefix.
+- Cross-compile 32-bit ARM on another Linux host with `-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/linux-arm.cmake`.
 - Output is written under `build/<preset>/bin/<Config>/`.
 - HTTP and WebSocket use vendored Asio and llhttp with optional OpenSSL, nghttp2, ngtcp2, and nghttp3 dependencies.
 - HTTP/2 uses ALPN `h2` on TLS listeners, plaintext listeners remain HTTP/1.1, and h2c is not supported.
@@ -79,7 +80,7 @@ end
 - The server starts listening inside `selenite.http.serve`, there is no separate `start` call.
 - Handler callbacks run only inside `selenite.runtime()`.
 - See the [examples](./examples/) directory.
-- Garry's Mod loads the module through its `gmod13_open` entry point.
+- Garry's Mod loads the module through its `gmod13_open` entry point on x86 and x64 Windows and Linux.
 
 ## Modules
 

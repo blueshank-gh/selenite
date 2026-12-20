@@ -21,6 +21,14 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+case "$arch" in
+    x64|x86|arm64|arm) ;;
+    *)
+        echo "unsupported architecture: $arch" >&2
+        exit 1
+        ;;
+esac
+
 mkdir -p "$root"
 root="$(cd "$root" && pwd)"
 
@@ -54,6 +62,9 @@ fetch_lua() {
     tar -xzf "$archive" -C "$work"
 }
 
+cc="${CC:-gcc}"
+cxx="${CXX:-g++}"
+host_cc="${HOST_CC:-gcc}"
 cc_flags=(-O2 -fPIC -shared -DLUA_USE_LINUX)
 if [ "$arch" = "x86" ]; then
     cc_flags+=(-m32)
@@ -72,15 +83,33 @@ for spec in "5.1.5:lua51" "5.2.4:lua52" "5.3.6:lua53" "5.4.7:lua54" "5.5.1:lua55
     while IFS= read -r file; do
         files+=("$file")
     done < <(find "$src/src" -maxdepth 1 -name '*.c' ! -name 'lua.c' ! -name 'luac.c' ! -name 'print.c' | sort)
-    gcc "${cc_flags[@]}" -I"$src/src" "${files[@]}" -o "$out" -lm -ldl
+    "$cc" "${cc_flags[@]}" -I"$src/src" "${files[@]}" -o "$out" -lm -ldl
 done
 
 luajit_commit="${LUAJIT_COMMIT:-b82d612fe6d4d9901e63cb9fb9d7ddd201b03180}"
 luajit_src="$work/LuaJIT"
 fetch_git "$luajit_src" "https://github.com/LuaJIT/LuaJIT.git" "$luajit_commit"
+luajit_cc="$cc"
+if [ -z "${CROSS:-}" ] && [ "$arch" = "arm" ]; then
+    cc_name="${cc##*/}"
+    case "$cc_name" in
+        arm-linux-gnueabihf-*) CROSS="${cc_name%gcc}" ;;
+    esac
+fi
+if [ -n "${CROSS:-}" ]; then
+    cc_name="${cc##*/}"
+    case "$cc_name" in
+        "$CROSS"*) luajit_cc="${cc_name#"$CROSS"}" ;;
+    esac
+fi
 make_args=(-C "$luajit_src" -j"$(nproc)")
 if [ "$arch" = "x86" ]; then
-    make_args+=("HOST_CC=gcc -m32" "CC=gcc -m32")
+    make_args+=("HOST_CC=$cc -m32" "CC=$cc -m32")
+else
+    make_args+=("HOST_CC=$host_cc" "CC=$luajit_cc")
+fi
+if [ -n "${CROSS:-}" ]; then
+    make_args+=("CROSS=$CROSS")
 fi
 make "${make_args[@]}"
 mkdir -p "$root/luajit"
@@ -132,7 +161,10 @@ target_compile_definitions(luau_combined PRIVATE
 )
 set_target_properties(luau_combined PROPERTIES OUTPUT_NAME "luau")
 EOF
-luau_flags=()
+luau_flags=(
+    "-DCMAKE_C_COMPILER=$cc"
+    "-DCMAKE_CXX_COMPILER=$cxx"
+)
 if [ "$arch" = "x86" ]; then
     luau_flags+=(
         "-DCMAKE_C_FLAGS=-m32"
