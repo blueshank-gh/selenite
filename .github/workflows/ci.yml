@@ -741,26 +741,10 @@ jobs:
 
       - name: Install dependencies
         run: |
-          host_arch=$(dpkg --print-architecture)
-          for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
-            [ -f "$file" ] || continue
-            if ! grep -q 'arch=' "$file"; then
-              sudo sed -i "s|^deb |deb [arch=${host_arch}] |" "$file"
-            fi
-          done
-          for file in /etc/apt/sources.list.d/*.sources; do
-            [ -f "$file" ] || continue
-            if ! grep -q '^Architectures:' "$file"; then
-              sudo sed -i "/^Types:/a Architectures: ${host_arch}" "$file"
-            fi
-          done
-          printf 'deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports noble main restricted universe multiverse\ndeb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports noble-updates main restricted universe multiverse\ndeb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports noble-security main restricted universe multiverse\n' | sudo tee /etc/apt/sources.list.d/armhf-ports.list >/dev/null
-          sudo dpkg --add-architecture armhf
           sudo apt-get update
-          sudo apt-get -o Dpkg::Options::="--force-overwrite" install -y --no-install-recommends \
+          sudo apt-get install -y --no-install-recommends \
             cmake ninja-build ccache pkg-config autoconf autoconf-archive automake libtool \
-            gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
-            libc6:armhf libstdc++6:armhf
+            gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user-static
           export VCPKG_FORCE_SYSTEM_BINARIES=1
           vcpkg_root="${VCPKG_INSTALLATION_ROOT:-}"
           if [ -z "$vcpkg_root" ] || [ ! -x "$vcpkg_root/vcpkg" ]; then
