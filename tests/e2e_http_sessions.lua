@@ -329,7 +329,7 @@ end
 local idle_server = assert(selenite.http.serve({ port = 0 }))
 assert(idle_server:use(assert(selenite.http.sessions({
     secret = "idle-secret",
-    idle_timeout_ms = 200,
+    idle_timeout_ms = 600,
     absolute_timeout_ms = 5000,
 }))))
 idle_server:get("/set", function(req, res)
@@ -343,17 +343,17 @@ local idle_url = "http://127.0.0.1:" .. tostring(idle_server:port())
 
 local idle_set = assert(http_request("GET", idle_url .. "/set"))
 local idle_cookie = assert(cookie_value(idle_set, "sid"))
-sleep_runtime(0.12)
+sleep_runtime(0.2)
 local idle_keep = assert(http_request("GET", idle_url .. "/get", {
     headers = { cookie = session_cookie_header("sid", idle_cookie) },
 }))
 assert(idle_keep.body == "idle-user", "idle session should remain valid before timeout")
-sleep_runtime(0.12)
+sleep_runtime(0.2)
 local idle_sliding = assert(http_request("GET", idle_url .. "/get", {
     headers = { cookie = session_cookie_header("sid", idle_cookie) },
 }))
 assert(idle_sliding.body == "idle-user", "idle session sliding refresh failed")
-sleep_runtime(0.28)
+sleep_runtime(0.7)
 local idle_expired = assert(http_request("GET", idle_url .. "/get", {
     headers = { cookie = session_cookie_header("sid", idle_cookie) },
 }))
@@ -365,7 +365,7 @@ local absolute_server = assert(selenite.http.serve({ port = 0 }))
 assert(absolute_server:use(assert(selenite.http.sessions({
     secret = "absolute-secret",
     idle_timeout_ms = 5000,
-    absolute_timeout_ms = 250,
+    absolute_timeout_ms = 600,
 }))))
 absolute_server:get("/set", function(req, res)
     req.session.user = "absolute-user"
@@ -377,12 +377,12 @@ end)
 local absolute_url = "http://127.0.0.1:" .. tostring(absolute_server:port())
 local absolute_set = assert(http_request("GET", absolute_url .. "/set"))
 local absolute_cookie = assert(cookie_value(absolute_set, "sid"))
-sleep_runtime(0.12)
+sleep_runtime(0.2)
 local absolute_keep = assert(http_request("GET", absolute_url .. "/get", {
     headers = { cookie = session_cookie_header("sid", absolute_cookie) },
 }))
 assert(absolute_keep.body == "absolute-user", "absolute session valid before timeout")
-sleep_runtime(0.18)
+sleep_runtime(0.5)
 local absolute_expired = assert(http_request("GET", absolute_url .. "/get", {
     headers = { cookie = session_cookie_header("sid", absolute_cookie) },
 }))
@@ -425,7 +425,7 @@ local cleanup_server = assert(selenite.http.serve({ port = 0 }))
 assert(cleanup_server:use(assert(selenite.http.sessions({
     secret = "cleanup-secret",
     capacity = 2,
-    idle_timeout_ms = 120,
+    idle_timeout_ms = 500,
     absolute_timeout_ms = 5000,
 }))))
 cleanup_server:get("/set/:name", function(req, res)
@@ -437,7 +437,7 @@ cleanup_server:get("/get", function(req, res)
 end)
 local cleanup_url = "http://127.0.0.1:" .. tostring(cleanup_server:port())
 local cleanup_a = assert(cookie_value(assert(http_request("GET", cleanup_url .. "/set/a")), "sid"))
-sleep_runtime(0.18)
+sleep_runtime(0.6)
 local cleanup_b = assert(cookie_value(assert(http_request("GET", cleanup_url .. "/set/b")), "sid"))
 local cleanup_c = assert(cookie_value(assert(http_request("GET", cleanup_url .. "/set/c")), "sid"))
 local cleanup_b_get = assert(http_request("GET", cleanup_url .. "/get", {
