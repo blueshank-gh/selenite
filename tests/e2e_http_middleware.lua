@@ -598,13 +598,32 @@ assert(wait_for_error("http middleware", "late-stream-error"), "stream next erro
 print("stream error abort ok")
 
 local silent_sockets = {}
-local silent_port = 47971
-local silent_listener = assert(selenite.raw.tcp_listen("127.0.0.1", silent_port, {
-    on_accept = function(_, socket)
-        silent_sockets[#silent_sockets + 1] = socket
-    end,
-    on_error = function() end,
-}))
+local silent_port = nil
+local silent_listener = nil
+for offset = 0, 50 do
+    local candidate = 28200 + offset
+    local bind_failed = false
+    local listener = assert(selenite.raw.tcp_listen("127.0.0.1", candidate, {
+        on_accept = function(_, socket)
+            silent_sockets[#silent_sockets + 1] = socket
+        end,
+        on_error = function(_, err)
+            if err ~= nil and err.code == "bind_error" then
+                bind_failed = true
+            end
+        end,
+    }))
+    selenite.util.sleep(0.05)
+    selenite.runtime()
+    if not bind_failed then
+        silent_listener = listener
+        silent_port = candidate
+        break
+    end
+    listener:close()
+    selenite.runtime()
+end
+assert(silent_listener ~= nil and silent_port ~= nil, "could not bind http middleware silent listener")
 local close_middleware_started = false
 local close_after_await = false
 local close_handler_ran = false

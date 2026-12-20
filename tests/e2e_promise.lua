@@ -141,13 +141,32 @@ assert(value == nil and type(err) == "table" and err.code == "invalid_argument",
 print("promise adoption ok")
 
 local silent_sockets = {}
-local silent_port = 47962
-local silent_listener = assert(selenite.raw.tcp_listen("127.0.0.1", silent_port, {
-    on_accept = function(_, socket)
-        silent_sockets[#silent_sockets + 1] = socket
-    end,
-    on_error = function() end,
-}))
+local silent_port = nil
+local silent_listener = nil
+for offset = 0, 50 do
+    local candidate = 28100 + offset
+    local bind_failed = false
+    local listener = assert(selenite.raw.tcp_listen("127.0.0.1", candidate, {
+        on_accept = function(_, socket)
+            silent_sockets[#silent_sockets + 1] = socket
+        end,
+        on_error = function(_, err)
+            if err ~= nil and err.code == "bind_error" then
+                bind_failed = true
+            end
+        end,
+    }))
+    selenite.util.sleep(0.05)
+    selenite.runtime()
+    if not bind_failed then
+        silent_listener = listener
+        silent_port = candidate
+        break
+    end
+    listener:close()
+    selenite.runtime()
+end
+assert(silent_listener ~= nil and silent_port ~= nil, "could not bind promise silent listener")
 
 local timeout_promise = selenite.util.promise(function()
     local request = selenite.http.get("http://127.0.0.1:" .. tostring(silent_port) .. "/", { timeout_ms = 5000 })

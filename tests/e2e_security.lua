@@ -118,7 +118,7 @@ large_server:close()
 print("http response cap ok")
 
 local silent_connections = {}
-local silent_port = 47951
+local silent_port = 28300
 local silent_listener = assert(selenite.raw.tcp_listen("127.0.0.1", silent_port, {
     on_accept = function(_, socket)
         silent_connections[#silent_connections + 1] = socket
@@ -214,7 +214,7 @@ rpc_big_client:close()
 rpc_error_server:close()
 print("rpc error exposure and response cap ok")
 
-local nats_port = 47940
+local nats_port = 28310
 local nats_errors = {}
 local nats_listener = assert(selenite.raw.tcp_listen("127.0.0.1", nats_port, {
     on_accept = function(_, socket)
@@ -235,7 +235,7 @@ nats_client:close()
 nats_listener:close()
 print("nats oversized frame ok")
 
-local nats_header_port = 47942
+local nats_header_port = 28312
 local header_buffer = ""
 local header_listener = assert(selenite.raw.tcp_listen("127.0.0.1", nats_header_port, {
     on_accept = function(_, socket)
@@ -275,7 +275,7 @@ header_client:close()
 header_listener:close()
 print("nats header validation ok")
 
-local mq_port = 47943
+local mq_port = 28313
 local mq_listener = assert(selenite.raw.tcp_listen("127.0.0.1", mq_port, {
     on_accept = function(_, socket)
         socket:send("\32\2\0\0")
@@ -305,7 +305,7 @@ mq_client:close()
 mq_listener:close()
 print("mqtt topic validation ok")
 
-local mq_big_port = 47944
+local mq_big_port = 28314
 local mq_big_connected = false
 local mq_big_accepted = nil
 local mq_big_errors = {}
