@@ -772,9 +772,6 @@
 				chatSetHint("Connected as " + chatNameValue() + ".");
 				chatSetEnabled(true);
 				chatSendFrame({ type: "join", name: chatNameValue() });
-				if (chatInput) {
-					chatInput.focus();
-				}
 			});
 			socket.addEventListener("message", function (event) {
 				let frame;
