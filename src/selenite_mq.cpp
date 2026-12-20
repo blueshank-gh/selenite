@@ -44,7 +44,7 @@ namespace selenite
             lua_setfield(L, -2, "message");
             lua_pushstring(L, "mq");
             lua_setfield(L, -2, "module");
-            lua_pushinteger(L, static_cast<lua_Integer>(handle));
+            push_lua_unsigned(L, static_cast<unsigned long long>(handle));
             lua_setfield(L, -2, "handle");
             if (has_mqtt_code)
             {
@@ -197,11 +197,7 @@ namespace selenite
     {
         void push_subscription_userdata(lua_State* L, const std::shared_ptr<MqSubscription>& sub)
         {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(MqSubscriptionBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(MqSubscriptionBox));
-#endif
+            void* memory = new_userdata_box<MqSubscriptionBox>(L, &simple_box_luau_dtor<MqSubscriptionBox>);
             new (memory) MqSubscriptionBox{ sub };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.mq.subscription");
             lua_setmetatable(L, -2);
@@ -1932,7 +1928,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<MqClientState>*>(luaL_checkudata(L, 1, "selenite.mq.client"))->state;
-                        lua_pushinteger(L, static_cast<lua_Integer>(state->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(state->id));
                         return 1;
                     };
                 }
@@ -2035,7 +2031,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         MqSubscriptionBox* box = static_cast<MqSubscriptionBox*>(luaL_checkudata(L, 1, "selenite.mq.subscription"));
-                        lua_pushinteger(L, box->sub ? static_cast<lua_Integer>(box->sub->id) : 0);
+                        push_lua_unsigned(L, box->sub ? static_cast<unsigned long long>(box->sub->id) : 0ULL);
                         return 1;
                     };
                 }

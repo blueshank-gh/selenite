@@ -2,9 +2,11 @@
 
 #include "selenite_runtime.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -19,12 +21,118 @@ namespace selenite
             std::shared_ptr<T> state;
         };
 
+        inline bool lua_to_int64(lua_State* L, int index, long long& out)
+        {
+            if (lua_type(L, index) != LUA_TNUMBER)
+            {
+                return false;
+            }
+#if defined(DYN_SOL_USE_LUAU)
+            const double value = static_cast<double>(lua_tonumber(L, index));
+            if (!std::isfinite(value) || value != std::floor(value))
+            {
+                return false;
+            }
+            if (value < -9007199254740992.0 || value > 9007199254740992.0)
+            {
+                return false;
+            }
+            out = static_cast<long long>(value);
+            return true;
+#else
+            out = static_cast<long long>(lua_tointeger(L, index));
+            return true;
+#endif
+        }
+
+        inline long long check_lua_int64(lua_State* L, int index)
+        {
+#if defined(DYN_SOL_USE_LUAU)
+            const double value = static_cast<double>(luaL_checknumber(L, index));
+            if (!std::isfinite(value) || value != std::floor(value))
+            {
+                luaL_argerror(L, index, "number has no integer representation");
+                return 0;
+            }
+            if (value < -9007199254740992.0 || value > 9007199254740992.0)
+            {
+                luaL_argerror(L, index, "integer out of range");
+                return 0;
+            }
+            return static_cast<long long>(value);
+#else
+            return static_cast<long long>(luaL_checkinteger(L, index));
+#endif
+        }
+
+        inline int check_lua_int32(lua_State* L, int index)
+        {
+            const long long value = check_lua_int64(L, index);
+            if (value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max())
+            {
+                luaL_argerror(L, index, "integer out of range");
+                return 0;
+            }
+            return static_cast<int>(value);
+        }
+
+        inline void push_lua_integer(lua_State* L, long long value)
+        {
+#if defined(DYN_SOL_USE_LUAU)
+            lua_pushnumber(L, static_cast<lua_Number>(value));
+#else
+            if (value >= static_cast<long long>(std::numeric_limits<lua_Integer>::min())
+                && value <= static_cast<long long>(std::numeric_limits<lua_Integer>::max()))
+            {
+                lua_pushinteger(L, static_cast<lua_Integer>(value));
+            }
+            else
+            {
+                lua_pushnumber(L, static_cast<lua_Number>(value));
+            }
+#endif
+        }
+
+        inline void push_lua_unsigned(lua_State* L, unsigned long long value)
+        {
+#if defined(DYN_SOL_USE_LUAU)
+            lua_pushnumber(L, static_cast<lua_Number>(value));
+#else
+            if (value <= static_cast<unsigned long long>(std::numeric_limits<lua_Integer>::max()))
+            {
+                lua_pushinteger(L, static_cast<lua_Integer>(value));
+            }
+            else
+            {
+                lua_pushnumber(L, static_cast<lua_Number>(value));
+            }
+#endif
+        }
+
         inline int lua_arity_from_debug(lua_State* L, int func_index)
         {
             int top = lua_gettop(L);
             lua_getglobal(L, "debug");
             if (lua_istable(L, -1))
             {
+#if defined(DYN_SOL_USE_LUAU)
+                lua_getfield(L, -1, "info");
+                if (lua_isfunction(L, -1))
+                {
+                    lua_pushvalue(L, func_index);
+                    lua_pushliteral(L, "a");
+                    if (lua_pcall(L, 2, 2, 0) == 0)
+                    {
+                        int nparams = -1;
+                        if (lua_type(L, -2) == LUA_TNUMBER)
+                        {
+                            nparams = static_cast<int>(lua_tointeger(L, -2));
+                        }
+                        lua_settop(L, top);
+                        return nparams;
+                    }
+                }
+#else
                 lua_getfield(L, -1, "getinfo");
                 if (lua_isfunction(L, -1))
                 {
@@ -42,6 +150,7 @@ namespace selenite
                         return nparams;
                     }
                 }
+#endif
             }
             lua_settop(L, top);
             return -1;
@@ -218,9 +327,21 @@ namespace selenite
             }
             lua_getfield(L, index, name);
             long value = fallback;
-            if (lua_type(L, -1) == LUA_TNUMBER)
+            long long parsed = 0;
+            if (lua_to_int64(L, -1, parsed))
             {
-                value = static_cast<long>(lua_tointeger(L, -1));
+                if (parsed < std::numeric_limits<long>::min())
+                {
+                    value = std::numeric_limits<long>::min();
+                }
+                else if (parsed > std::numeric_limits<long>::max())
+                {
+                    value = std::numeric_limits<long>::max();
+                }
+                else
+                {
+                    value = static_cast<long>(parsed);
+                }
             }
             lua_pop(L, 1);
             return value;
@@ -310,13 +431,76 @@ namespace selenite
             lua_settop(L, top);
         }
 
+        template<typename Box, typename Dtor> inline void* new_userdata_box(lua_State* L, Dtor dtor)
+        {
+#if defined(DYN_SOL_USE_LUAU)
+            return lua_newuserdatadtor(L, sizeof(Box), dtor);
+#else
+            (void)dtor;
+    #if defined(DYN_SOL_USE_LUA54)
+            return lua_newuserdatauv(L, sizeof(Box), 0);
+    #else
+            return lua_newuserdata(L, sizeof(Box));
+    #endif
+#endif
+        }
+
+        template<typename Box> void simple_box_luau_dtor(lua_State*, void* memory)
+        {
+            static_cast<Box*>(memory)->~Box();
+        }
+
+        template<typename T> void deferred_state_cleanup(const std::shared_ptr<T>& state)
+        {
+            if (!state)
+            {
+                return;
+            }
+            if constexpr (requires(T& value) { value.cleaned.exchange(true); })
+            {
+                if (state->cleaned.exchange(true))
+                {
+                    return;
+                }
+                state->closed.store(true);
+            }
+            else
+            {
+                if (state->closed.exchange(true))
+                {
+                    return;
+                }
+            }
+            auto rt = state->runtime.lock();
+            if (!rt)
+            {
+                return;
+            }
+            rt->defer_gc_cleanup([state](lua_State* owner) {
+                if (owner == nullptr)
+                {
+                    return;
+                }
+                state->stop_transport();
+                state->release_refs(owner);
+                if (auto locked = state->runtime.lock())
+                {
+                    locked->remove_aux_handle(state->id, owner);
+                }
+            });
+        }
+
+        template<typename T> void state_box_luau_dtor(lua_State*, void* memory)
+        {
+            StateBox<T>* box = static_cast<StateBox<T>*>(memory);
+            std::shared_ptr<T> state = std::move(box->state);
+            box->~StateBox<T>();
+            deferred_state_cleanup(state);
+        }
+
         template<typename T> void push_state_userdata(lua_State* L, const std::shared_ptr<T>& state, const char* metatable, bool weak = true)
         {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(StateBox<T>), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(StateBox<T>));
-#endif
+            void* memory = new_userdata_box<StateBox<T>>(L, &state_box_luau_dtor<T>);
             new (memory) StateBox<T>{ state };
             lua_getfield(L, LUA_REGISTRYINDEX, metatable);
             lua_setmetatable(L, -2);

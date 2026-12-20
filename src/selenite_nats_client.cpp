@@ -54,14 +54,43 @@ namespace selenite
             std::shared_ptr<T> state;
         };
 
+        void nats_subscription_luau_dtor(lua_State*, void* memory)
+        {
+            NatsSubscriptionBox* box = static_cast<NatsSubscriptionBox*>(memory);
+            std::shared_ptr<NatsSubscription> sub = std::move(box->sub);
+            std::weak_ptr<Runtime> runtime = box->runtime;
+            box->~NatsSubscriptionBox();
+            if (!sub)
+            {
+                return;
+            }
+            auto cleanup = [sub](lua_State* L) {
+                if (sub && sub->active)
+                {
+                    sub->active = false;
+                    if (auto client = sub->client.lock())
+                    {
+                        client->subscriptions_by_sid.erase(sub->sid);
+                        client->post_unsubscribe(sub->sid, 0);
+                    }
+                    unref_ref(L, sub->on_message_ref);
+                    unref_self_reference(L, sub->self_ref);
+                }
+            };
+            if (auto rt = runtime.lock())
+            {
+                rt->defer_gc_cleanup(std::move(cleanup));
+            }
+            else
+            {
+                cleanup(nullptr);
+            }
+        }
+
         void push_subscription_userdata(lua_State* L, const std::shared_ptr<NatsSubscription>& sub)
         {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(NatsSubscriptionBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(NatsSubscriptionBox));
-#endif
-            new (memory) NatsSubscriptionBox{ sub };
+            void* memory = new_userdata_box<NatsSubscriptionBox>(L, &nats_subscription_luau_dtor);
+            new (memory) NatsSubscriptionBox{ sub, get_runtime(L) };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.nats.subscription");
             lua_setmetatable(L, -2);
             sub->self_ref = register_self_reference(L, -1, true);
@@ -1454,7 +1483,7 @@ namespace selenite
                 lua_setfield(L, -2, "key");
                 push_string(L, payload);
                 lua_setfield(L, -2, "value");
-                lua_pushinteger(L, static_cast<lua_Integer>(revision));
+                push_lua_integer(L, static_cast<long long>(revision));
                 lua_setfield(L, -2, "revision");
                 push_string(L, operation);
                 lua_setfield(L, -2, "operation");
@@ -2364,7 +2393,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<NatsClientState>*>(luaL_checkudata(L, 1, "selenite.nats.client"))->state;
-                        lua_pushinteger(L, static_cast<lua_Integer>(state->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(state->id));
                         return 1;
                     };
                 }
@@ -3374,7 +3403,7 @@ namespace selenite
                         push_string(L, message.payload);
                         lua_setfield(L, -2, "value");
                         long long revision = std::strtoll(header_value(message.headers, "Nats-Sequence").c_str(), nullptr, 10);
-                        lua_pushinteger(L, static_cast<lua_Integer>(revision));
+                        push_lua_integer(L, static_cast<long long>(revision));
                         lua_setfield(L, -2, "revision");
                         std::string operation = header_value(message.headers, "KV-Operation");
                         if (operation.empty())
@@ -3456,7 +3485,11 @@ namespace selenite
             long max_msgs = 0;
             if (lua_gettop(L) >= 2 && lua_type(L, 2) == LUA_TNUMBER)
             {
-                max_msgs = static_cast<long>(lua_tointeger(L, 2));
+                long long parsed = 0;
+                if (lua_to_int64(L, 2, parsed))
+                {
+                    max_msgs = static_cast<long>(parsed);
+                }
             }
             auto client = box->sub->client.lock();
             if (!client || client->closed.load())
@@ -3505,7 +3538,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         NatsSubscriptionBox* box = static_cast<NatsSubscriptionBox*>(luaL_checkudata(L, 1, "selenite.nats.subscription"));
-                        lua_pushinteger(L, box->sub ? static_cast<lua_Integer>(box->sub->id) : 0);
+                        push_lua_unsigned(L, box->sub ? static_cast<unsigned long long>(box->sub->id) : 0ULL);
                         return 1;
                     };
                 }
@@ -3740,7 +3773,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<NatsRequest>*>(luaL_checkudata(L, 1, "selenite.nats.request"))->state;
-                        lua_pushinteger(L, static_cast<lua_Integer>(state->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(state->id));
                         return 1;
                     };
                 }
@@ -3953,7 +3986,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<NatsFlush>*>(luaL_checkudata(L, 1, "selenite.nats.flush"))->state;
-                        lua_pushinteger(L, static_cast<lua_Integer>(state->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(state->id));
                         return 1;
                     };
                 }

@@ -293,11 +293,7 @@ namespace selenite
 
         void push_http_group(lua_State* L, const std::shared_ptr<HttpServerState>& state, const std::string& prefix)
         {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(HttpGroupBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(HttpGroupBox));
-#endif
+            void* memory = new_userdata_box<HttpGroupBox>(L, &simple_box_luau_dtor<HttpGroupBox>);
             new (memory) HttpGroupBox{ state, prefix };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.group");
             lua_setmetatable(L, -2);
@@ -455,14 +451,50 @@ namespace selenite
             return 1;
         }
 
+        void clear_http_router_refs(lua_State* L, HttpRouterState& state)
+        {
+            for (auto& route : state.routes)
+            {
+                for (int ref : route.middleware_refs)
+                {
+                    unref_ref(L, ref);
+                }
+                unref_ref(L, route.ref);
+            }
+            state.routes.clear();
+            for (auto& entry : state.middlewares)
+            {
+                unref_ref(L, entry.ref);
+            }
+            state.middlewares.clear();
+            for (auto& entry : state.error_middlewares)
+            {
+                unref_ref(L, entry.ref);
+            }
+            state.error_middlewares.clear();
+        }
+
+        void http_router_luau_dtor(lua_State*, void* memory)
+        {
+            HttpRouterBox* box = static_cast<HttpRouterBox*>(memory);
+            HttpRouterState state = std::move(box->state);
+            std::weak_ptr<Runtime> runtime = box->runtime;
+            box->~HttpRouterBox();
+            auto cleanup = [state = std::move(state)](lua_State* L) mutable { clear_http_router_refs(L, state); };
+            if (auto rt = runtime.lock())
+            {
+                rt->defer_gc_cleanup(std::move(cleanup));
+            }
+            else
+            {
+                cleanup(nullptr);
+            }
+        }
+
         int http_router_new(lua_State* L)
         {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(HttpRouterBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(HttpRouterBox));
-#endif
-            new (memory) HttpRouterBox{};
+            void* memory = new_userdata_box<HttpRouterBox>(L, &http_router_luau_dtor);
+            new (memory) HttpRouterBox{ {}, get_runtime(L) };
             luaL_getmetatable(L, "selenite.http.router");
             lua_setmetatable(L, -2);
             return 1;
@@ -473,25 +505,7 @@ namespace selenite
             HttpRouterBox* box = static_cast<HttpRouterBox*>(lua_touserdata(L, 1));
             if (box != nullptr)
             {
-                for (auto& route : box->state.routes)
-                {
-                    for (int ref : route.middleware_refs)
-                    {
-                        unref_ref(L, ref);
-                    }
-                    unref_ref(L, route.ref);
-                }
-                box->state.routes.clear();
-                for (auto& entry : box->state.middlewares)
-                {
-                    unref_ref(L, entry.ref);
-                }
-                box->state.middlewares.clear();
-                for (auto& entry : box->state.error_middlewares)
-                {
-                    unref_ref(L, entry.ref);
-                }
-                box->state.error_middlewares.clear();
+                clear_http_router_refs(L, box->state);
                 box->~HttpRouterBox();
             }
             return 0;

@@ -26,6 +26,7 @@ namespace selenite
         };
 
         int runtime_sentinel_gc(lua_State* L);
+        void runtime_sentinel_luau_dtor(lua_State*, void* memory);
         void ensure_sentinel_metatable(lua_State* L);
     } // namespace runtime_detail
 

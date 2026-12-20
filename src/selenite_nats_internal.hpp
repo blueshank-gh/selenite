@@ -70,6 +70,7 @@ namespace selenite
         struct NatsSubscriptionBox
         {
             std::shared_ptr<NatsSubscription> sub;
+            std::weak_ptr<Runtime> runtime;
         };
 
         struct NatsUrlParts

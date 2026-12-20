@@ -208,12 +208,24 @@ namespace
 
     bool is_compatible_runtime(const std::string& name)
     {
+#if defined(DYN_SOL_USE_LUAU)
+        std::string lower = name;
+        for (char& c : lower)
+        {
+            if (c >= 'A' && c <= 'Z')
+            {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        return lower.find("luau") != std::string::npos;
+#else
         if (name.find("55") != std::string::npos || name.find("54") != std::string::npos || name.find("53") != std::string::npos
             || name.find("52") != std::string::npos)
         {
             return false;
         }
         return name.find("jit") != std::string::npos || name.find("51") != std::string::npos;
+#endif
     }
 
     void cleanup_registry_refs(lua_State* L, selenite::Handle& handle)

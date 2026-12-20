@@ -361,6 +361,30 @@ jobs:
           Set-Content -LiteralPath $wrapper -Value $content -Encoding ascii
           "wrapper=$wrapper" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+      - name: Restore test runtimes cache
+        id: runtimes-cache
+        if: matrix.variant == 'baseline'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: test-runtimes
+          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.ps1', '.github/workflows/ci.yml') }}
+
+      - name: Build test runtimes
+        if: matrix.variant == 'baseline' && steps.runtimes-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File tests/build_runtimes.ps1 -Arch "${{ matrix.arch }}"
+          if ($LASTEXITCODE -ne 0) {
+            throw "failed to build test runtimes"
+          }
+
+      - name: Save test runtimes cache
+        if: matrix.variant == 'baseline' && steps.runtimes-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: test-runtimes
+          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.ps1', '.github/workflows/ci.yml') }}
+
       - name: Configure
         shell: cmd
         run: call "${{ steps.msvc.outputs.wrapper }}" cmake -S . -B build/windows-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DSELENITE_ENABLE_TLS=%SELENITE_TLS% -DSELENITE_ENABLE_SODIUM=%SELENITE_SODIUM% -DSELENITE_ENABLE_RTC=%SELENITE_RTC% -DSELENITE_STATIC_DEPS=ON -DSELENITE_REQUIRE_TLS=%SELENITE_TLS% -DSELENITE_REQUIRE_SODIUM=%SELENITE_SODIUM% -DSELENITE_REQUIRE_RTC=%SELENITE_RTC% -DSELENITE_REQUIRE_BROTLI=ON -DSELENITE_REQUIRE_ZSTD=ON
@@ -386,6 +410,7 @@ jobs:
           key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
 
       - name: Test
+        if: matrix.variant != 'baseline'
         shell: pwsh
         run: |
           ctest --test-dir build/windows-${{ matrix.arch }} -C Release --output-on-failure
@@ -397,7 +422,7 @@ jobs:
         shell: pwsh
         run: |
           $bits = if ("${{ matrix.arch }}" -eq "x64") { "win64" } else { "win86" }
-          $expected = @("v51", "v52", "v53", "v54", "v55", "vjit") |
+          $expected = @("v51", "v52", "v53", "v54", "v55", "vjit", "vluau") |
             ForEach-Object { "selenite_$($_)_$bits.dll" }
           $bin = "build/windows-${{ matrix.arch }}/bin/Release"
           if (-not (Test-Path -LiteralPath $bin)) {
@@ -419,7 +444,12 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: windows-${{ matrix.arch }}-release
-          path: build/windows-${{ matrix.arch }}/bin/Release
+          path: |
+            build/windows-${{ matrix.arch }}/bin/Release
+            build/windows-${{ matrix.arch }}/CTestTestfile.cmake
+            build/windows-${{ matrix.arch }}/tests/CTestTestfile.cmake
+            build/windows-${{ matrix.arch }}/tools/bench/CTestTestfile.cmake
+            test-runtimes
           if-no-files-found: error
           retention-days: 14
 
@@ -536,7 +566,7 @@ jobs:
             ccache-${{ runner.os }}-${{ matrix.arch }}-
 
       - name: Build 32-bit LuaJIT
-        if: matrix.arch == 'x86'
+        if: matrix.arch == 'x86' && matrix.variant != 'baseline'
         run: |
           git init -q "$RUNNER_TEMP/LuaJIT"
           git -C "$RUNNER_TEMP/LuaJIT" remote add origin https://github.com/LuaJIT/LuaJIT.git
@@ -544,6 +574,26 @@ jobs:
           git -C "$RUNNER_TEMP/LuaJIT" checkout -q --detach FETCH_HEAD
           make -C "$RUNNER_TEMP/LuaJIT" -j"$(nproc)" "HOST_CC=gcc -m32" "CC=gcc -m32"
           sudo make -C "$RUNNER_TEMP/LuaJIT" install PREFIX=/usr/local "HOST_CC=gcc -m32" "CC=gcc -m32"
+
+      - name: Restore test runtimes cache
+        id: runtimes-cache
+        if: matrix.variant == 'baseline'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: test-runtimes
+          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.sh', '.github/workflows/ci.yml') }}
+
+      - name: Build test runtimes
+        if: matrix.variant == 'baseline' && steps.runtimes-cache.outputs.cache-hit != 'true'
+        run: |
+          bash tests/build_runtimes.sh --arch "${{ matrix.arch }}"
+
+      - name: Save test runtimes cache
+        if: matrix.variant == 'baseline' && steps.runtimes-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: test-runtimes
+          key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.sh', '.github/workflows/ci.yml') }}
 
       - name: Configure
         run: |
@@ -557,7 +607,7 @@ jobs:
           if [ "$SELENITE_RTC" = "ON" ]; then
             flags+=("-DSELENITE_REQUIRE_RTC=ON" "-DSELENITE_RTC_ROOT=$SELENITE_RTC_ROOT")
           fi
-          if [ "${{ matrix.arch }}" = "x86" ]; then
+          if [ "${{ matrix.arch }}" = "x86" ] && [ "${{ matrix.variant }}" != "baseline" ]; then
             flags+=("-DSELENITE_TEST_LUA=/usr/local/lib/libluajit-5.1.so")
           fi
           cmake --preset "linux-${{ matrix.arch }}" "${flags[@]}"
@@ -584,6 +634,7 @@ jobs:
           fi
 
       - name: Test
+        if: matrix.variant != 'baseline'
         run: |
           ctest --preset "linux-${{ matrix.arch }}-release" --output-on-failure
 
@@ -592,7 +643,7 @@ jobs:
         run: |
           bits=$([ "${{ matrix.arch }}" = "x86" ] && echo linux86 || echo linux64)
           missing=0
-          for target in v51 v52 v53 v54 v55 vjit; do
+          for target in v51 v52 v53 v54 v55 vjit vluau; do
             name="selenite_${target}_${bits}.so"
             if ! find "build/linux-${{ matrix.arch }}/bin/Release" -type f -name "$name" -print -quit | grep -q .; then
               echo "missing build output: $name" >&2
@@ -608,57 +659,107 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: linux-${{ matrix.arch }}-release
-          path: build/linux-${{ matrix.arch }}/bin/Release
+          path: |
+            build/linux-${{ matrix.arch }}/bin/Release
+            build/linux-${{ matrix.arch }}/CTestTestfile.cmake
+            build/linux-${{ matrix.arch }}/tests/CTestTestfile.cmake
+            build/linux-${{ matrix.arch }}/tools/bench/CTestTestfile.cmake
+            test-runtimes
           if-no-files-found: error
           retention-days: 14
 
-  sanitize-linux-asan:
-    name: linux-x64-asan-ubsan
-    needs: [changes, format]
+  test-windows:
+    name: test-windows-${{ matrix.arch }}-${{ matrix.lua }}
+    needs: [changes, format, build-windows]
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    runs-on: windows-2022
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+        lua: ["5.1", "5.2", "5.3", "5.4", "5.5", "luajit", "luau"]
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          submodules: recursive
           persist-credentials: false
 
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libbrotli-dev libzstd-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
-
-      - name: Configure
-        run: |
-          cmake --preset linux-x64-asan
-
-      - name: Build
-        run: |
-          cmake --build --preset linux-x64-asan-build --parallel 4 \
-            --target selenite_vjit selenite_e2e_host selenite_h2_client_test \
-            selenite_http_stream_lifecycle_test selenite_runtime_event_test \
-            selenite_runtime_io_pool_test selenite_alpn_test selenite_dyn_sol_test
+      - name: Download baseline artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-${{ matrix.arch }}-release
+          path: ${{ github.workspace }}
 
       - name: Test
-        env:
-          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:halt_on_error=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        shell: pwsh
         run: |
-          ctest --test-dir build/linux-x64-asan --output-on-failure --parallel 1 \
-            -R '^(runtime_io_pool|runtime_event_layer|http_stream_lifecycle|h2_client_behaviors|alpn_negotiation|dyn_sol_symbol_resolution|e2e_(raw_sharded|raw_stress|http_sharded|http_compression|ws_sharded|rpc_sharded|sharded_stress|sharded_shutdown.*|raw_shutdown.*|shutdown_pending.*|late_events|stress|runtime_io|http2_sharded|shutdown.*))$'
+          $lua = "${{ matrix.lua }}"
+          $arguments = @("--test-dir", "build/windows-${{ matrix.arch }}", "-C", "Release", "--output-on-failure")
+          if ($lua -eq "luajit") {
+            $arguments += @("-E", "(^e2e_v5[1-5]_|^e2e_luau_|^artifact_selenite_v5[1-5]$|^artifact_selenite_vluau$|^dyn_sol_symbol_resolution_luau$|^runtime_event_layer_luau$|^runtime_io_pool_luau$)")
+          } elseif ($lua -eq "luau") {
+            $arguments += @("-R", "^(e2e_luau_|dyn_sol_symbol_resolution_luau$|runtime_event_layer_luau$|runtime_io_pool_luau$|artifact_selenite_vluau$)")
+          } else {
+            $version = $lua.Replace(".", "")
+            $arguments += @("-R", "^(e2e_v${version}_|artifact_selenite_v${version}$)")
+          }
+          & ctest @arguments
+          if ($LASTEXITCODE -ne 0) {
+            throw "ctest failed with exit code $LASTEXITCODE"
+          }
 
-      - name: Repeat runtime start and stop
-        env:
-          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:halt_on_error=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+  test-linux:
+    name: test-linux-${{ matrix.arch }}-${{ matrix.lua }}
+    needs: [changes, format, build-linux]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+        lua: ["5.1", "5.2", "5.3", "5.4", "5.5", "luajit", "luau"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Download baseline artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: linux-${{ matrix.arch }}-release
+          path: ${{ github.workspace }}
+
+      - name: Install 32-bit runtime
+        if: matrix.arch == 'x86'
         run: |
-          ctest --test-dir build/linux-x64-asan --output-on-failure --parallel 1 --repeat until-fail:5 \
-            -R '^(runtime_io_pool|runtime_event_layer|e2e_runtime_io|e2e_http_compression|e2e_shutdown_pending|e2e_sharded_shutdown_w4|e2e_raw_shutdown_w4)$'
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y libc6:i386 libstdc++6:i386
 
-  sanitize-rtc:
-    name: linux-x64-rtc-asan-ubsan
+      - name: Restore executable permissions
+        run: |
+          find "build/linux-${{ matrix.arch }}/bin/Release" -maxdepth 1 -type f -exec chmod +x {} +
+          find test-runtimes -type f -name '*.so' -exec chmod +x {} +
+
+      - name: Test
+        shell: bash
+        run: |
+          lua="${{ matrix.lua }}"
+          build_dir="build/linux-${{ matrix.arch }}"
+          if [ "$lua" = "luajit" ]; then
+            ctest --test-dir "$build_dir" --output-on-failure -E "(^e2e_v5[1-5]_|^e2e_luau_|^artifact_selenite_v5[1-5]$|^artifact_selenite_vluau$|^dyn_sol_symbol_resolution_luau$|^runtime_event_layer_luau$|^runtime_io_pool_luau$)"
+          elif [ "$lua" = "luau" ]; then
+            ctest --test-dir "$build_dir" --output-on-failure -R "^(e2e_luau_|dyn_sol_symbol_resolution_luau$|runtime_event_layer_luau$|runtime_io_pool_luau$|artifact_selenite_vluau$)"
+          else
+            version="${lua/./}"
+            ctest --test-dir "$build_dir" --output-on-failure -R "^(e2e_v${version}_|artifact_selenite_v${version}$)"
+          fi
+
+  sanitize-linux-asan:
+    name: linux-x64-asan-ubsan
     needs: [changes, format]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
@@ -668,6 +769,10 @@ jobs:
       LIBJUICE_COMMIT: 9924b454794e00237192c799b7d07d9c7b00af2e
       USRSCTP_COMMIT: 07f871bda23943c43c9e74cc54f25130459de830
       PLOG_COMMIT: e5c033e317a01b2703d13aab42288d09b2efdafc
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 200M
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -678,7 +783,23 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libbrotli-dev libzstd-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
+          sudo apt-get install -y cmake ninja-build g++ ccache libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libbrotli-dev libzstd-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
+
+      - name: Restore sanitized RTC cache
+        id: rtc-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ runner.temp }}/rtc-asan/prefix
+          key: rtc-asan-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-x64-asan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-x64-asan-
 
       - name: Build sanitized RTC dependencies
         env:
@@ -688,6 +809,9 @@ jobs:
           src_root="$RTC_ASAN_ROOT/src"
           build_root="$RTC_ASAN_ROOT/build"
           prefix="$RTC_ASAN_ROOT/prefix"
+          if [ -f "$prefix/lib/cmake/LibDataChannel/LibDataChannelConfig.cmake" ]; then
+            exit 0
+          fi
           rm -rf "$RTC_ASAN_ROOT"
           mkdir -p "$src_root" "$build_root" "$prefix"
           fetch_source() {
@@ -763,34 +887,51 @@ jobs:
           include("${CMAKE_CURRENT_LIST_DIR}/LibDataChannelTargets.cmake")
           EOF
 
+      - name: Save sanitized RTC cache
+        if: steps.rtc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ runner.temp }}/rtc-asan/prefix
+          key: rtc-asan-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+
       - name: Configure
         env:
           RTC_ASAN_ROOT: ${{ runner.temp }}/rtc-asan
         run: |
-          cmake --preset linux-x64-rtc-asan \
-            -DSELENITE_RTC_ROOT="$RTC_ASAN_ROOT/prefix"
+          cmake --preset linux-x64-asan \
+            -DSELENITE_RTC_ROOT="$RTC_ASAN_ROOT/prefix" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build
         run: |
-          cmake --build --preset linux-x64-rtc-asan-build --parallel 4 \
-            --target selenite_vjit selenite_e2e_host selenite_runtime_event_test \
-            selenite_runtime_io_pool_test
+          cmake --build --preset linux-x64-asan-build --parallel 4 \
+            --target selenite_vjit selenite_e2e_host selenite_h2_client_test \
+            selenite_http_stream_lifecycle_test selenite_runtime_event_test \
+            selenite_runtime_io_pool_test selenite_alpn_test selenite_dyn_sol_test
+
+      - name: Save compiler cache
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-x64-asan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
 
       - name: Test
         env:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          ctest --test-dir build/linux-x64-rtc-asan --output-on-failure --parallel 1 \
-            -R '^(runtime_io_pool|runtime_event_layer|e2e_rtc|e2e_rtc_cycles|e2e_shutdown.*|e2e_shutdown_pending.*|e2e_raw_shutdown.*|e2e_sharded_shutdown.*|e2e_late_events)$'
+          ctest --test-dir build/linux-x64-asan --output-on-failure --parallel 1 \
+            -R '^(runtime_io_pool|runtime_event_layer|http_stream_lifecycle|h2_client_behaviors|alpn_negotiation|dyn_sol_symbol_resolution|e2e_(raw_sharded|raw_stress|http_sharded|http_compression|ws_sharded|rpc_sharded|sharded_stress|sharded_shutdown.*|raw_shutdown.*|shutdown_pending.*|late_events|stress|runtime_io|http2_sharded|shutdown.*|rtc|rtc_cycles))$'
 
-      - name: Repeat RTC and runtime shutdown cycles
+      - name: Repeat runtime start and stop
         env:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          ctest --test-dir build/linux-x64-rtc-asan --output-on-failure --parallel 1 --repeat until-fail:3 \
-            -R '^(runtime_io_pool|runtime_event_layer|e2e_rtc|e2e_rtc_cycles|e2e_shutdown|e2e_shutdown_gmod|e2e_sharded_shutdown_w4)$'
+          ctest --test-dir build/linux-x64-asan --output-on-failure --parallel 1 --repeat until-fail:5 \
+            -R '^(runtime_io_pool|runtime_event_layer|e2e_runtime_io|e2e_http_compression|e2e_shutdown_pending|e2e_sharded_shutdown_w4|e2e_raw_shutdown_w4|e2e_rtc|e2e_rtc_cycles)$'
 
   sanitize-linux-tsan:
     name: linux-x64-tsan
@@ -798,6 +939,11 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 200M
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -808,11 +954,22 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libbrotli-dev libzstd-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
+          sudo apt-get install -y cmake ninja-build g++ ccache libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libbrotli-dev libzstd-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
+
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-x64-tsan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-x64-tsan-
 
       - name: Configure
         run: |
-          cmake --preset linux-x64-tsan
+          cmake --preset linux-x64-tsan \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build
         run: |
@@ -820,6 +977,13 @@ jobs:
             --target selenite_vjit selenite_e2e_host selenite_h2_client_test \
             selenite_http_stream_lifecycle_test selenite_runtime_event_test \
             selenite_runtime_io_pool_test selenite_alpn_test selenite_dyn_sol_test
+
+      - name: Save compiler cache
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-x64-tsan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', '.github/workflows/ci.yml') }}
 
       - name: Test
         env:
@@ -830,7 +994,7 @@ jobs:
             -R '^(runtime_io_pool|runtime_event_layer|http_stream_lifecycle|h2_client_behaviors|alpn_negotiation|dyn_sol_symbol_resolution|e2e_(raw_sharded|raw_stress|http_sharded|http_compression|ws_sharded|rpc_sharded|sharded_stress|sharded_shutdown.*|raw_shutdown.*|shutdown_pending.*|late_events|stress|runtime_io|http2_sharded|shutdown.*))$'
 
   package:
-    needs: [changes, version, build-windows, build-linux]
+    needs: [changes, version, build-windows, build-linux, test-windows, test-linux]
     if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
     runs-on: windows-2022
     timeout-minutes: 20
@@ -895,7 +1059,7 @@ jobs:
             Copy-Item -LiteralPath $src -Destination $dst -Force
           }
 
-          foreach ($target in @("v51", "v52", "v53", "v54", "v55", "vjit")) {
+          foreach ($target in @("v51", "v52", "v53", "v54", "v55", "vjit", "vluau")) {
             Place (Find-Output "selenite_${target}_win64.dll") "windows/x64/selenite_${target}_win64.dll"
             Place (Find-Output "selenite_${target}_win86.dll") "windows/x86/selenite_${target}_win86.dll"
             Place (Find-Output "selenite_${target}_linux64.so") "linux/x64/selenite_${target}_linux64.so"
@@ -958,7 +1122,7 @@ jobs:
               "$root/NOTICE",
               "$root/THIRD_PARTY_NOTICES.md"
             )
-            foreach ($target in @("v51", "v52", "v53", "v54", "v55", "vjit")) {
+            foreach ($target in @("v51", "v52", "v53", "v54", "v55", "vjit", "vluau")) {
               $required += "$root/windows/x64/selenite_${target}_win64.dll"
               $required += "$root/windows/x86/selenite_${target}_win86.dll"
               $required += "$root/linux/x64/selenite_${target}_linux64.so"

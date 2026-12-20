@@ -62,35 +62,6 @@
         "SELENITE_STATIC_DEPS": "OFF",
         "SELENITE_STATIC_STDLIB": "OFF",
         "SELENITE_BUILD_BENCHMARKS": "OFF",
-        "SELENITE_ENABLE_RTC": "OFF",
-        "SELENITE_REQUIRE_TLS": "ON",
-        "SELENITE_REQUIRE_SODIUM": "ON",
-        "SELENITE_REQUIRE_HTTP2": "ON",
-        "SELENITE_REQUIRE_ZLIB": "ON",
-        "SELENITE_REQUIRE_BROTLI": "ON",
-        "SELENITE_REQUIRE_ZSTD": "ON"
-      },
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "Linux"
-      }
-    },
-    {
-      "name": "linux-x64-rtc-asan",
-      "displayName": "Linux x64 RTC ASan+UBSan",
-      "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/linux-x64-rtc-asan",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer -g",
-        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer -g",
-        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
-        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined",
-        "SELENITE_STATIC_DEPS": "OFF",
-        "SELENITE_STATIC_STDLIB": "OFF",
-        "SELENITE_BUILD_BENCHMARKS": "OFF",
         "SELENITE_ENABLE_RTC": "ON",
         "SELENITE_REQUIRE_RTC": "ON",
         "SELENITE_REQUIRE_TLS": "ON",
@@ -190,11 +161,7 @@
       "displayName": "Linux x64 ASan+UBSan",
       "configurePreset": "linux-x64-asan"
     },
-    {
-      "name": "linux-x64-rtc-asan-build",
-      "displayName": "Linux x64 RTC ASan+UBSan",
-      "configurePreset": "linux-x64-rtc-asan"
-    },
+
     {
       "name": "linux-x64-tsan-build",
       "displayName": "Linux x64 TSan",

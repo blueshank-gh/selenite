@@ -715,6 +715,7 @@ selenite_add_target(selenite_v53 DYN_SOL_USE_LUA53 lua/5.3)
 selenite_add_target(selenite_v54 DYN_SOL_USE_LUA54 lua/5.4)
 selenite_add_target(selenite_v55 DYN_SOL_USE_LUA55 lua/5.5)
 selenite_add_target(selenite_vjit DYN_SOL_USE_LUAJIT lua/jit)
+selenite_add_target(selenite_vluau DYN_SOL_USE_LUAU lua/luau)
 
 include(CTest)
 if(BUILD_TESTING)

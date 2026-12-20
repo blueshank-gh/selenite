@@ -22,13 +22,40 @@ if(MSVC AND SELENITE_MSVC_STATIC_RUNTIME)
 endif()
 
 set(SELENITE_TEST_LUA "" CACHE FILEPATH "Path to a Lua shared library used by the dyn_sol resolution test")
+set(SELENITE_TEST_LUAU "" CACHE FILEPATH "Path to a Luau shared library used by Luau test targets")
 
-if(WIN32 AND NOT SELENITE_TEST_LUA)
+if(WIN32)
     set(_selenite_bundled_luajit "${PROJECT_SOURCE_DIR}/test-runtimes/luajit/lua51.dll")
-    if(EXISTS "${_selenite_bundled_luajit}")
-        set(SELENITE_TEST_LUA "${_selenite_bundled_luajit}")
-        message(STATUS "using bundled LuaJIT runtime: ${SELENITE_TEST_LUA}")
-    endif()
+    set(_selenite_bundled_luau "${PROJECT_SOURCE_DIR}/test-runtimes/luau/Luau.dll")
+    set(_selenite_lua51_default "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.1.5/lua51.dll")
+    set(_selenite_lua52_default "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.2.4/lua52.dll")
+    set(_selenite_lua53_default "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.3.6/lua53.dll")
+    set(_selenite_lua54_default "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.4.7/lua54.dll")
+    set(_selenite_lua55_default "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.5.1/lua55.dll")
+else()
+    set(_selenite_bundled_luajit "${PROJECT_SOURCE_DIR}/test-runtimes/luajit/libluajit.so")
+    set(_selenite_bundled_luau "${PROJECT_SOURCE_DIR}/test-runtimes/luau/libluau.so")
+    set(_selenite_lua51_default "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.1.5/liblua51.so")
+    set(_selenite_lua52_default "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.2.4/liblua52.so")
+    set(_selenite_lua53_default "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.3.6/liblua53.so")
+    set(_selenite_lua54_default "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.4.7/liblua54.so")
+    set(_selenite_lua55_default "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.5.1/liblua55.so")
+endif()
+
+set(SELENITE_TEST_LUA51 "${_selenite_lua51_default}" CACHE FILEPATH "Lua 5.1 runtime library for per-version e2e tests")
+set(SELENITE_TEST_LUA52 "${_selenite_lua52_default}" CACHE FILEPATH "Lua 5.2 runtime library for per-version e2e tests")
+set(SELENITE_TEST_LUA53 "${_selenite_lua53_default}" CACHE FILEPATH "Lua 5.3 runtime library for per-version e2e tests")
+set(SELENITE_TEST_LUA54 "${_selenite_lua54_default}" CACHE FILEPATH "Lua 5.4 runtime library for per-version e2e tests")
+set(SELENITE_TEST_LUA55 "${_selenite_lua55_default}" CACHE FILEPATH "Lua 5.5 runtime library for per-version e2e tests")
+
+if(NOT SELENITE_TEST_LUA AND EXISTS "${_selenite_bundled_luajit}")
+    set(SELENITE_TEST_LUA "${_selenite_bundled_luajit}")
+    message(STATUS "using bundled LuaJIT runtime: ${SELENITE_TEST_LUA}")
+endif()
+
+if(NOT SELENITE_TEST_LUAU AND EXISTS "${_selenite_bundled_luau}")
+    set(SELENITE_TEST_LUAU "${_selenite_bundled_luau}")
+    message(STATUS "using bundled Luau runtime: ${SELENITE_TEST_LUAU}")
 endif()
 
 if(NOT SELENITE_TEST_LUA)
@@ -50,7 +77,38 @@ else()
     add_test(NAME dyn_sol_symbol_resolution COMMAND selenite_dyn_sol_test)
 endif()
 
-foreach(target selenite_v51 selenite_v52 selenite_v53 selenite_v54 selenite_v55 selenite_vjit)
+add_executable(selenite_dyn_sol_test_luau
+    dyn_sol_resolve_test.cpp
+    ${PROJECT_SOURCE_DIR}/third_party/dyn_sol/dyn_sol_core.cpp
+)
+target_compile_definitions(selenite_dyn_sol_test_luau PRIVATE
+    DYN_SOL_ENABLE
+    DYN_SOL_USE_LUAU
+)
+target_include_directories(selenite_dyn_sol_test_luau PRIVATE
+    ${PROJECT_SOURCE_DIR}/third_party
+    ${PROJECT_SOURCE_DIR}/third_party/dyn_sol
+    ${PROJECT_SOURCE_DIR}/third_party/dyn_sol/lua/luau
+)
+target_compile_features(selenite_dyn_sol_test_luau PRIVATE cxx_std_20)
+set_target_properties(selenite_dyn_sol_test_luau PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(selenite_dyn_sol_test_luau PRIVATE ${CMAKE_DL_LIBS})
+endif()
+if(MSVC AND SELENITE_MSVC_STATIC_RUNTIME)
+    set_property(TARGET selenite_dyn_sol_test_luau PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+if(SELENITE_TEST_LUAU)
+    add_test(NAME dyn_sol_symbol_resolution_luau
+        COMMAND selenite_dyn_sol_test_luau --lua "${SELENITE_TEST_LUAU}"
+    )
+else()
+    add_test(NAME dyn_sol_symbol_resolution_luau COMMAND selenite_dyn_sol_test_luau)
+endif()
+
+foreach(target selenite_v51 selenite_v52 selenite_v53 selenite_v54 selenite_v55 selenite_vjit selenite_vluau)
     add_test(NAME artifact_${target}
         COMMAND ${CMAKE_COMMAND}
             -DARTIFACT=$<TARGET_FILE:${target}>
@@ -421,6 +479,68 @@ target_link_libraries(selenite_runtime_io_pool_test PRIVATE Threads::Threads)
 add_test(NAME runtime_io_pool COMMAND selenite_runtime_io_pool_test)
 set_tests_properties(runtime_io_pool PROPERTIES TIMEOUT 30)
 
+function(selenite_add_runtime_test_variant target source_file lua_define lua_includedir test_name)
+    add_executable(${target}
+        ${source_file}
+        ${PROJECT_SOURCE_DIR}/src/selenite_runtime.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_runtime_core.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_runtime_lua.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_runtime_async.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_io_pool.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_event.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_raw.cpp
+        ${PROJECT_SOURCE_DIR}/third_party/dyn_sol/dyn_sol_core.cpp
+    )
+    target_compile_definitions(${target} PRIVATE
+        DYN_SOL_ENABLE
+        DYN_SOL_USE_HEADERS
+        DYN_SOL_USE_DEFINES
+        ${lua_define}
+        SELENITE_ENABLE_TLS=0
+        SELENITE_ENABLE_HTTP2=0
+        SELENITE_ENABLE_ZLIB=0
+        SELENITE_ENABLE_SODIUM=0
+        SELENITE_ENABLE_RTC=0
+        ASIO_STANDALONE
+        ASIO_NO_DEPRECATED
+    )
+    if(WIN32)
+        target_compile_definitions(${target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+    endif()
+    target_include_directories(${target} PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/third_party
+        ${PROJECT_SOURCE_DIR}/third_party/dyn_sol/lua/${lua_includedir}
+        ${PROJECT_SOURCE_DIR}/third_party/asio/include
+    )
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    set_target_properties(${target} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+    )
+    if(MSVC AND SELENITE_MSVC_STATIC_RUNTIME)
+        set_property(TARGET ${target} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+    if(WIN32)
+        target_link_libraries(${target} PRIVATE ws2_32 mswsock)
+    endif()
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+    target_link_libraries(${target} PRIVATE Threads::Threads)
+    if(SELENITE_TEST_LUAU)
+        add_test(NAME ${test_name}
+            COMMAND ${target} --lua "${SELENITE_TEST_LUAU}"
+        )
+    else()
+        add_test(NAME ${test_name} COMMAND ${target})
+    endif()
+    set_tests_properties(${test_name} PROPERTIES TIMEOUT 30)
+endfunction()
+
+selenite_add_runtime_test_variant(selenite_runtime_event_test_luau runtime_event_layer_test.cpp DYN_SOL_USE_LUAU luau runtime_event_layer_luau)
+selenite_add_runtime_test_variant(selenite_runtime_io_pool_test_luau runtime_io_pool_test.cpp DYN_SOL_USE_LUAU luau runtime_io_pool_luau)
+
 function(selenite_add_e2e_host target lua_define lua_includedir host_version)
     add_executable(${target}
         e2e_host_test.cpp
@@ -462,13 +582,12 @@ function(selenite_add_e2e_host target lua_define lua_includedir host_version)
 endfunction()
 
 selenite_add_e2e_host(selenite_e2e_host DYN_SOL_USE_LUAJIT jit 51)
-
-if(WIN32)
-    selenite_add_e2e_host(selenite_e2e_host_v52 DYN_SOL_USE_LUA52 5.2 52)
-    selenite_add_e2e_host(selenite_e2e_host_v53 DYN_SOL_USE_LUA53 5.3 53)
-    selenite_add_e2e_host(selenite_e2e_host_v54 DYN_SOL_USE_LUA54 5.4 54)
-    selenite_add_e2e_host(selenite_e2e_host_v55 DYN_SOL_USE_LUA55 5.5 55)
-endif()
+selenite_add_e2e_host(selenite_e2e_host_luau DYN_SOL_USE_LUAU luau 750)
+selenite_add_e2e_host(selenite_e2e_host_v51 DYN_SOL_USE_LUA51 5.1 51)
+selenite_add_e2e_host(selenite_e2e_host_v52 DYN_SOL_USE_LUA52 5.2 52)
+selenite_add_e2e_host(selenite_e2e_host_v53 DYN_SOL_USE_LUA53 5.3 53)
+selenite_add_e2e_host(selenite_e2e_host_v54 DYN_SOL_USE_LUA54 5.4 54)
+selenite_add_e2e_host(selenite_e2e_host_v55 DYN_SOL_USE_LUA55 5.5 55)
 
 if(SELENITE_TEST_LUA)
     add_test(NAME e2e_raw_echo
@@ -1087,12 +1206,6 @@ else()
     endif()
 endif()
 
-if(WIN32)
-    set(SELENITE_TEST_LUA52 "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.2.4/lua52.dll" CACHE FILEPATH "Lua 5.2 runtime DLL for per-version e2e tests")
-    set(SELENITE_TEST_LUA53 "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.3.6/lua53.dll" CACHE FILEPATH "Lua 5.3 runtime DLL for per-version e2e tests")
-    set(SELENITE_TEST_LUA54 "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.4.7/lua54.dll" CACHE FILEPATH "Lua 5.4 runtime DLL for per-version e2e tests")
-    set(SELENITE_TEST_LUA55 "${PROJECT_SOURCE_DIR}/test-runtimes/lua-5.5.1/lua55.dll" CACHE FILEPATH "Lua 5.5 runtime DLL for per-version e2e tests")
-
     set(_selenite_e2e_cases
         "raw_echo|e2e_echo.lua|none"
         "http|e2e_http.lua|none"
@@ -1124,7 +1237,7 @@ if(WIN32)
         "shutdown_pending|e2e_shutdown_pending.lua|none"
     )
 
-    foreach(_version 52 53 54 55)
+    foreach(_version 51 52 53 54 55)
         set(_runtime_var "SELENITE_TEST_LUA${_version}")
         set(_runtime "${${_runtime_var}}")
         if(EXISTS "${_runtime}")
@@ -1156,7 +1269,7 @@ if(WIN32)
         endif()
     endforeach()
 
-    foreach(_version 52 53 54 55)
+    foreach(_version 51 52 53 54 55)
         set(_runtime_var "SELENITE_TEST_LUA${_version}")
         set(_runtime "${${_runtime_var}}")
         if(EXISTS "${_runtime}")
@@ -1193,7 +1306,7 @@ if(WIN32)
     endforeach()
 
     if(SELENITE_ENABLE_TLS AND SELENITE_ENABLE_HTTP2)
-        foreach(_version 52 53 54 55)
+        foreach(_version 51 52 53 54 55)
             set(_runtime_var "SELENITE_TEST_LUA${_version}")
             set(_runtime "${${_runtime_var}}")
             if(EXISTS "${_runtime}")
@@ -1220,4 +1333,109 @@ if(WIN32)
             endif()
         endforeach()
     endif()
-endif()
+
+    if(EXISTS "${SELENITE_TEST_LUAU}")
+        message(STATUS "e2e Luau runtime: ${SELENITE_TEST_LUAU}")
+        function(selenite_add_luau_e2e name script)
+            add_test(NAME e2e_luau_${name}
+                COMMAND selenite_e2e_host_luau
+                    --lua "${SELENITE_TEST_LUAU}"
+                    --module $<TARGET_FILE:selenite_vluau>
+                    ${ARGN}
+                    --script "${CMAKE_CURRENT_SOURCE_DIR}/${script}"
+            )
+        endfunction()
+
+        foreach(_case IN LISTS _selenite_e2e_cases)
+            string(REPLACE "|" ";" _parts "${_case}")
+            list(GET _parts 0 _name)
+            list(GET _parts 1 _script)
+            list(GET _parts 2 _extra)
+            if(_extra STREQUAL "none")
+                selenite_add_luau_e2e(${_name} ${_script})
+            else()
+                selenite_add_luau_e2e(${_name} ${_script} ${_extra})
+            endif()
+        endforeach()
+
+        selenite_add_luau_e2e(shutdown e2e_shutdown.lua)
+        selenite_add_luau_e2e(shutdown_gmod e2e_shutdown.lua --gmod-close)
+        selenite_add_luau_e2e(raw_shutdown e2e_raw_shutdown.lua)
+        selenite_add_luau_e2e(raw_shutdown_gmod e2e_raw_shutdown.lua --gmod-close)
+        selenite_add_luau_e2e(raw_stress e2e_raw_stress.lua)
+        selenite_add_luau_e2e(release e2e_release.lua)
+        selenite_add_luau_e2e(runtime_io e2e_runtime_io.lua)
+        selenite_add_luau_e2e(endpoint_cache e2e_endpoint_cache.lua)
+        selenite_add_luau_e2e(errors e2e_errors.lua)
+        selenite_add_luau_e2e(security e2e_security.lua)
+        selenite_add_luau_e2e(robustness e2e_robustness.lua)
+        selenite_add_luau_e2e(ws_handshake e2e_ws_handshake.lua)
+        selenite_add_luau_e2e(ws_ordering e2e_ws_ordering.lua)
+        selenite_add_luau_e2e(http_ws e2e_http_ws.lua)
+        selenite_add_luau_e2e(mq e2e_mq.lua)
+        selenite_add_luau_e2e(mq_reconnect e2e_mq_reconnect.lua)
+        selenite_add_luau_e2e(nats e2e_nats.lua)
+        selenite_add_luau_e2e(nats_js e2e_nats_js.lua)
+        selenite_add_luau_e2e(nats_reconnect e2e_nats_reconnect.lua)
+        selenite_add_luau_e2e(nats_auth e2e_nats_auth.lua)
+        selenite_add_luau_e2e(raw_sharded e2e_raw_sharded.lua)
+        selenite_add_luau_e2e(ws_tls e2e_ws_tls.lua)
+        selenite_add_luau_e2e(rpc_tls e2e_rpc_tls.lua)
+
+        foreach(_name http_compression http_sessions sharded_stress robustness ws_tls rpc_tls)
+            if(TEST e2e_luau_${_name})
+                set_tests_properties(e2e_luau_${_name} PROPERTIES
+                    TIMEOUT 120
+                    ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
+                )
+            endif()
+        endforeach()
+
+        set_tests_properties(e2e_luau_raw_stress PROPERTIES TIMEOUT 120)
+        set_tests_properties(e2e_luau_runtime_io e2e_luau_endpoint_cache PROPERTIES TIMEOUT 60)
+        set_tests_properties(e2e_luau_shutdown e2e_luau_shutdown_gmod e2e_luau_raw_shutdown e2e_luau_raw_shutdown_gmod PROPERTIES TIMEOUT 30)
+        set_tests_properties(e2e_luau_mq e2e_luau_mq_reconnect e2e_luau_nats e2e_luau_nats_js e2e_luau_nats_reconnect e2e_luau_nats_auth PROPERTIES TIMEOUT 120)
+
+        foreach(_workers 1 2 4)
+            selenite_add_luau_e2e(sharded_shutdown_w${_workers} e2e_sharded_shutdown.lua)
+            set_tests_properties(e2e_luau_sharded_shutdown_w${_workers} PROPERTIES
+                TIMEOUT 30
+                ENVIRONMENT "SELENITE_IO_THREADS=${_workers};SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
+            )
+        endforeach()
+
+        if(SELENITE_ENABLE_TLS AND SELENITE_ENABLE_HTTP2)
+            selenite_add_luau_e2e(http2 e2e_http2.lua)
+            selenite_add_luau_e2e(http2_sharded e2e_http2_sharded.lua)
+            set_tests_properties(e2e_luau_http2 PROPERTIES
+                TIMEOUT 60
+                ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
+            )
+            set_tests_properties(e2e_luau_http2_sharded PROPERTIES
+                TIMEOUT 120
+                ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
+            )
+        endif()
+        if(SELENITE_ENABLE_TLS AND NOT SELENITE_ENABLE_HTTP2)
+            selenite_add_luau_e2e(http2_off e2e_http2_off.lua)
+            set_tests_properties(e2e_luau_http2_off PROPERTIES
+                TIMEOUT 60
+                ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
+            )
+        endif()
+        if(NOT SELENITE_ENABLE_HTTP3)
+            selenite_add_luau_e2e(http3_unavailable e2e_http3_unavailable.lua)
+            set_tests_properties(e2e_luau_http3_unavailable PROPERTIES TIMEOUT 30)
+        endif()
+        if(SELENITE_ENABLE_SODIUM)
+            selenite_add_luau_e2e(sodium e2e_sodium.lua)
+        endif()
+        if(SELENITE_ENABLE_RTC)
+            selenite_add_luau_e2e(rtc e2e_rtc.lua)
+            selenite_add_luau_e2e(rtc_cycles e2e_rtc_cycles.lua --cycles 3 --gmod-close)
+            set_tests_properties(e2e_luau_rtc PROPERTIES TIMEOUT 60)
+            set_tests_properties(e2e_luau_rtc_cycles PROPERTIES TIMEOUT 120)
+        endif()
+    else()
+        message(STATUS "e2e Luau runtime not found at ${SELENITE_TEST_LUAU}; Luau e2e tests disabled")
+    endif()

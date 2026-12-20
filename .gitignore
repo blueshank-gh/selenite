@@ -64,6 +64,8 @@ desktop.ini
 *.ps1
 *.bat
 *.sh
+!tests/build_runtimes.ps1
+!tests/build_runtimes.sh
 
 # Local wiki checkout
 /wiki/

@@ -725,7 +725,7 @@ namespace selenite
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<RpcServerState>*>(luaL_checkudata(L, 1, "selenite.rpc.server"))->state;
                         const std::size_t count = state->server ? state->server->io_workers() : state->io_workers;
-                        lua_pushinteger(L, static_cast<lua_Integer>(count));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(count));
                         return 1;
                     };
                 }
@@ -733,7 +733,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<RpcServerState>*>(luaL_checkudata(L, 1, "selenite.rpc.server"))->state;
-                        lua_pushinteger(L, static_cast<lua_Integer>(state->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(state->id));
                         return 1;
                     };
                 }

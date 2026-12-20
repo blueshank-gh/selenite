@@ -92,13 +92,29 @@ namespace selenite
             return lua_yield(L, 1);
         }
 
+        void nats_kvop_luau_dtor(lua_State*, void* memory)
+        {
+            NatsKvOpBox* box = static_cast<NatsKvOpBox*>(memory);
+            std::shared_ptr<NatsKvOp> op = std::move(box->op);
+            box->~NatsKvOpBox();
+            if (!op)
+            {
+                return;
+            }
+            auto cleanup = [op](lua_State* L) { op->release(L); };
+            if (op->runtime)
+            {
+                op->runtime->defer_gc_cleanup(std::move(cleanup));
+            }
+            else
+            {
+                cleanup(nullptr);
+            }
+        }
+
         void push_kvop_userdata(lua_State* L, const std::shared_ptr<NatsKvOp>& op)
         {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(NatsKvOpBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(NatsKvOpBox));
-#endif
+            void* memory = new_userdata_box<NatsKvOpBox>(L, &nats_kvop_luau_dtor);
             new (memory) NatsKvOpBox{ op };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.nats.kvop");
             lua_setmetatable(L, -2);
@@ -266,8 +282,8 @@ namespace selenite
                 lua_pushstring(L, "invalid_argument");
                 return 2;
             }
-            long long revision = static_cast<long long>(lua_tointeger(L, 4));
-            if (revision < 0)
+            long long revision = 0;
+            if (!lua_to_int64(L, 4, revision) || revision < 0)
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
@@ -441,7 +457,7 @@ namespace selenite
                 revision = std::strtoll(sequence.c_str(), nullptr, 10);
             }
             push_string(L, completion.payload);
-            lua_pushinteger(L, static_cast<lua_Integer>(revision));
+            push_lua_integer(L, revision);
             lua_call(L, 2, 0);
             return 0;
         }
@@ -493,7 +509,7 @@ namespace selenite
             {
                 seq = sequence->get<long long>();
             }
-            lua_pushinteger(L, static_cast<lua_Integer>(seq));
+            push_lua_integer(L, seq);
             lua_call(L, 1, 0);
             return 0;
         }
@@ -536,7 +552,7 @@ namespace selenite
                 return 0;
             }
             long long revision = std::strtoll(sequence.c_str(), nullptr, 10);
-            lua_pushinteger(L, static_cast<lua_Integer>(revision));
+            push_lua_integer(L, revision);
             lua_call(L, 1, 0);
             return 0;
         }
@@ -638,7 +654,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto kv = check_kv(L, 1);
-                        lua_pushinteger(L, static_cast<lua_Integer>(kv->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(kv->id));
                         return 1;
                     };
                 }

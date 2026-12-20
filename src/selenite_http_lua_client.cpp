@@ -457,7 +457,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<HttpRequestState>*>(luaL_checkudata(L, 1, "selenite.http.request"))->state;
-                        lua_pushinteger(L, static_cast<lua_Integer>(state->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(state->id));
                         return 1;
                     };
                 }
@@ -715,7 +715,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<HttpStreamState>*>(luaL_checkudata(L, 1, "selenite.http.stream"))->state;
-                        lua_pushinteger(L, static_cast<lua_Integer>(state->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(state->id));
                         return 1;
                     };
                 }

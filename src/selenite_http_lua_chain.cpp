@@ -24,11 +24,7 @@ namespace selenite
 
         void push_http_chain_link(lua_State* L, const std::shared_ptr<HttpChainState>& chain)
         {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(HttpChainLinkBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(HttpChainLinkBox));
-#endif
+            void* memory = new_userdata_box<HttpChainLinkBox>(L, &simple_box_luau_dtor<HttpChainLinkBox>);
             new (memory) HttpChainLinkBox{ chain };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.chainlink");
             lua_setmetatable(L, -2);
@@ -62,6 +58,7 @@ namespace selenite
         struct HttpNextBox
         {
             std::shared_ptr<HttpStageControl> stage;
+            std::weak_ptr<Runtime> runtime;
         };
 
         int http_next_gc(lua_State* L)
@@ -79,16 +76,37 @@ namespace selenite
             return 0;
         }
 
+        void http_next_luau_dtor(lua_State*, void* memory)
+        {
+            HttpNextBox* box = static_cast<HttpNextBox*>(memory);
+            std::shared_ptr<HttpStageControl> stage = std::move(box->stage);
+            std::weak_ptr<Runtime> runtime = box->runtime;
+            box->~HttpNextBox();
+            if (!stage)
+            {
+                return;
+            }
+            stage->active = false;
+            auto cleanup = [stage](lua_State* L) {
+                stage->active = false;
+                unref_ref(L, stage->next_error_ref);
+            };
+            if (auto rt = runtime.lock())
+            {
+                rt->defer_gc_cleanup(std::move(cleanup));
+            }
+            else
+            {
+                cleanup(nullptr);
+            }
+        }
+
         int http_stage_next(lua_State* L);
 
         void push_http_next(lua_State* L, const std::shared_ptr<HttpStageControl>& stage)
         {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(HttpNextBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(HttpNextBox));
-#endif
-            new (memory) HttpNextBox{ stage };
+            void* memory = new_userdata_box<HttpNextBox>(L, &http_next_luau_dtor);
+            new (memory) HttpNextBox{ stage, get_runtime(L) };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.next");
             lua_setmetatable(L, -2);
             lua_pushcclosure(L, &http_stage_next, 1);

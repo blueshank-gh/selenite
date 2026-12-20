@@ -463,7 +463,11 @@ namespace selenite
             int status = 401;
             if (lua_type(L, 2) == LUA_TNUMBER)
             {
-                status = static_cast<int>(lua_tointeger(L, 2));
+                long long parsed = 0;
+                if (lua_to_int64(L, 2, parsed))
+                {
+                    status = static_cast<int>(parsed);
+                }
                 if (status < 100 || status > 599)
                 {
                     status = 401;
@@ -527,11 +531,7 @@ namespace selenite
 
         void push_ws_handshake_userdata(lua_State* L, const std::shared_ptr<HandshakeFlow>& flow)
         {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(HandshakeBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(HandshakeBox));
-#endif
+            void* memory = new_userdata_box<HandshakeBox>(L, &simple_box_luau_dtor<HandshakeBox>);
             new (memory) HandshakeBox{ flow };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.ws.handshake");
             lua_setmetatable(L, -2);
@@ -770,7 +770,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<WsSocketState>*>(luaL_checkudata(L, 1, "selenite.ws.socket"))->state;
-                        lua_pushinteger(L, static_cast<lua_Integer>(state->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(state->id));
                         return 1;
                     };
                 }
@@ -839,7 +839,7 @@ namespace selenite
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<WsServerState>*>(luaL_checkudata(L, 1, "selenite.ws.server"))->state;
                         const std::size_t count = state->server ? state->server->io_workers() : state->io_workers;
-                        lua_pushinteger(L, static_cast<lua_Integer>(count));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(count));
                         return 1;
                     };
                 }
@@ -847,7 +847,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<WsServerState>*>(luaL_checkudata(L, 1, "selenite.ws.server"))->state;
-                        lua_pushinteger(L, static_cast<lua_Integer>(state->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(state->id));
                         return 1;
                     };
                 }
@@ -1053,12 +1053,12 @@ namespace selenite
             std::size_t len = 0;
             const char* value = lua_tolstring(L, 1, &len);
             host.assign(value, len);
-            port = static_cast<int>(luaL_checkinteger(L, 2));
+            port = check_lua_int32(L, 2);
             options_index = 3;
         }
         else if (lua_type(L, 1) == LUA_TNUMBER)
         {
-            port = static_cast<int>(luaL_checkinteger(L, 1));
+            port = check_lua_int32(L, 1);
             options_index = 2;
         }
         else if (lua_istable(L, 1))

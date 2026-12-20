@@ -294,6 +294,9 @@ namespace selenite
         std::deque<std::shared_ptr<TaskState>> ready_tasks;
         std::uint64_t next_task_id = 1;
 
+        std::mutex gc_cleanup_mutex;
+        std::vector<std::function<void(lua_State*)>> gc_cleanups;
+
         std::shared_ptr<TaskState> start_task(
             lua_State* L, int nargs, std::function<void(lua_State*, lua_State*)> on_complete,
             std::function<void(lua_State*, const std::string&, const std::string&)> on_error);
@@ -305,6 +308,9 @@ namespace selenite
 
         void start();
         void shutdown(lua_State* L);
+        void defer_gc_cleanup(std::function<void(lua_State*)> fn);
+        void drain_gc_cleanups(lua_State* L);
+        void abandon_gc_cleanups();
         bool post(RuntimeCallback fn);
         bool post_completion(RuntimeCallback fn);
         bool post(StabilizedEvent event);

@@ -89,6 +89,17 @@ namespace selenite
             return 0;
         }
 
+        void runtime_sentinel_luau_dtor(lua_State*, void* memory)
+        {
+            RuntimeSentinel* box = static_cast<RuntimeSentinel*>(memory);
+            std::shared_ptr<Runtime> runtime = std::move(box->runtime);
+            box->~RuntimeSentinel();
+            if (runtime)
+            {
+                runtime->shutdown(nullptr);
+            }
+        }
+
         void ensure_sentinel_metatable(lua_State* L)
         {
             if (luaL_newmetatable(L, "selenite.runtime.sentinel") != 0)

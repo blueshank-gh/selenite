@@ -134,12 +134,12 @@ namespace selenite
             std::size_t len = 0;
             const char* value = lua_tolstring(L, 1, &len);
             host.assign(value, len);
-            port = static_cast<int>(luaL_checkinteger(L, 2));
+            port = check_lua_int32(L, 2);
             options_index = 3;
         }
         else if (lua_type(L, 1) == LUA_TNUMBER)
         {
-            port = static_cast<int>(luaL_checkinteger(L, 1));
+            port = check_lua_int32(L, 1);
             options_index = 2;
         }
         else if (lua_istable(L, 1))

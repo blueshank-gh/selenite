@@ -1,4 +1,5 @@
 #include "selenite_buffer.hpp"
+#include "selenite_lua_util.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -239,7 +240,7 @@ namespace selenite
         int buffer_write_u8(lua_State* L)
         {
             BufferData* buffer = check_buffer(L, 1);
-            lua_Integer value = luaL_checkinteger(L, 2);
+            long long value = lua_util::check_lua_int64(L, 2);
             buffer->bytes.push_back(static_cast<std::uint8_t>(value));
             lua_pushvalue(L, 1);
             return 1;
@@ -248,7 +249,7 @@ namespace selenite
         int buffer_write_i8(lua_State* L)
         {
             BufferData* buffer = check_buffer(L, 1);
-            lua_Integer value = luaL_checkinteger(L, 2);
+            long long value = lua_util::check_lua_int64(L, 2);
             buffer->bytes.push_back(static_cast<std::uint8_t>(static_cast<std::int8_t>(value)));
             lua_pushvalue(L, 1);
             return 1;
@@ -257,7 +258,7 @@ namespace selenite
         int buffer_write_u16(lua_State* L)
         {
             BufferData* buffer = check_buffer(L, 1);
-            lua_Integer value = luaL_checkinteger(L, 2);
+            long long value = lua_util::check_lua_int64(L, 2);
             bool little = buffer->little;
             std::string error;
             if (!option_endian(L, 3, little, error))
@@ -272,7 +273,7 @@ namespace selenite
         int buffer_write_i16(lua_State* L)
         {
             BufferData* buffer = check_buffer(L, 1);
-            lua_Integer value = luaL_checkinteger(L, 2);
+            long long value = lua_util::check_lua_int64(L, 2);
             bool little = buffer->little;
             std::string error;
             if (!option_endian(L, 3, little, error))
@@ -302,7 +303,7 @@ namespace selenite
         int buffer_write_i32(lua_State* L)
         {
             BufferData* buffer = check_buffer(L, 1);
-            lua_Integer value = luaL_checkinteger(L, 2);
+            long long value = lua_util::check_lua_int64(L, 2);
             bool little = buffer->little;
             std::string error;
             if (!option_endian(L, 3, little, error))
@@ -659,7 +660,7 @@ namespace selenite
         int buffer_len(lua_State* L)
         {
             BufferData* buffer = check_buffer(L, 1);
-            lua_pushinteger(L, static_cast<lua_Integer>(buffer->bytes.size()));
+            push_int64(L, static_cast<std::int64_t>(buffer->bytes.size()));
             return 1;
         }
 
@@ -667,7 +668,7 @@ namespace selenite
         {
             BufferData* buffer = check_buffer(L, 1);
             const std::size_t remaining = buffer->cursor >= buffer->bytes.size() ? 0 : buffer->bytes.size() - buffer->cursor;
-            lua_pushinteger(L, static_cast<lua_Integer>(remaining));
+            push_int64(L, static_cast<std::int64_t>(remaining));
             return 1;
         }
 
@@ -858,32 +859,38 @@ namespace selenite
 
             if (lua_type(L, 2) != LUA_TNUMBER)
             {
-                return luaL_error(L, "buffer index must be a number");
+                luaL_error(L, "buffer index must be a number");
+                return 0;
             }
             const lua_Number key = lua_tonumber(L, 2);
             if (key != std::floor(key) || key < 1.0)
             {
-                return luaL_error(L, "buffer index must be a positive integer");
+                luaL_error(L, "buffer index must be a positive integer");
+                return 0;
             }
             if (key > static_cast<lua_Number>(k_max_buffer_bytes))
             {
-                return luaL_error(L, "buffer index is too large");
+                luaL_error(L, "buffer index is too large");
+                return 0;
             }
 
             if (lua_type(L, 3) != LUA_TNUMBER)
             {
-                return luaL_error(L, "buffer value must be a number");
+                luaL_error(L, "buffer value must be a number");
+                return 0;
             }
             const lua_Number value = lua_tonumber(L, 3);
             if (value != std::floor(value) || value < 0.0 || value > 255.0)
             {
-                return luaL_error(L, "buffer value must be an integer from 0 to 255");
+                luaL_error(L, "buffer value must be an integer from 0 to 255");
+                return 0;
             }
 
             const std::size_t index = static_cast<std::size_t>(key);
             if (index > k_max_buffer_bytes)
             {
-                return luaL_error(L, "buffer index exceeds the maximum size");
+                luaL_error(L, "buffer index exceeds the maximum size");
+                return 0;
             }
             if (index > buffer->bytes.size())
             {
@@ -893,7 +900,8 @@ namespace selenite
                 }
                 catch (const std::exception&)
                 {
-                    return luaL_error(L, "out of memory");
+                    luaL_error(L, "out of memory");
+                    return 0;
                 }
             }
             buffer->bytes[index - 1] = static_cast<std::uint8_t>(value);
@@ -903,7 +911,7 @@ namespace selenite
         int buffer_length_meta(lua_State* L)
         {
             BufferData* buffer = check_buffer(L, 1);
-            lua_pushinteger(L, static_cast<lua_Integer>(buffer->bytes.size()));
+            push_int64(L, static_cast<std::int64_t>(buffer->bytes.size()));
             return 1;
         }
     } // namespace
@@ -963,12 +971,7 @@ namespace selenite
             return fail(L, "invalid_argument", error);
         }
 
-        void* memory = nullptr;
-#if defined(DYN_SOL_USE_LUA54)
-        memory = lua_newuserdatauv(L, sizeof(BufferBox), 0);
-#else
-        memory = lua_newuserdata(L, sizeof(BufferBox));
-#endif
+        void* memory = lua_util::new_userdata_box<BufferBox>(L, &lua_util::simple_box_luau_dtor<BufferBox>);
         BufferBox* box = new (memory) BufferBox();
         box->data.little = little;
         if (capacity > 0)

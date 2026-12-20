@@ -128,7 +128,7 @@ namespace selenite
             lua_setfield(L, -2, "message");
             lua_pushstring(L, "nats");
             lua_setfield(L, -2, "module");
-            lua_pushinteger(L, static_cast<lua_Integer>(handle));
+            push_lua_unsigned(L, static_cast<unsigned long long>(handle));
             lua_setfield(L, -2, "handle");
         }
 
@@ -514,7 +514,7 @@ namespace selenite
                 const unsigned long long number = value.get<unsigned long long>();
                 if (number <= 9223372036854775807ULL)
                 {
-                    lua_pushinteger(L, static_cast<lua_Integer>(static_cast<long long>(number)));
+                    push_lua_integer(L, static_cast<long long>(number));
                 }
                 else
                 {
@@ -528,7 +528,7 @@ namespace selenite
                 if (number >= static_cast<long long>(std::numeric_limits<lua_Integer>::min())
                     && number <= static_cast<long long>(std::numeric_limits<lua_Integer>::max()))
                 {
-                    lua_pushinteger(L, static_cast<lua_Integer>(number));
+                    push_lua_integer(L, number);
                 }
                 else
                 {
@@ -606,13 +606,13 @@ namespace selenite
                 auto code = error.find("code");
                 if (code != error.end() && code->is_number())
                 {
-                    lua_pushinteger(L, static_cast<lua_Integer>(code->get<long long>()));
+                    push_lua_integer(L, code->get<long long>());
                     lua_setfield(L, -2, "api_code");
                 }
                 auto err_code = error.find("err_code");
                 if (err_code != error.end() && err_code->is_number())
                 {
-                    lua_pushinteger(L, static_cast<lua_Integer>(err_code->get<long long>()));
+                    push_lua_integer(L, err_code->get<long long>());
                     lua_setfield(L, -2, "api_error_code");
                 }
                 auto type = error.find("type");

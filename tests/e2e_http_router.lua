@@ -330,6 +330,8 @@ do
 end
 collectgarbage("collect")
 collectgarbage("collect")
+selenite.runtime()
+collectgarbage("collect")
 assert(weak.middleware == nil and weak.error_middleware == nil and weak.route_middleware == nil and weak.handler == nil,
     "router references leaked after collection")
 print("router registry cleanup ok")
@@ -362,6 +364,8 @@ print("mounted router gc survival ok")
 server:close()
 pump_until(function() return false end, 0.05)
 collectgarbage("collect")
+collectgarbage("collect")
+selenite.runtime()
 collectgarbage("collect")
 assert(mounted_weak.middleware == nil and mounted_weak.handler == nil, "server leaked mounted router callbacks after close")
 print("mounted router close cleanup ok")

@@ -56,13 +56,29 @@ namespace selenite
             return static_cast<StateBox<NatsObjectState>*>(luaL_checkudata(L, index, "selenite.nats.object_store"))->state;
         }
 
+        void nats_objectop_luau_dtor(lua_State*, void* memory)
+        {
+            NatsObjectOpBox* box = static_cast<NatsObjectOpBox*>(memory);
+            std::shared_ptr<NatsObjectOp> op = std::move(box->op);
+            box->~NatsObjectOpBox();
+            if (!op)
+            {
+                return;
+            }
+            auto cleanup = [op](lua_State* L) { op->release(L); };
+            if (op->runtime)
+            {
+                op->runtime->defer_gc_cleanup(std::move(cleanup));
+            }
+            else
+            {
+                cleanup(nullptr);
+            }
+        }
+
         void push_objectop_userdata(lua_State* L, const std::shared_ptr<NatsObjectOp>& op)
         {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(NatsObjectOpBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(NatsObjectOpBox));
-#endif
+            void* memory = new_userdata_box<NatsObjectOpBox>(L, &nats_objectop_luau_dtor);
             new (memory) NatsObjectOpBox{ op };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.nats.objectop");
             lua_setmetatable(L, -2);
@@ -590,7 +606,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto obj = check_object(L, 1);
-                        lua_pushinteger(L, static_cast<lua_Integer>(obj->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(obj->id));
                         return 1;
                     };
                 }

@@ -15,6 +15,7 @@
 #include <iterator>
 #include <limits>
 
+#include "selenite_lua_util.hpp"
 #include "selenite_runtime_internal.hpp"
 
 namespace selenite
@@ -35,8 +36,7 @@ namespace selenite
 
         ensure_sentinel_metatable(L);
 
-        lua_newuserdata(L, sizeof(RuntimeSentinel));
-        void* memory = lua_touserdata(L, -1);
+        void* memory = lua_util::new_userdata_box<RuntimeSentinel>(L, &runtime_sentinel_luau_dtor);
         new (memory) RuntimeSentinel{ rt };
         lua_getfield(L, LUA_REGISTRYINDEX, "selenite.runtime.sentinel");
         lua_setmetatable(L, -2);
@@ -72,7 +72,7 @@ namespace selenite
 
     void unref_ref(lua_State* L, int& ref)
     {
-        if (ref != LUA_NOREF && ref != LUA_REFNIL)
+        if (ref != LUA_NOREF && ref != LUA_REFNIL && L != nullptr)
         {
             luaL_unref(L, LUA_REGISTRYINDEX, ref);
         }
@@ -138,6 +138,11 @@ namespace selenite
     void unref_self_reference(lua_State* L, int& ref)
     {
         if (ref == LUA_NOREF || ref == LUA_REFNIL)
+        {
+            ref = LUA_NOREF;
+            return;
+        }
+        if (L == nullptr)
         {
             ref = LUA_NOREF;
             return;
@@ -323,8 +328,8 @@ namespace selenite
                 lua_getfield(L, options_index, "max_events");
                 if (lua_type(L, -1) == LUA_TNUMBER)
                 {
-                    long long value = static_cast<long long>(lua_tointeger(L, -1));
-                    if (value > 0)
+                    long long value = 0;
+                    if (lua_util::lua_to_int64(L, -1, value) && value > 0)
                     {
                         options.max_events = static_cast<std::size_t>(value);
                     }
@@ -333,8 +338,8 @@ namespace selenite
                 lua_getfield(L, options_index, "max_tasks");
                 if (lua_type(L, -1) == LUA_TNUMBER)
                 {
-                    long long value = static_cast<long long>(lua_tointeger(L, -1));
-                    if (value > 0)
+                    long long value = 0;
+                    if (lua_util::lua_to_int64(L, -1, value) && value > 0)
                     {
                         options.max_tasks = static_cast<std::size_t>(value);
                     }
@@ -349,9 +354,9 @@ namespace selenite
         void push_runtime_pump_stats(lua_State* L, const RuntimeStats& stats, std::size_t drained, std::size_t handles)
         {
             push_runtime_stats(L, stats);
-            lua_pushinteger(L, static_cast<lua_Integer>(drained));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(drained));
             lua_setfield(L, -2, "drained");
-            lua_pushinteger(L, static_cast<lua_Integer>(handles));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(handles));
             lua_setfield(L, -2, "handles");
         }
 
@@ -390,8 +395,10 @@ namespace selenite
 
         RuntimePumpOptions options = read_runtime_pump_options(L, *rt, options_index);
         g_in_runtime = true;
+        rt->drain_gc_cleanups(L);
         std::size_t drained = rt->drain(options.max_events);
         rt->resume_ready_tasks(L, options.max_tasks);
+        rt->drain_gc_cleanups(L);
         g_in_runtime = false;
 
         push_runtime_pump_stats(L, rt->stats(), drained, rt->handle_count());
@@ -418,8 +425,10 @@ namespace selenite
 
         RuntimePumpOptions options = read_runtime_pump_options(L, *rt, options_index);
         g_in_runtime = true;
+        rt->drain_gc_cleanups(L);
         std::size_t drained = rt->drain(options.max_events);
         rt->resume_ready_tasks(L, options.max_tasks);
+        rt->drain_gc_cleanups(L);
         std::vector<CallbackError> errors = rt->take_errors();
         dispatch_runtime_errors(L, *rt, errors, false);
         g_in_runtime = false;
@@ -469,23 +478,23 @@ namespace selenite
         void push_runtime_stats(lua_State* L, const RuntimeStats& stats)
         {
             lua_createtable(L, 0, 18);
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.queued));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.queued));
             lua_setfield(L, -2, "queued");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.completions));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.completions));
             lua_setfield(L, -2, "completions");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.capacity));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.capacity));
             lua_setfield(L, -2, "capacity");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.max_events));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.max_events));
             lua_setfield(L, -2, "max_events");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.max_tasks));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.max_tasks));
             lua_setfield(L, -2, "max_tasks");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.errors_pending));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.errors_pending));
             lua_setfield(L, -2, "errors_pending");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.errors_dropped));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.errors_dropped));
             lua_setfield(L, -2, "errors_dropped");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.errors_total));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.errors_total));
             lua_setfield(L, -2, "errors_total");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.dropped));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.dropped));
             lua_setfield(L, -2, "dropped");
             lua_pushstring(L, stats.overflow == queue_overflow_mode::error ? "error" : "drop");
             lua_setfield(L, -2, "overflow");
@@ -494,25 +503,25 @@ namespace selenite
                 lua_pushstring(L, "queue_full");
                 lua_setfield(L, -2, "last_error");
             }
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.io_workers));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.io_workers));
             lua_setfield(L, -2, "io_workers");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_budget));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.cpu_budget));
             lua_setfield(L, -2, "cpu_budget");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_workers));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.cpu_workers));
             lua_setfield(L, -2, "cpu_workers");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_workers_requested));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.cpu_workers_requested));
             lua_setfield(L, -2, "cpu_workers_requested");
             lua_pushboolean(L, stats.cpu_force ? 1 : 0);
             lua_setfield(L, -2, "cpu_force");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_pool_submissions));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.cpu_pool_submissions));
             lua_setfield(L, -2, "cpu_pool_submissions");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_inline_fallbacks));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.cpu_inline_fallbacks));
             lua_setfield(L, -2, "cpu_inline_fallbacks");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_queue_waits));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.cpu_queue_waits));
             lua_setfield(L, -2, "cpu_queue_waits");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_cancellations));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.cpu_cancellations));
             lua_setfield(L, -2, "cpu_cancellations");
-            lua_pushinteger(L, static_cast<lua_Integer>(stats.cpu_rejected_jobs));
+            lua_util::push_lua_unsigned(L, static_cast<unsigned long long>(stats.cpu_rejected_jobs));
             lua_setfield(L, -2, "cpu_rejected_jobs");
         }
     } // namespace
@@ -609,8 +618,8 @@ namespace selenite
                 lua_pushstring(L, "capacity must be a positive integer");
                 return 3;
             }
-            lua_Integer value = lua_tointeger(L, -1);
-            if (value < 1 || static_cast<std::size_t>(value) > k_max_queue_capacity)
+            long long value = 0;
+            if (!lua_util::lua_to_int64(L, -1, value) || value < 1 || static_cast<unsigned long long>(value) > k_max_queue_capacity)
             {
                 lua_pop(L, 1);
                 lua_pushnil(L);

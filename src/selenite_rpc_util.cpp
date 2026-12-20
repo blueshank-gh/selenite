@@ -455,7 +455,7 @@ namespace selenite
                 unsigned long long number = value.get<unsigned long long>();
                 if (number <= 9223372036854775807ULL)
                 {
-                    lua_pushinteger(L, static_cast<lua_Integer>(static_cast<long long>(number)));
+                    push_lua_integer(L, static_cast<long long>(number));
                 }
                 else
                 {
@@ -466,15 +466,7 @@ namespace selenite
             if (value.is_number_integer())
             {
                 long long number = value.get<long long>();
-                if (number >= static_cast<long long>(std::numeric_limits<lua_Integer>::min())
-                    && number <= static_cast<long long>(std::numeric_limits<lua_Integer>::max()))
-                {
-                    lua_pushinteger(L, static_cast<lua_Integer>(number));
-                }
-                else
-                {
-                    lua_pushnumber(L, static_cast<lua_Number>(number));
-                }
+                push_lua_integer(L, number);
                 return true;
             }
             if (value.is_number_float())
@@ -598,7 +590,11 @@ namespace selenite
             }
             else if (lua_type(L, -1) == LUA_TNUMBER)
             {
-                code = static_cast<long>(lua_tointeger(L, -1));
+                long long parsed = 0;
+                if (lua_to_int64(L, -1, parsed))
+                {
+                    code = static_cast<long>(parsed);
+                }
             }
             lua_pop(L, 1);
 

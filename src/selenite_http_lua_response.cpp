@@ -22,6 +22,7 @@ namespace selenite
         struct HttpResponseBox
         {
             std::shared_ptr<HttpResponse> response;
+            std::weak_ptr<Runtime> runtime;
         };
     } // namespace net_detail
 
@@ -113,14 +114,31 @@ namespace selenite
 
     namespace net_detail
     {
+        void http_response_luau_dtor(lua_State*, void* memory)
+        {
+            HttpResponseBox* box = static_cast<HttpResponseBox*>(memory);
+            std::shared_ptr<HttpResponse> response = std::move(box->response);
+            std::weak_ptr<Runtime> runtime = box->runtime;
+            box->~HttpResponseBox();
+            if (!response)
+            {
+                return;
+            }
+            auto cleanup = [response](lua_State* L) { finish_http_drain_waiter(L, response->drain_waiter, false); };
+            if (auto rt = runtime.lock())
+            {
+                rt->defer_gc_cleanup(std::move(cleanup));
+            }
+            else
+            {
+                cleanup(nullptr);
+            }
+        }
+
         void push_http_response_userdata(lua_State* L, const std::shared_ptr<HttpResponse>& response)
         {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(HttpResponseBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(HttpResponseBox));
-#endif
-            new (memory) HttpResponseBox{ response };
+            void* memory = new_userdata_box<HttpResponseBox>(L, &http_response_luau_dtor);
+            new (memory) HttpResponseBox{ response, get_runtime(L) };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.response");
             lua_setmetatable(L, -2);
         }
@@ -148,7 +166,7 @@ namespace selenite
                 lua_pushstring(L, "finished");
                 return 2;
             }
-            lua_Integer status = luaL_checkinteger(L, 2);
+            long long status = check_lua_int64(L, 2);
             if (status < 100 || status > 599)
             {
                 lua_pushnil(L);
@@ -366,13 +384,14 @@ namespace selenite
             int status = box->response->request_method == "POST" ? 303 : 302;
             if (!lua_isnoneornil(L, 3))
             {
-                status = static_cast<int>(luaL_checkinteger(L, 3));
-                if (status < 300 || status > 399)
+                const long long parsed_status = check_lua_int64(L, 3);
+                if (parsed_status < 300 || parsed_status > 399)
                 {
                     lua_pushnil(L);
                     lua_pushstring(L, "invalid_argument");
                     return 2;
                 }
+                status = static_cast<int>(parsed_status);
             }
             set_or_replace_header(box->response->headers, "location", location);
             box->response->status = status;
@@ -421,13 +440,14 @@ namespace selenite
             lua_getfield(L, options_index, "max_age");
             if (!lua_isnil(L, -1))
             {
-                if (lua_type(L, -1) != LUA_TNUMBER)
+                long long max_age = 0;
+                if (!lua_to_int64(L, -1, max_age))
                 {
                     lua_pop(L, 1);
                     return false;
                 }
                 header += "; Max-Age=";
-                header += std::to_string(static_cast<long long>(lua_tointeger(L, -1)));
+                header += std::to_string(max_age);
             }
             lua_pop(L, 1);
             lua_getfield(L, options_index, "expires");
@@ -435,7 +455,12 @@ namespace selenite
             {
                 if (lua_type(L, -1) == LUA_TNUMBER)
                 {
-                    std::string formatted = http_date_string(static_cast<long long>(lua_tointeger(L, -1)));
+                    long long expires_at = 0;
+                    std::string formatted;
+                    if (lua_to_int64(L, -1, expires_at))
+                    {
+                        formatted = http_date_string(expires_at);
+                    }
                     if (formatted.empty())
                     {
                         lua_pop(L, 1);

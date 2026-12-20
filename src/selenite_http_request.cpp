@@ -238,7 +238,9 @@ namespace selenite
 
         long long http_request_server_cap(lua_State* L)
         {
-            return static_cast<long long>(lua_tointeger(L, lua_upvalueindex(1)));
+            long long value = 0;
+            lua_to_int64(L, lua_upvalueindex(1), value);
+            return value;
         }
 
         int http_request_json(lua_State* L)
@@ -424,10 +426,10 @@ namespace selenite
             lua_pushboolean(L, data.secure ? 1 : 0);
             lua_setfield(L, -2, "secure");
 
-            lua_pushinteger(L, static_cast<lua_Integer>(max_body_bytes));
+            push_lua_unsigned(L, static_cast<unsigned long long>(max_body_bytes));
             lua_pushcclosure(L, &http_request_json, 1);
             lua_setfield(L, -2, "json");
-            lua_pushinteger(L, static_cast<lua_Integer>(max_body_bytes));
+            push_lua_unsigned(L, static_cast<unsigned long long>(max_body_bytes));
             lua_pushcclosure(L, &http_request_form, 1);
             lua_setfield(L, -2, "form");
         }

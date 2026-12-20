@@ -15,6 +15,7 @@
 #include <iterator>
 #include <limits>
 
+#include "selenite_lua_util.hpp"
 #include "selenite_runtime_internal.hpp"
 
 namespace selenite
@@ -60,11 +61,7 @@ namespace selenite
         void push_await_context(lua_State* L, const std::shared_ptr<AwaitContext>& context)
         {
             ensure_await_metatable(L);
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(AwaitContextBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(AwaitContextBox));
-#endif
+            void* memory = lua_util::new_userdata_box<AwaitContextBox>(L, &lua_util::simple_box_luau_dtor<AwaitContextBox>);
             new (memory) AwaitContextBox{ context };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.await.context");
             lua_setmetatable(L, -2);
@@ -90,7 +87,9 @@ namespace selenite
 
         int resume_coroutine(lua_State* co, int nargs)
         {
-#if defined(DYN_SOL_USE_LUA54)
+#if defined(DYN_SOL_USE_LUAU)
+            return lua_resume(co, nullptr, nargs);
+#elif defined(DYN_SOL_USE_LUA54)
             int nresults = 0;
             return lua_resume(co, nullptr, nargs, &nresults);
 #elif defined(DYN_SOL_USE_LUA52) || defined(DYN_SOL_USE_LUA53)
@@ -176,11 +175,7 @@ namespace selenite
         void push_task_resume_box(lua_State* L, const std::shared_ptr<TaskState>& task)
         {
             ensure_task_resume_metatable(L);
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(TaskResumeBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(TaskResumeBox));
-#endif
+            void* memory = lua_util::new_userdata_box<TaskResumeBox>(L, &lua_util::simple_box_luau_dtor<TaskResumeBox>);
             new (memory) TaskResumeBox{ task };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.task.resume");
             lua_setmetatable(L, -2);
@@ -222,6 +217,7 @@ namespace selenite
                 return;
             }
             g_in_runtime = true;
+            rt->drain_gc_cleanups(L);
             rt->drain(rt->pump_max_events());
             rt->resume_ready_tasks(L, rt->pump_max_tasks());
             if (rt->on_error_ref != LUA_NOREF)
@@ -229,6 +225,7 @@ namespace selenite
                 std::vector<CallbackError> errors = rt->take_errors();
                 dispatch_runtime_errors(L, *rt, errors, true);
             }
+            rt->drain_gc_cleanups(L);
             g_in_runtime = false;
         }
 
@@ -279,12 +276,12 @@ namespace selenite
                         asio::post(rt->io, [timer_local]() { timer_local->cancel(); });
                     }
                 }
-                release_refs();
+                release_refs(nullptr);
             }
 
-            void release_refs()
+            void release_refs(lua_State* L)
             {
-                if (lua_owner == nullptr)
+                if (L == nullptr)
                 {
                     value_ref = LUA_NOREF;
                     error_ref = LUA_NOREF;
@@ -292,45 +289,47 @@ namespace selenite
                     on_result_refs.clear();
                     on_error_refs.clear();
                     on_settle_refs.clear();
+                    lua_owner = nullptr;
                     return;
                 }
                 if (value_ref != LUA_NOREF)
                 {
-                    luaL_unref(lua_owner, LUA_REGISTRYINDEX, value_ref);
+                    luaL_unref(L, LUA_REGISTRYINDEX, value_ref);
                     value_ref = LUA_NOREF;
                 }
                 if (error_ref != LUA_NOREF)
                 {
-                    luaL_unref(lua_owner, LUA_REGISTRYINDEX, error_ref);
+                    luaL_unref(L, LUA_REGISTRYINDEX, error_ref);
                     error_ref = LUA_NOREF;
                 }
                 for (auto& waiter : waiters)
                 {
                     if (waiter.resume_ref != LUA_NOREF)
                     {
-                        luaL_unref(lua_owner, LUA_REGISTRYINDEX, waiter.resume_ref);
+                        luaL_unref(L, LUA_REGISTRYINDEX, waiter.resume_ref);
                         waiter.resume_ref = LUA_NOREF;
                     }
                 }
                 waiters.clear();
                 for (int& ref : on_result_refs)
                 {
-                    luaL_unref(lua_owner, LUA_REGISTRYINDEX, ref);
+                    luaL_unref(L, LUA_REGISTRYINDEX, ref);
                     ref = LUA_NOREF;
                 }
                 on_result_refs.clear();
                 for (int& ref : on_error_refs)
                 {
-                    luaL_unref(lua_owner, LUA_REGISTRYINDEX, ref);
+                    luaL_unref(L, LUA_REGISTRYINDEX, ref);
                     ref = LUA_NOREF;
                 }
                 on_error_refs.clear();
                 for (int& ref : on_settle_refs)
                 {
-                    luaL_unref(lua_owner, LUA_REGISTRYINDEX, ref);
+                    luaL_unref(L, LUA_REGISTRYINDEX, ref);
                     ref = LUA_NOREF;
                 }
                 on_settle_refs.clear();
+                lua_owner = nullptr;
             }
 
             void push_ref(lua_State* L, int ref) const
@@ -395,14 +394,32 @@ namespace selenite
             lua_pop(L, 1);
         }
 
+        void promise_box_luau_dtor(lua_State*, void* memory)
+        {
+            PromiseBox* box = static_cast<PromiseBox*>(memory);
+            std::shared_ptr<PromiseState> state = std::move(box->state);
+            box->~PromiseBox();
+            if (!state)
+            {
+                return;
+            }
+            state->closed.store(true);
+            auto cleanup = [state](lua_State* L) { state->release_refs(L); };
+            if (auto rt = state->runtime.lock())
+            {
+                rt->remove_event_target(state->id);
+                rt->defer_gc_cleanup(std::move(cleanup));
+            }
+            else
+            {
+                cleanup(nullptr);
+            }
+        }
+
         void push_promise_userdata(lua_State* L, const std::shared_ptr<PromiseState>& state)
         {
             ensure_promise_metatable(L);
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(PromiseBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(PromiseBox));
-#endif
+            void* memory = lua_util::new_userdata_box<PromiseBox>(L, &promise_box_luau_dtor);
             new (memory) PromiseBox{ state };
             luaL_getmetatable(L, "selenite.util.promise");
             lua_setmetatable(L, -2);
@@ -501,11 +518,7 @@ namespace selenite
         void push_promise_weak_box(lua_State* L, const std::shared_ptr<PromiseState>& state)
         {
             ensure_promise_weak_metatable(L);
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(PromiseWeakBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(PromiseWeakBox));
-#endif
+            void* memory = lua_util::new_userdata_box<PromiseWeakBox>(L, &lua_util::simple_box_luau_dtor<PromiseWeakBox>);
             new (memory) PromiseWeakBox{ state };
             luaL_getmetatable(L, "selenite.util.promise.weak");
             lua_setmetatable(L, -2);
@@ -1116,8 +1129,7 @@ namespace selenite
                     {
                         rt->remove_event_target(state->id);
                     }
-                    state->release_refs();
-                    state->lua_owner = nullptr;
+                    state->release_refs(L);
                 }
                 box->~PromiseBox();
             }

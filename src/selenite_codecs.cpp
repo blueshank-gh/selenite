@@ -1,4 +1,5 @@
 #include "selenite_codecs.hpp"
+#include "selenite_lua_util.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -232,7 +233,7 @@ namespace selenite
                 const unsigned long long number = value.get<unsigned long long>();
                 if (number <= 9223372036854775807ULL)
                 {
-                    lua_pushinteger(L, static_cast<lua_Integer>(static_cast<long long>(number)));
+                    lua_util::push_lua_integer(L, static_cast<long long>(number));
                 }
                 else
                 {
@@ -243,15 +244,7 @@ namespace selenite
             if (value.is_number_integer())
             {
                 const long long number = value.get<long long>();
-                if (number >= static_cast<long long>(std::numeric_limits<lua_Integer>::min())
-                    && number <= static_cast<long long>(std::numeric_limits<lua_Integer>::max()))
-                {
-                    lua_pushinteger(L, static_cast<lua_Integer>(number));
-                }
-                else
-                {
-                    lua_pushnumber(L, static_cast<lua_Number>(number));
-                }
+                lua_util::push_lua_integer(L, number);
                 return true;
             }
             if (value.is_number_float())
@@ -1790,8 +1783,8 @@ namespace selenite
             }
             if (lua_type(L, -1) == LUA_TNUMBER)
             {
-                const long long value = static_cast<long long>(lua_tointeger(L, -1));
-                if (value < 1 || value > 1000000)
+                long long value = 0;
+                if (!lua_util::lua_to_int64(L, -1, value) || value < 1 || value > 1000000)
                 {
                     lua_pop(L, 1);
                     return fail(L, "invalid_argument", "depth_limit must be between 1 and 1000000");
@@ -1808,8 +1801,8 @@ namespace selenite
             lua_getfield(L, 2, "max_input_bytes");
             if (lua_type(L, -1) == LUA_TNUMBER)
             {
-                const long long value = static_cast<long long>(lua_tointeger(L, -1));
-                if (value < 1)
+                long long value = 0;
+                if (!lua_util::lua_to_int64(L, -1, value) || value < 1)
                 {
                     lua_pop(L, 1);
                     return fail(L, "invalid_argument", "max_input_bytes must be positive");

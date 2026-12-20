@@ -11,6 +11,7 @@
 #include <asio.hpp>
 
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <deque>
 #include <memory>
@@ -29,15 +30,25 @@ namespace
 {
     int detect_runtime_version(const std::string& name)
     {
-        if (name.find("55") != std::string::npos)
+        std::string lower = name;
+        for (char& c : lower)
+        {
+            if (c >= 'A' && c <= 'Z')
+            {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        if (lower.find("luau") != std::string::npos)
+            return 750;
+        if (lower.find("55") != std::string::npos)
             return 55;
-        if (name.find("54") != std::string::npos)
+        if (lower.find("54") != std::string::npos)
             return 54;
-        if (name.find("53") != std::string::npos)
+        if (lower.find("53") != std::string::npos)
             return 53;
-        if (name.find("52") != std::string::npos)
+        if (lower.find("52") != std::string::npos)
             return 52;
-        if (name.find("51") != std::string::npos || name.find("jit") != std::string::npos)
+        if (lower.find("51") != std::string::npos || lower.find("jit") != std::string::npos)
             return 51;
         return 0;
     }
@@ -54,6 +65,8 @@ namespace
                 return "5.4";
             case 55:
                 return "5.5";
+            case 750:
+                return "Luau";
             default:
                 return "5.1/LuaJIT";
         }
@@ -290,6 +303,173 @@ namespace
         return value;
     }
 
+    using module_open_function = int (*)(lua_State*);
+    module_open_function g_luau_module_open = nullptr;
+
+    int luau_package_loadlib(lua_State* L)
+    {
+        const char* symbol = lua_tostring(L, 2);
+        if (g_luau_module_open != nullptr && symbol != nullptr && std::strcmp(symbol, "luaopen_selenite") == 0)
+        {
+            lua_pushcclosure(L, g_luau_module_open, 0);
+            return 1;
+        }
+        lua_pushnil(L);
+        lua_pushstring(L, "module not found");
+        return 2;
+    }
+
+    int luau_require(lua_State* L)
+    {
+        std::size_t len = 0;
+        const char* name = luaL_checklstring(L, 1, &len);
+        if (name == nullptr)
+        {
+            lua_pushnil(L);
+            return 1;
+        }
+        int top = lua_gettop(L);
+        lua_getglobal(L, "package");
+        lua_getfield(L, -1, "loaded");
+        int loaded = lua_gettop(L);
+        lua_getfield(L, loaded, name);
+        if (lua_type(L, -1) != LUA_TNIL)
+        {
+            return 1;
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, -2, "preload");
+        lua_getfield(L, -1, name);
+        if (lua_type(L, -1) != LUA_TFUNCTION)
+        {
+            lua_settop(L, top);
+            lua_pushnil(L);
+            return 1;
+        }
+        lua_pushlstring(L, name, len);
+        lua_call(L, 1, 1);
+        lua_pushvalue(L, -1);
+        lua_setfield(L, loaded, name);
+        return 1;
+    }
+
+    int luau_os_getenv(lua_State* L)
+    {
+        const char* name = lua_tostring(L, 1);
+        if (name == nullptr)
+        {
+            lua_pushnil(L);
+            return 1;
+        }
+        const char* value = std::getenv(name);
+        if (value == nullptr)
+        {
+            lua_pushnil(L);
+        }
+        else
+        {
+            lua_pushstring(L, value);
+        }
+        return 1;
+    }
+
+    int luau_collectgarbage(lua_State* L)
+    {
+        const char* option = lua_tostring(L, 1);
+        if (option == nullptr || std::strcmp(option, "collect") == 0 || std::strcmp(option, "step") == 0)
+        {
+            lua_gc(L, LUA_GCCOLLECT, 0);
+        }
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+
+    int luau_io_file_read(lua_State* L)
+    {
+        lua_pushvalue(L, lua_upvalueindex(1));
+        return 1;
+    }
+
+    int luau_io_file_close(lua_State* L)
+    {
+        return 0;
+    }
+
+    int luau_io_open(lua_State* L)
+    {
+        const char* path = lua_tostring(L, 1);
+        if (path == nullptr)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "invalid path");
+            return 2;
+        }
+        FILE* file = std::fopen(path, "rb");
+        if (file == nullptr)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, std::strerror(errno));
+            return 2;
+        }
+        std::string data;
+        char buffer[4096];
+        for (;;)
+        {
+            std::size_t got = std::fread(buffer, 1, sizeof(buffer), file);
+            if (got > 0)
+            {
+                data.append(buffer, got);
+            }
+            if (got < sizeof(buffer))
+            {
+                break;
+            }
+        }
+        std::fclose(file);
+        lua_createtable(L, 0, 2);
+        lua_pushlstring(L, data.data(), data.size());
+        lua_pushcclosure(L, &luau_io_file_read, 1);
+        lua_setfield(L, -2, "read");
+        lua_pushcclosure(L, &luau_io_file_close, 0);
+        lua_setfield(L, -2, "close");
+        return 1;
+    }
+
+    void install_luau_shims(lua_State* L)
+    {
+        int top = lua_gettop(L);
+        lua_newtable(L);
+        int pkg = lua_gettop(L);
+        lua_newtable(L);
+        lua_setfield(L, pkg, "preload");
+        lua_newtable(L);
+        lua_setfield(L, pkg, "loaded");
+        lua_pushcclosure(L, &luau_package_loadlib, 0);
+        lua_setfield(L, pkg, "loadlib");
+        lua_pushvalue(L, pkg);
+        lua_setglobal(L, "package");
+        lua_pushcclosure(L, &luau_require, 0);
+        lua_setglobal(L, "require");
+        lua_pushcclosure(L, &luau_collectgarbage, 0);
+        lua_setglobal(L, "collectgarbage");
+        lua_newtable(L);
+        lua_pushcclosure(L, &luau_io_open, 0);
+        lua_setfield(L, -2, "open");
+        lua_setglobal(L, "io");
+        lua_getglobal(L, "os");
+        if (!lua_istable(L, -1))
+        {
+            lua_pop(L, 1);
+            lua_newtable(L);
+            lua_pushvalue(L, -1);
+            lua_setglobal(L, "os");
+        }
+        lua_pushcclosure(L, &luau_os_getenv, 0);
+        lua_setfield(L, -2, "getenv");
+        lua_pop(L, 1);
+        lua_settop(L, top);
+    }
+
     bool file_exists(const std::string& path)
     {
         FILE* f = std::fopen(path.c_str(), "rb");
@@ -303,16 +483,26 @@ namespace
 
     std::string guess_module(const std::string& lua_path, const std::string& exe_dir)
     {
+        std::string lower = lua_path;
+        for (char& c : lower)
+        {
+            if (c >= 'A' && c <= 'Z')
+            {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
         std::string tag = "vjit";
-        if (lua_path.find("55") != std::string::npos)
+        if (lower.find("luau") != std::string::npos)
+            tag = "vluau";
+        else if (lower.find("55") != std::string::npos)
             tag = "v55";
-        else if (lua_path.find("54") != std::string::npos)
+        else if (lower.find("54") != std::string::npos)
             tag = "v54";
-        else if (lua_path.find("53") != std::string::npos)
+        else if (lower.find("53") != std::string::npos)
             tag = "v53";
-        else if (lua_path.find("52") != std::string::npos)
+        else if (lower.find("52") != std::string::npos)
             tag = "v52";
-        else if (lua_path.find("51") != std::string::npos || lua_path.find("jit") != std::string::npos)
+        else if (lower.find("51") != std::string::npos || lower.find("jit") != std::string::npos)
             tag = "vjit";
 
 #if defined(_WIN32)
@@ -462,8 +652,9 @@ int main(int argc, char** argv)
         stream_server.stop();
         return 1;
     }
-    using open_function = int (*)(lua_State*);
+    using open_function = module_open_function;
     open_function module_open = reinterpret_cast<open_function>(find_symbol(module, "luaopen_selenite"));
+    g_luau_module_open = module_open;
     if (module_open == nullptr)
     {
         std::printf("FAIL: module does not export luaopen_selenite\n");
@@ -495,6 +686,9 @@ int main(int argc, char** argv)
             return 1;
         }
         luaL_openlibs(L);
+#if SELENITE_HOST_VERSION == 750
+        install_luau_shims(L);
+#endif
 
         if (want_stream_server)
         {

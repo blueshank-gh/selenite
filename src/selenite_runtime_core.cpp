@@ -340,6 +340,62 @@ namespace selenite
         io_pool.start();
     }
 
+    void Runtime::defer_gc_cleanup(std::function<void(lua_State*)> fn)
+    {
+        if (!fn)
+        {
+            return;
+        }
+        bool abandoned = false;
+        {
+            std::lock_guard<std::mutex> lock(gc_cleanup_mutex);
+            if (closed.load())
+            {
+                abandoned = true;
+            }
+            else
+            {
+                gc_cleanups.push_back(std::move(fn));
+            }
+        }
+        if (abandoned)
+        {
+            fn(nullptr);
+        }
+    }
+
+    void Runtime::drain_gc_cleanups(lua_State* L)
+    {
+        std::vector<std::function<void(lua_State*)>> tasks;
+        {
+            std::lock_guard<std::mutex> lock(gc_cleanup_mutex);
+            tasks.swap(gc_cleanups);
+        }
+        for (auto& task : tasks)
+        {
+            if (task)
+            {
+                task(L);
+            }
+        }
+    }
+
+    void Runtime::abandon_gc_cleanups()
+    {
+        std::vector<std::function<void(lua_State*)>> tasks;
+        {
+            std::lock_guard<std::mutex> lock(gc_cleanup_mutex);
+            tasks.swap(gc_cleanups);
+        }
+        for (auto& task : tasks)
+        {
+            if (task)
+            {
+                task(nullptr);
+            }
+        }
+    }
+
     void Runtime::shutdown(lua_State* L)
     {
         if (closed.exchange(true))
@@ -347,6 +403,15 @@ namespace selenite
             return;
         }
         queue_cv.notify_all();
+
+        if (L != nullptr)
+        {
+            drain_gc_cleanups(L);
+        }
+        else
+        {
+            abandon_gc_cleanups();
+        }
         io_pool.begin_shutdown();
 
         std::vector<std::shared_ptr<Handle>> live;

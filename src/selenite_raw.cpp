@@ -292,6 +292,37 @@ namespace selenite
             return 0;
         }
 
+        void handle_luau_dtor(lua_State*, void* memory)
+        {
+            HandleBox* box = static_cast<HandleBox*>(memory);
+            std::shared_ptr<Handle> h = std::move(box->handle);
+            box->~HandleBox();
+            if (!h || h->closed.exchange(true))
+            {
+                return;
+            }
+            auto cleanup = [h](lua_State* L) {
+                std::shared_ptr<Runtime> rt = h->runtime.lock();
+                if (L != nullptr && rt)
+                {
+                    close_handle_from_owner(rt, h);
+                }
+                unref_all(L, *h);
+                if (rt && L != nullptr)
+                {
+                    rt->remove_handle(h->id, L);
+                }
+            };
+            if (auto rt = h->runtime.lock())
+            {
+                rt->defer_gc_cleanup(std::move(cleanup));
+            }
+            else
+            {
+                cleanup(nullptr);
+            }
+        }
+
         int set_handler(lua_State* L, int Handle::* slot)
         {
             std::shared_ptr<Handle> h = check_handle(L, 1);
@@ -355,7 +386,7 @@ namespace selenite
         int handle_id(lua_State* L)
         {
             std::shared_ptr<Handle> h = check_handle(L, 1);
-            lua_pushinteger(L, static_cast<lua_Integer>(h->id));
+            push_lua_unsigned(L, static_cast<unsigned long long>(h->id));
             return 1;
         }
 
@@ -457,7 +488,7 @@ namespace selenite
             const char* data = luaL_checklstring(L, 2, &len);
             std::size_t hostlen = 0;
             const char* host = luaL_checklstring(L, 3, &hostlen);
-            int port = static_cast<int>(luaL_checkinteger(L, 4));
+            int port = check_lua_int32(L, 4);
             std::string message(data, len);
             std::string hoststr(host, hostlen);
             std::shared_ptr<Runtime> rt = h->runtime.lock();
@@ -492,11 +523,7 @@ namespace selenite
 
     void push_handle_userdata(lua_State* L, const std::shared_ptr<Handle>& h, bool weak)
     {
-#if defined(DYN_SOL_USE_LUA54)
-        void* memory = lua_newuserdatauv(L, sizeof(HandleBox), 0);
-#else
-        void* memory = lua_newuserdata(L, sizeof(HandleBox));
-#endif
+        void* memory = new_userdata_box<HandleBox>(L, &handle_luau_dtor);
         new (memory) HandleBox{ h };
         lua_getfield(L, LUA_REGISTRYINDEX, "selenite.raw.handle");
         lua_setmetatable(L, -2);
@@ -954,7 +981,7 @@ namespace selenite
     {
         std::size_t hostlen = 0;
         const char* host = luaL_checklstring(L, 1, &hostlen);
-        int port = static_cast<int>(luaL_checkinteger(L, 2));
+        int port = check_lua_int32(L, 2);
         int handlers = 3;
         int options = lua_istable(L, 4) ? 4 : 3;
         RawSocketOptions sockopts;
@@ -1152,7 +1179,7 @@ namespace selenite
     {
         std::size_t hostlen = 0;
         const char* host = luaL_checklstring(L, 1, &hostlen);
-        int port = static_cast<int>(luaL_checkinteger(L, 2));
+        int port = check_lua_int32(L, 2);
         int handlers = 3;
         int options = lua_istable(L, 4) ? 4 : 3;
         RawSocketOptions sockopts;
@@ -1288,7 +1315,7 @@ namespace selenite
     {
         std::size_t hostlen = 0;
         const char* host = luaL_checklstring(L, 1, &hostlen);
-        int port = static_cast<int>(luaL_checkinteger(L, 2));
+        int port = check_lua_int32(L, 2);
         int handlers = 3;
         int options = lua_istable(L, 4) ? 4 : 3;
         RawSocketOptions sockopts;

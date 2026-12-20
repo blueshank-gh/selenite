@@ -51,11 +51,7 @@ namespace selenite
     {
         void push_js_message_userdata(lua_State* L, const std::shared_ptr<NatsJsMessage>& message)
         {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(NatsJsMessageBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(NatsJsMessageBox));
-#endif
+            void* memory = new_userdata_box<NatsJsMessageBox>(L, &simple_box_luau_dtor<NatsJsMessageBox>);
             new (memory) NatsJsMessageBox{ message };
             luaL_getmetatable(L, "selenite.nats.jsmsg");
             lua_setmetatable(L, -2);
@@ -580,7 +576,14 @@ namespace selenite
             json payload = json::object();
             if (lua_type(L, 3) == LUA_TNUMBER)
             {
-                payload["seq"] = static_cast<long long>(lua_tointeger(L, 3));
+                long long seq = 0;
+                if (!lua_to_int64(L, 3, seq))
+                {
+                    lua_pushnil(L);
+                    lua_pushstring(L, "invalid_argument");
+                    return 2;
+                }
+                payload["seq"] = seq;
             }
             else if (lua_istable(L, 3))
             {
@@ -623,8 +626,8 @@ namespace selenite
                 lua_pushstring(L, "invalid_argument");
                 return 2;
             }
-            long long seq = static_cast<long long>(lua_tointeger(L, 3));
-            if (seq < 0)
+            long long seq = 0;
+            if (!lua_to_int64(L, 3, seq) || seq < 0)
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
@@ -841,13 +844,29 @@ namespace selenite
             return pull;
         }
 
+        void nats_consumeop_luau_dtor(lua_State*, void* memory)
+        {
+            NatsConsumeOpBox* box = static_cast<NatsConsumeOpBox*>(memory);
+            std::shared_ptr<NatsConsumeOp> op = std::move(box->op);
+            box->~NatsConsumeOpBox();
+            if (!op)
+            {
+                return;
+            }
+            auto cleanup = [op](lua_State* L) { op->release(L); };
+            if (op->runtime)
+            {
+                op->runtime->defer_gc_cleanup(std::move(cleanup));
+            }
+            else
+            {
+                cleanup(nullptr);
+            }
+        }
+
         void push_consumeop_userdata(lua_State* L, const std::shared_ptr<NatsConsumeOp>& op)
         {
-#if defined(DYN_SOL_USE_LUA54)
-            void* memory = lua_newuserdatauv(L, sizeof(NatsConsumeOpBox), 0);
-#else
-            void* memory = lua_newuserdata(L, sizeof(NatsConsumeOpBox));
-#endif
+            void* memory = new_userdata_box<NatsConsumeOpBox>(L, &nats_consumeop_luau_dtor);
             new (memory) NatsConsumeOpBox{ op };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.nats.consumeop");
             lua_setmetatable(L, -2);
@@ -1264,7 +1283,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto js = check_js(L, 1);
-                        lua_pushinteger(L, static_cast<lua_Integer>(js->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(js->id));
                         return 1;
                     };
                 }
@@ -1298,7 +1317,7 @@ namespace selenite
             {
                 fn = [](lua_State* L) {
                     auto pull = check_pull(L, 1);
-                    lua_pushinteger(L, static_cast<lua_Integer>(pull->id));
+                    push_lua_unsigned(L, static_cast<unsigned long long>(pull->id));
                     return 1;
                 };
             }

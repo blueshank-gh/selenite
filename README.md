@@ -6,7 +6,7 @@
 
 <p align="center">
   <img alt="C++20" src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&amp;logoColor=white">
-  <img alt="Lua 5.1, 5.2, 5.3, 5.4, 5.5, and LuaJIT" src="https://img.shields.io/badge/Lua-5.1%20%7C%205.2%20%7C%205.3%20%7C%205.4%20%7C%205.5%20%7C%20LuaJIT-2C2D72?logo=lua&amp;logoColor=white">
+  <img alt="Lua 5.1, 5.2, 5.3, 5.4, 5.5, LuaJIT, and Luau" src="https://img.shields.io/badge/Lua-5.1%20%7C%205.2%20%7C%205.3%20%7C%205.4%20%7C%205.5%20%7C%20LuaJIT%20%7C%20Luau-2C2D72?logo=lua&amp;logoColor=white">
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue">
 </p>
 
@@ -25,14 +25,15 @@ The intended surface covers HTTP, WebSocket, raw TCP and UDP, RPC, message queue
 - Windows 10 or 11 on x86 or x64, or Linux on x86 or x64.
 - A C++20 compiler: MSVC 2022, GCC 12 or newer, or Clang 15 or newer.
 - CMake 3.25 or newer.
-- A host process that supplies Lua 5.1, 5.2, 5.3, 5.4, 5.5, or LuaJIT 2.1.
+- A host process that supplies Lua 5.1, 5.2, 5.3, 5.4, 5.5, LuaJIT 2.1, or Luau 0.750 or newer.
 - libcurl is required for the HTTP and RPC clients. Build it with HTTP/2 support for the full client feature set.
 - OpenSSL, libsodium, libdatachannel, zlib, Brotli, Zstandard, and nghttp2 are optional and enabled by default where applicable, the build disables the feature with a warning when the dependency is missing. Release builds link them statically when static archives are available.
 - The HTTP/2 server needs TLS and nghttp2, and is enabled by default when both are available. Set `SELENITE_NGHTTP2_ROOT` for a static nghttp2 prefix.
 - HTTP/3 needs a QUIC-capable TLS backend (OpenSSL 3.5.0 or newer), ngtcp2, and nghttp3, and is disabled by default with `SELENITE_ENABLE_HTTP3=OFF`. The server keeps HTTP/3 disabled with a warning when those requirements are unavailable.
 - No Lua runtime is bundled, the host provides the Lua binary or exports the Lua C API.
 
-The DynSOL submodule ships the Lua headers, and the module resolves host symbols at load time.
+The DynSOL submodule ships the Lua headers, and the module resolves host symbols at load time.\
+Luau hosts must export the VM C API and `luau_compile` from the module that DynSOL loads when Lua source loading is used for embedded helpers or source tests.
 
 ## Build
 

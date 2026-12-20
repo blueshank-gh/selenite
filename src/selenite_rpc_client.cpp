@@ -58,7 +58,7 @@ namespace selenite
             }
             lua_pushstring(L, "rpc");
             lua_setfield(L, -2, "module");
-            lua_pushinteger(L, static_cast<lua_Integer>(handle));
+            push_lua_unsigned(L, static_cast<unsigned long long>(handle));
             lua_setfield(L, -2, "handle");
         }
 
@@ -71,7 +71,7 @@ namespace selenite
             lua_setfield(L, -2, "message");
             lua_pushstring(L, "rpc");
             lua_setfield(L, -2, "module");
-            lua_pushinteger(L, static_cast<lua_Integer>(handle));
+            push_lua_unsigned(L, static_cast<unsigned long long>(handle));
             lua_setfield(L, -2, "handle");
         }
 
@@ -618,7 +618,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<RpcCallState>*>(luaL_checkudata(L, 1, "selenite.rpc.call"))->state;
-                        lua_pushinteger(L, static_cast<lua_Integer>(state->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(state->id));
                         return 1;
                     };
                 }
@@ -1013,7 +1013,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<RpcClientState>*>(luaL_checkudata(L, 1, "selenite.rpc.client"))->state;
-                        lua_pushinteger(L, static_cast<lua_Integer>(state->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(state->id));
                         return 1;
                     };
                 }

@@ -94,7 +94,8 @@ SELENITE_EXPORT int luaopen_selenite(lua_State* L)
     }
     if (failed)
     {
-        return lua_error(L);
+        lua_error(L);
+        return 0;
     }
     return result;
 }
@@ -172,7 +173,8 @@ GMOD_DLL_EXPORT int gmod13_open([[maybe_unused]] lua_State* L)
     }
     if (failed)
     {
-        return lua_error(L);
+        lua_error(L);
+        return 0;
     }
     return 0;
 }

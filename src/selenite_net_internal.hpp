@@ -96,6 +96,7 @@ namespace selenite
         struct HttpRouterBox
         {
             HttpRouterState state;
+            std::weak_ptr<Runtime> runtime;
         };
 
         struct WsRouteEntry

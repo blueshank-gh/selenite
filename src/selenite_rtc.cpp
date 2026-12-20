@@ -1433,7 +1433,7 @@ namespace selenite
             {
                 return push_rtc_error(L, stream);
             }
-            lua_pushinteger(L, static_cast<lua_Integer>(stream));
+            push_lua_integer(L, static_cast<long long>(stream));
             return 1;
         }
 
@@ -1451,7 +1451,7 @@ namespace selenite
             {
                 return push_rtc_error(L, amount);
             }
-            lua_pushinteger(L, static_cast<lua_Integer>(amount));
+            push_lua_integer(L, static_cast<long long>(amount));
             return 1;
         }
 
@@ -1469,7 +1469,7 @@ namespace selenite
             {
                 return push_rtc_error(L, size);
             }
-            lua_pushinteger(L, static_cast<lua_Integer>(size));
+            push_lua_integer(L, static_cast<long long>(size));
             return 1;
         }
 

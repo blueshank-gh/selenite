@@ -37,11 +37,11 @@ namespace selenite
         {
             lua_createtable(L, 0, 24);
             auto set_integer = [](lua_State* state, const char* name, std::size_t value) {
-                lua_pushinteger(state, static_cast<lua_Integer>(value));
+                push_lua_unsigned(state, static_cast<unsigned long long>(value));
                 lua_setfield(state, -2, name);
             };
             auto set_long = [](lua_State* state, const char* name, long value) {
-                lua_pushinteger(state, static_cast<lua_Integer>(value));
+                push_lua_integer(state, static_cast<long long>(value));
                 lua_setfield(state, -2, name);
             };
             auto set_bool = [](lua_State* state, const char* name, bool value) {
@@ -293,7 +293,7 @@ namespace selenite
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<HttpServerState>*>(luaL_checkudata(L, 1, "selenite.http.server"))->state;
                         const std::size_t count = state->server ? state->server->io_workers() : state->io_workers;
-                        lua_pushinteger(L, static_cast<lua_Integer>(count));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(count));
                         return 1;
                     };
                 }
@@ -301,7 +301,7 @@ namespace selenite
                 {
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<HttpServerState>*>(luaL_checkudata(L, 1, "selenite.http.server"))->state;
-                        lua_pushinteger(L, static_cast<lua_Integer>(state->id));
+                        push_lua_unsigned(L, static_cast<unsigned long long>(state->id));
                         return 1;
                     };
                 }
@@ -612,12 +612,12 @@ namespace selenite
             std::size_t len = 0;
             const char* value = lua_tolstring(L, 1, &len);
             host.assign(value, len);
-            port = static_cast<int>(luaL_checkinteger(L, 2));
+            port = check_lua_int32(L, 2);
             options_index = 3;
         }
         else if (lua_type(L, 1) == LUA_TNUMBER)
         {
-            port = static_cast<int>(luaL_checkinteger(L, 1));
+            port = check_lua_int32(L, 1);
             options_index = 2;
         }
         else if (lua_istable(L, 1))
