@@ -841,7 +841,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build ccache pkg-config autoconf autoconf-archive automake libtool \
-            gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user-static
+            gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user-static binfmt-support
           export VCPKG_FORCE_SYSTEM_BINARIES=1
           vcpkg_root="${VCPKG_INSTALLATION_ROOT:-}"
           if [ -z "$vcpkg_root" ] || [ ! -x "$vcpkg_root/vcpkg" ]; then
@@ -870,13 +870,25 @@ jobs:
           path: ${{ github.workspace }}/.vcpkg-cache
           key: vcpkg-${{ runner.os }}-arm-baseline-${{ env.VCPKG_CACHE_VERSION }}
 
+      - name: Register ARM binfmt
+        run: |
+          sudo mount binfmt_misc -t binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
+          if [ ! -e /proc/sys/fs/binfmt_misc/qemu-arm ] && [ ! -f /var/lib/binfmts/qemu-arm ]; then
+            sudo update-binfmts --install qemu-arm /usr/bin/qemu-arm-static \
+              --magic '\x7f\x45\x4c\x46\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00' \
+              --mask '\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff' \
+              --offset 0
+          fi
+          sudo update-binfmts --enable qemu-arm || test -e /proc/sys/fs/binfmt_misc/qemu-arm
+
       - name: Build test runtimes
         if: steps.runtimes-cache.outputs.cache-hit != 'true'
         env:
           CC: arm-linux-gnueabihf-gcc
           CXX: arm-linux-gnueabihf-g++
-          HOST_CC: gcc
+          HOST_CC: arm-linux-gnueabihf-gcc
           CROSS: arm-linux-gnueabihf-
+          QEMU_LD_PREFIX: /usr/arm-linux-gnueabihf
         run: |
           bash tests/build_runtimes.sh --arch arm
 
