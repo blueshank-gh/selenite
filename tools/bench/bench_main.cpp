@@ -257,11 +257,13 @@ int main(int argc, char** argv)
     }
     const std::size_t effective_cpu_workers =
         selenite::resolve_budget_cpu_workers(requested_cpu_workers, detected_budget, static_cast<std::size_t>(options.workers));
+    const std::string connections_override =
+        options.connections_set ? std::to_string(options.connections) : std::string("none");
     std::printf(
-        "mode=%s requested_workers=%d effective_workers=%d cpu_budget=%zu requested_cpu_budget=%d connections=%d "
-        "cpu_pool=%s cpu_workers=%zu\n",
+        "mode=%s requested_workers=%d effective_workers=%d detected_cpu_budget=%zu affinity_budget=%d "
+        "connections_override=%s cpu_pool=%s cpu_workers=%zu process_cpu=all_threads worker_cpu=runtime_workers\n",
         options.smoke ? "short" : "full", requested_workers, options.workers, detected_budget, options.cpu_budget,
-        options.connections, options.cpu_pool.c_str(), effective_cpu_workers);
+        connections_override.c_str(), options.cpu_pool.c_str(), effective_cpu_workers);
 
     std::vector<selenite_bench::ScenarioResult> results;
     auto maybe_run = [&](const std::string& name, auto&& runner) {

@@ -266,6 +266,11 @@ namespace selenite
         return io_pool.cpu_budget();
     }
 
+    std::uint64_t Runtime::worker_cpu_time_ns()
+    {
+        return io_pool.worker_cpu_time_ns() + cpu_pool.worker_cpu_time_ns();
+    }
+
     void Handle::close_transport()
     {
         asio::error_code ec;

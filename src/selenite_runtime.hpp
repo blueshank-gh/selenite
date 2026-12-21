@@ -356,6 +356,7 @@ namespace selenite
         std::size_t io_worker_count();
         std::size_t cpu_worker_count();
         std::size_t cpu_budget();
+        std::uint64_t worker_cpu_time_ns();
         void assert_owner_thread() const;
         std::size_t capacity();
         queue_overflow_mode overflow_mode_value();

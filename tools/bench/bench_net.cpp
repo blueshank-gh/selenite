@@ -119,37 +119,126 @@ namespace selenite_bench
 #endif
         }
 
-        bool parse_complete_response(std::string& buffer, std::size_t& consumed, std::string* headers_out = nullptr)
+        bool ascii_equal_ci(const char* left, const char* right, std::size_t count)
         {
-            const std::size_t header_end = buffer.find("\r\n\r\n");
+            for (std::size_t index = 0; index < count; ++index)
+            {
+                char a = left[index];
+                char b = right[index];
+                if (a >= 'A' && a <= 'Z')
+                {
+                    a = static_cast<char>(a - 'A' + 'a');
+                }
+                if (b >= 'A' && b <= 'Z')
+                {
+                    b = static_cast<char>(b - 'A' + 'a');
+                }
+                if (a != b)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool ascii_contains_ci(const char* text, std::size_t length, const char* needle)
+        {
+            const std::size_t needle_length = std::strlen(needle);
+            if (needle_length == 0 || length < needle_length)
+            {
+                return false;
+            }
+            for (std::size_t index = 0; index + needle_length <= length; ++index)
+            {
+                if (ascii_equal_ci(text + index, needle, needle_length))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool header_has_token(const std::string& buffer, std::size_t header_end, const char* name, const char* token)
+        {
+            const std::size_t name_length = std::strlen(name);
+            std::size_t line_start = 0;
+            while (line_start < header_end)
+            {
+                std::size_t line_end = buffer.find("\r\n", line_start);
+                if (line_end == std::string::npos || line_end > header_end)
+                {
+                    line_end = header_end;
+                }
+                const std::size_t colon = buffer.find(':', line_start);
+                if (colon != std::string::npos && colon < line_end && colon - line_start == name_length
+                    && ascii_equal_ci(buffer.data() + line_start, name, name_length))
+                {
+                    std::size_t value_start = colon + 1;
+                    while (value_start < line_end && (buffer[value_start] == ' ' || buffer[value_start] == '\t'))
+                    {
+                        ++value_start;
+                    }
+                    std::size_t value_end = line_end;
+                    while (value_end > value_start && (buffer[value_end - 1] == ' ' || buffer[value_end - 1] == '\t'))
+                    {
+                        --value_end;
+                    }
+                    if (ascii_contains_ci(buffer.data() + value_start, value_end - value_start, token))
+                    {
+                        return true;
+                    }
+                }
+                if (line_end >= header_end)
+                {
+                    break;
+                }
+                line_start = line_end + 2;
+            }
+            return false;
+        }
+
+        bool parse_complete_response(const std::string& buffer, std::size_t& consumed, std::size_t& header_end)
+        {
+            header_end = buffer.find("\r\n\r\n");
             if (header_end == std::string::npos)
             {
                 return false;
             }
-            std::string headers = lower_ascii(buffer.substr(0, header_end));
             std::size_t content_length = 0;
-            const std::size_t position = headers.find("content-length:");
-            if (position != std::string::npos)
+            std::size_t line_start = 0;
+            while (line_start < header_end)
             {
-                std::size_t cursor = position + 15;
-                while (cursor < headers.size() && (headers[cursor] == ' ' || headers[cursor] == '\t'))
+                std::size_t line_end = buffer.find("\r\n", line_start);
+                if (line_end == std::string::npos || line_end > header_end)
                 {
-                    ++cursor;
+                    line_end = header_end;
                 }
-                while (cursor < headers.size() && headers[cursor] >= '0' && headers[cursor] <= '9')
+                const std::size_t colon = buffer.find(':', line_start);
+                if (colon != std::string::npos && colon < line_end && colon - line_start == 14
+                    && ascii_equal_ci(buffer.data() + line_start, "content-length", 14))
                 {
-                    content_length = content_length * 10 + static_cast<std::size_t>(headers[cursor] - '0');
-                    ++cursor;
+                    std::size_t cursor = colon + 1;
+                    while (cursor < line_end && (buffer[cursor] == ' ' || buffer[cursor] == '\t'))
+                    {
+                        ++cursor;
+                    }
+                    content_length = 0;
+                    while (cursor < line_end && buffer[cursor] >= '0' && buffer[cursor] <= '9')
+                    {
+                        content_length = content_length * 10 + static_cast<std::size_t>(buffer[cursor] - '0');
+                        ++cursor;
+                    }
                 }
+                if (line_end >= header_end)
+                {
+                    break;
+                }
+                line_start = line_end + 2;
             }
             const std::size_t total = header_end + 4 + content_length;
             if (buffer.size() < total)
             {
                 return false;
-            }
-            if (headers_out != nullptr)
-            {
-                *headers_out = std::move(headers);
             }
             consumed = total;
             return true;
@@ -693,7 +782,6 @@ namespace selenite_bench
             bool stopped = false;
             bool failed = false;
             std::string failure_reason;
-            std::string last_headers;
             std::shared_ptr<std::promise<void>> done;
 
             void finish();
@@ -753,9 +841,10 @@ namespace selenite_bench
                         if (self->state != nullptr && self->state->failure_reason.empty())
                         {
                             self->state->failure_reason = ec ? ("read:" + ec.message()) : "eof";
-                            if (!self->state->last_headers.empty())
+                            if (!self->incoming.empty())
                             {
-                                self->state->failure_reason += "|" + self->state->last_headers;
+                                self->state->failure_reason += "|"
+                                    + self->incoming.substr(0, std::min<std::size_t>(self->incoming.size(), 160));
                             }
                         }
                         self->mark_failed();
@@ -775,26 +864,22 @@ namespace selenite_bench
                 for (;;)
                 {
                     std::size_t consumed = 0;
-                    std::string headers;
-                    if (!parse_complete_response(incoming, consumed, (state->require_gzip || state->require_ok) ? &headers : nullptr))
+                    std::size_t header_end = 0;
+                    if (!parse_complete_response(incoming, consumed, header_end))
                     {
                         return;
                     }
-                    if (state->require_ok && incoming.rfind("HTTP/1.1 200", 0) != 0)
+                    if (state->require_ok && (incoming.size() < 12 || incoming.compare(0, 12, "HTTP/1.1 200") != 0))
                     {
                         state->failure_reason = "status:" + incoming.substr(0, std::min<std::size_t>(incoming.find("\r\n"), 64));
                         mark_failed();
                         return;
                     }
-                    if (state->require_gzip && headers.find("content-encoding: gzip") == std::string::npos)
+                    if (state->require_gzip && !header_has_token(incoming, header_end, "content-encoding", "gzip"))
                     {
                         state->failure_reason = "missing_gzip";
                         mark_failed();
                         return;
-                    }
-                    if (state->require_ok)
-                    {
-                        state->last_headers = headers;
                     }
                     incoming.erase(0, consumed);
                     const std::uint64_t end = steady_now_ns();
@@ -969,90 +1054,201 @@ namespace selenite_bench
             }
         }
 
-        struct StreamServerState
-        {
-            std::mutex mutex;
-            std::vector<std::thread> workers;
-            std::atomic<std::size_t> drains{ 0 };
-            std::atomic<std::size_t> waits{ 0 };
-        };
+        struct StreamServerState;
 
         struct StreamJob : std::enable_shared_from_this<StreamJob>
         {
             std::shared_ptr<selenite::HttpExchange> exchange;
-            std::shared_ptr<StreamServerState> state;
-            std::size_t chunk_count = 0;
-            std::size_t chunk_size = 0;
+            StreamServerState* state = nullptr;
+            std::shared_ptr<const std::string> chunk;
             bool noisy = false;
-            std::mutex mutex;
-            std::condition_variable cv;
+            std::size_t chunk_count = 0;
+            std::size_t remaining = 0;
+            bool started = false;
             bool waiting = false;
             bool closed = false;
+            bool finished = false;
+        };
 
-            void run()
+        struct StreamServerState
+        {
+            std::mutex mutex;
+            std::condition_variable cv;
+            std::vector<std::shared_ptr<StreamJob>> jobs;
+            std::thread worker;
+            bool stopping = false;
+            std::atomic<std::size_t> drains{ 0 };
+            std::atomic<std::size_t> waits{ 0 };
+
+            void start()
             {
-                selenite::HttpHeaderList headers;
-                headers.emplace_back("content-type", noisy ? "text/plain" : "application/octet-stream");
-                if (!exchange->start_stream(200, headers))
+                worker = std::thread([this]() { worker_loop(); });
+            }
+
+            void add(const std::shared_ptr<StreamJob>& job)
+            {
                 {
-                    return;
+                    std::lock_guard<std::mutex> lock(mutex);
+                    jobs.push_back(job);
                 }
-                std::string chunk;
-                if (noisy)
+                cv.notify_all();
+            }
+
+            void stop()
+            {
                 {
-                    chunk.resize(chunk_size);
-                    std::uint32_t x = 123456789u;
-                    for (std::size_t index = 0; index < chunk_size; ++index)
-                    {
-                        x = 1664525u * x + 1013904223u;
-                        chunk[index] = static_cast<char>((x / 65536u) % 256u);
-                    }
+                    std::lock_guard<std::mutex> lock(mutex);
+                    stopping = true;
                 }
-                else
+                cv.notify_all();
+                if (worker.joinable())
                 {
-                    chunk.assign(chunk_size, 's');
+                    worker.join();
                 }
-                std::size_t remaining = chunk_count;
-                while (remaining > 0 && !exchange->is_closed())
                 {
-                    if (exchange->write_chunk(chunk))
-                    {
-                        --remaining;
-                        if (exchange->is_drain_ready())
-                        {
-                            std::this_thread::yield();
-                            continue;
-                        }
-                    }
-                    state->waits.fetch_add(1);
-                    {
-                        std::lock_guard<std::mutex> lock(mutex);
-                        waiting = true;
-                    }
-                    auto weak = weak_from_this();
-                    exchange->set_drain_callback([weak]() {
-                        if (auto self = weak.lock())
-                        {
-                            {
-                                std::lock_guard<std::mutex> lock(self->mutex);
-                                self->waiting = false;
-                            }
-                            self->state->drains.fetch_add(1);
-                            self->cv.notify_all();
-                        }
-                    });
+                    std::lock_guard<std::mutex> lock(mutex);
+                    jobs.clear();
+                }
+            }
+
+            void worker_loop()
+            {
+                for (;;)
+                {
+                    std::vector<std::shared_ptr<StreamJob>> snapshot;
                     {
                         std::unique_lock<std::mutex> lock(mutex);
-                        cv.wait(lock, [&]() { return !waiting || closed || exchange->is_closed(); });
+                        cv.wait(lock, [&]() { return stopping || !jobs.empty(); });
+                        if (stopping)
+                        {
+                            return;
+                        }
+                        snapshot = jobs;
                     }
-                    if (closed || exchange->is_closed())
+                    bool progressed = false;
+                    for (const std::shared_ptr<StreamJob>& job : snapshot)
                     {
-                        break;
+                        bool closed = false;
+                        bool finished = false;
+                        bool waiting = false;
+                        bool started = false;
+                        std::size_t remaining = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            closed = job->closed;
+                            finished = job->finished;
+                            waiting = job->waiting;
+                            started = job->started;
+                            remaining = job->remaining;
+                        }
+                        if (closed || finished)
+                        {
+                            continue;
+                        }
+                        if (waiting)
+                        {
+                            continue;
+                        }
+                        if (!started)
+                        {
+                            selenite::HttpHeaderList headers;
+                            headers.emplace_back("content-type", job->noisy ? "text/plain" : "application/octet-stream");
+                            bool ok = false;
+                            if (job->exchange && !job->exchange->is_closed())
+                            {
+                                ok = job->exchange->start_stream(200, headers);
+                            }
+                            {
+                                std::lock_guard<std::mutex> lock(mutex);
+                                job->started = true;
+                                if (!ok)
+                                {
+                                    job->closed = true;
+                                }
+                                else
+                                {
+                                    job->remaining = job->chunk_count;
+                                }
+                            }
+                            progressed = true;
+                            if (!ok)
+                            {
+                                continue;
+                            }
+                            remaining = job->chunk_count;
+                        }
+                        if (remaining > 0)
+                        {
+                            bool written = false;
+                            if (job->exchange && !job->exchange->is_closed())
+                            {
+                                written = job->exchange->write_chunk(*job->chunk);
+                            }
+                            if (written)
+                            {
+                                std::size_t left = 0;
+                                {
+                                    std::lock_guard<std::mutex> lock(mutex);
+                                    if (job->remaining > 0)
+                                    {
+                                        --job->remaining;
+                                    }
+                                    left = job->remaining;
+                                    if (left == 0)
+                                    {
+                                        job->finished = true;
+                                    }
+                                }
+                                progressed = true;
+                                if (left == 0 && job->exchange && !job->exchange->is_closed())
+                                {
+                                    job->exchange->finish_stream("");
+                                }
+                            }
+                            else if (!job->exchange || job->exchange->is_closed())
+                            {
+                                std::lock_guard<std::mutex> lock(mutex);
+                                job->closed = true;
+                            }
+                            else
+                            {
+                                {
+                                    std::lock_guard<std::mutex> lock(mutex);
+                                    job->waiting = true;
+                                }
+                                waits.fetch_add(1);
+                                std::weak_ptr<StreamJob> weak = job;
+                                job->exchange->set_drain_callback([weak, this]() {
+                                    if (auto locked = weak.lock())
+                                    {
+                                        {
+                                            std::lock_guard<std::mutex> lock(mutex);
+                                            locked->waiting = false;
+                                        }
+                                        drains.fetch_add(1);
+                                        cv.notify_all();
+                                    }
+                                });
+                            }
+                        }
                     }
-                }
-                if (remaining == 0 && !exchange->is_closed())
-                {
-                    exchange->finish_stream("");
+                    if (!progressed)
+                    {
+                        std::unique_lock<std::mutex> lock(mutex);
+                        bool ready = false;
+                        for (const auto& job : jobs)
+                        {
+                            if (!job->closed && !job->finished && !job->waiting)
+                            {
+                                ready = true;
+                                break;
+                            }
+                        }
+                        if (!stopping && !ready)
+                        {
+                            cv.wait(lock);
+                        }
+                    }
                 }
             }
         };
@@ -1140,7 +1336,14 @@ namespace selenite_bench
             {
                 request_compression_ = true;
                 request_body_ = std::move(compressed_body);
-                expected_response_ = std::move(expected_response);
+                expected_body_ = std::move(expected_response);
+                validate_body_ = true;
+            }
+
+            void configure_expected_body(std::string expected_body)
+            {
+                expected_body_ = std::move(expected_body);
+                validate_body_ = true;
             }
 
             void start(
@@ -1278,7 +1481,7 @@ namespace selenite_bench
                 nghttp2_session*, std::uint8_t, std::int32_t stream_id, const std::uint8_t* data, std::size_t len, void* user_data)
             {
                 auto* self = static_cast<H2BenchClient*>(user_data);
-                if (self != nullptr && self->request_compression_ && len > 0)
+                if (self != nullptr && len > 0)
                 {
                     self->response_bodies_[stream_id].append(reinterpret_cast<const char*>(data), len);
                 }
@@ -1308,40 +1511,51 @@ namespace selenite_bench
                         self->failure_reason_ = "stream_error_" + std::to_string(error_code);
                     }
                 }
+                auto body_it = self->response_bodies_.find(stream_id);
+                auto status_it = self->response_status_.find(stream_id);
+                const int status = status_it != self->response_status_.end() ? status_it->second : 0;
+                const std::string body = body_it != self->response_bodies_.end() ? body_it->second : std::string();
+                if (body_it != self->response_bodies_.end())
+                {
+                    self->response_bodies_.erase(body_it);
+                }
+                if (status_it != self->response_status_.end())
+                {
+                    self->response_status_.erase(status_it);
+                }
                 if (self->request_compression_)
                 {
-                    auto body_it = self->response_bodies_.find(stream_id);
-                    auto status_it = self->response_status_.find(stream_id);
-                    const int status = status_it != self->response_status_.end() ? status_it->second : 0;
-                    const std::string body = body_it != self->response_bodies_.end() ? body_it->second : std::string();
-                    if (body_it != self->response_bodies_.end())
-                    {
-                        self->response_bodies_.erase(body_it);
-                    }
-                    if (status_it != self->response_status_.end())
-                    {
-                        self->response_status_.erase(status_it);
-                    }
                     auto state_it = self->body_states_.find(stream_id);
                     if (state_it != self->body_states_.end())
                     {
                         self->body_states_.erase(state_it);
                     }
-                    if (status != 200 || body != self->expected_response_)
+                }
+                if (status != 200)
+                {
+                    self->failed_.store(true);
+                    int expected = 0;
+                    if (self->first_error_.compare_exchange_strong(expected, -3))
                     {
-                        self->failed_.store(true);
-                        int expected = 0;
-                        if (self->first_error_.compare_exchange_strong(expected, -3))
-                        {
-                            if (status != 200)
-                            {
-                                self->failure_reason_ = "status_" + std::to_string(status) + "_" + body.substr(0, 64);
-                            }
-                            else
-                            {
-                                self->failure_reason_ = "body_mismatch_" + body.substr(0, 64);
-                            }
-                        }
+                        self->failure_reason_ = "status_" + std::to_string(status) + "_" + body.substr(0, 64);
+                    }
+                }
+                else if (self->validate_body_ && body != self->expected_body_)
+                {
+                    self->failed_.store(true);
+                    int expected = 0;
+                    if (self->first_error_.compare_exchange_strong(expected, -4))
+                    {
+                        self->failure_reason_ = "body_mismatch_" + body.substr(0, 64);
+                    }
+                }
+                else if (self->expect_gzip_ && body.empty())
+                {
+                    self->failed_.store(true);
+                    int expected = 0;
+                    if (self->first_error_.compare_exchange_strong(expected, -5))
+                    {
+                        self->failure_reason_ = "empty_gzip_body";
                     }
                 }
                 ++self->completed_;
@@ -1589,7 +1803,8 @@ namespace selenite_bench
             std::size_t gzip_seen_ = 0;
             bool request_compression_ = false;
             std::shared_ptr<const std::string> request_body_;
-            std::string expected_response_;
+            bool validate_body_ = false;
+            std::string expected_body_;
             std::map<std::int32_t, std::string> response_bodies_;
             std::map<std::int32_t, int> response_status_;
             std::map<std::int32_t, std::unique_ptr<BodyState>> body_states_;
@@ -1748,10 +1963,10 @@ namespace selenite_bench
         }
 
         reset_allocations();
-        WorkMark start = take_work_mark();
+        WorkMark start = take_work_mark(runtime.get());
         run_on_shard(*client_shard, [&]() { client->start(); });
         const auto status = future.wait_for(std::chrono::seconds(60));
-        WorkEnd finish = take_work_end();
+        WorkEnd finish = take_work_end(runtime.get());
         const std::size_t completed = client->received;
 
         run_on_shard(*client_shard, [&]() { client->close(); });
@@ -1808,6 +2023,10 @@ namespace selenite_bench
             connection->request = request;
             asio::error_code ec;
             connection->socket.connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), port), ec);
+            if (!ec)
+            {
+                connection->socket.set_option(asio::ip::tcp::no_delay(true), ec);
+            }
             if (ec)
             {
                 delete state->recorder;
@@ -1823,14 +2042,14 @@ namespace selenite_bench
         }
 
         reset_allocations();
-        WorkMark start = take_work_mark();
+        WorkMark start = take_work_mark(runtime.get());
         for (auto& connection : state->connections)
         {
             connection->start();
         }
         std::thread client_thread([io = state->io]() { io->run(); });
         const auto status = future.wait_for(std::chrono::seconds(60));
-        WorkEnd finish = take_work_end();
+        WorkEnd finish = take_work_end(runtime.get());
         const std::size_t completed = state->completed;
         const bool failed = state->failed;
         if (status != std::future_status::ready)
@@ -1897,6 +2116,10 @@ namespace selenite_bench
                 connection->request = request;
                 asio::error_code ec;
                 connection->socket.connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), port), ec);
+                if (!ec)
+                {
+                    connection->socket.set_option(asio::ip::tcp::no_delay(true), ec);
+                }
                 if (ec)
                 {
                     delete state->recorder;
@@ -1912,14 +2135,14 @@ namespace selenite_bench
             }
 
             reset_allocations();
-            WorkMark start = take_work_mark();
+            WorkMark start = take_work_mark(runtime.get());
             for (auto& connection : state->connections)
             {
                 connection->start();
             }
             std::thread client_thread([io = state->io]() { io->run(); });
             const auto status = future.wait_for(std::chrono::seconds(90));
-            WorkEnd finish = take_work_end();
+            WorkEnd finish = take_work_end(runtime.get());
             const std::size_t completed = state->completed;
             const bool failed = state->failed;
             if (status != std::future_status::ready)
@@ -2237,7 +2460,7 @@ namespace selenite_bench
         }
 
         reset_allocations();
-        WorkMark start = take_work_mark();
+        WorkMark start = take_work_mark(runtime.get());
         for (auto& state : states)
         {
             state->start_work();
@@ -2260,7 +2483,7 @@ namespace selenite_bench
                 break;
             }
         }
-        WorkEnd finish = take_work_end();
+        WorkEnd finish = take_work_end(runtime.get());
         for (auto& state : states)
         {
             state->io->stop();
@@ -2352,9 +2575,26 @@ namespace selenite_bench
             server_options.cpu_decode_offload_min_bytes = options.offload_min_bytes;
             server_options.cpu_stream_offload_min_bytes = options.offload_min_bytes;
         }
+        auto chunk = std::make_shared<std::string>();
+        if (gzip)
+        {
+            chunk->resize(chunk_size);
+            std::uint32_t x = 123456789u;
+            for (std::size_t index = 0; index < chunk_size; ++index)
+            {
+                x = 1664525u * x + 1013904223u;
+                (*chunk)[index] = static_cast<char>((x / 65536u) % 256u);
+            }
+        }
+        else
+        {
+            chunk->assign(chunk_size, 's');
+        }
+        std::shared_ptr<const std::string> shared_chunk = chunk;
         auto server_state = std::make_shared<StreamServerState>();
+        server_state->start();
         auto server = make_bench_http_server(runtime, server_options,
-            [server_state, chunks_per_stream, chunk_size, gzip](std::shared_ptr<selenite::HttpExchange> exchange) {
+            [server_state, chunks_per_stream, gzip, shared_chunk](std::shared_ptr<selenite::HttpExchange> exchange) {
                 if (exchange->request().path != "/stream")
                 {
                     exchange->send(404, selenite::HttpHeaderList(), "not found");
@@ -2362,27 +2602,31 @@ namespace selenite_bench
                 }
                 auto job = std::make_shared<StreamJob>();
                 job->exchange = exchange;
-                job->state = server_state;
+                job->state = server_state.get();
+                job->chunk = shared_chunk;
                 job->chunk_count = chunks_per_stream;
-                job->chunk_size = chunk_size;
                 job->noisy = gzip;
                 std::weak_ptr<StreamJob> weak_job = job;
                 exchange->set_close_callback([weak_job]() {
                     if (auto locked = weak_job.lock())
                     {
+                        if (locked->state != nullptr)
                         {
-                            std::lock_guard<std::mutex> lock(locked->mutex);
-                            locked->closed = true;
+                            {
+                                std::lock_guard<std::mutex> lock(locked->state->mutex);
+                                locked->closed = true;
+                                locked->waiting = false;
+                            }
+                            locked->state->cv.notify_all();
                         }
-                        locked->cv.notify_all();
                     }
                 });
-                std::lock_guard<std::mutex> lock(server_state->mutex);
-                server_state->workers.emplace_back([job]() { job->run(); });
+                server_state->add(job);
             });
         std::string error_code;
         if (!server->start("127.0.0.1", 0, error_code))
         {
+            server_state->stop();
             server.reset();
             shutdown_bench_runtime(runtime);
             return skipped_result(name, "server start failed: " + error_code);
@@ -2407,10 +2651,15 @@ namespace selenite_bench
             connection->request = request;
             asio::error_code ec;
             connection->socket.connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), port), ec);
+            if (!ec)
+            {
+                connection->socket.set_option(asio::ip::tcp::no_delay(true), ec);
+            }
             if (ec)
             {
                 delete state->recorder;
                 state->recorder = nullptr;
+                server_state->stop();
                 server->stop();
                 shutdown_bench_runtime(runtime);
                 return skipped_result(name, "connect failed: " + ec.message());
@@ -2419,14 +2668,14 @@ namespace selenite_bench
         }
 
         reset_allocations();
-        WorkMark start = take_work_mark();
+        WorkMark start = take_work_mark(runtime.get());
         for (auto& connection : state->connections)
         {
             connection->start();
         }
         std::thread client_thread([io = state->io]() { io->run(); });
         const auto status = future.wait_for(std::chrono::seconds(120));
-        WorkEnd finish = take_work_end();
+        WorkEnd finish = take_work_end(runtime.get());
         const std::size_t completed = state->completed;
         const std::size_t bytes_received = state->bytes_received;
         const bool failed = state->failed;
@@ -2436,33 +2685,27 @@ namespace selenite_bench
         }
         client_thread.join();
 
-        std::vector<std::thread> workers;
-        {
-            std::lock_guard<std::mutex> lock(server_state->mutex);
-            workers.swap(server_state->workers);
-        }
-        for (std::thread& worker : workers)
-        {
-            if (worker.joinable())
-            {
-                worker.join();
-            }
-        }
+        server_state->stop();
 
         const selenite::RuntimeStats runtime_stats = runtime->stats();
         ScenarioResult result;
         result.name = name;
         result.note = "streams=" + std::to_string(stream_count) + " chunks=" + std::to_string(chunks_per_stream)
-            + " chunk_bytes=" + std::to_string(chunk_size) + " workers=" + std::to_string(options.workers)
+            + " chunk_bytes=" + std::to_string(chunk_size) + " stream_bytes=" + std::to_string(expected_bytes)
+            + " total_bytes=" + std::to_string(expected_bytes * stream_count) + " latency=stream_completion"
+            + " writer_threads=1 workers=" + std::to_string(options.workers)
             + " server_workers=" + std::to_string(server->io_workers()) + " drains=" + std::to_string(server_state->drains.load())
             + " backpressure=" + std::to_string(server_state->waits.load())
             + " cpu_submissions=" + std::to_string(runtime_stats.cpu_pool_submissions)
-            + " cpu_inline=" + std::to_string(runtime_stats.cpu_inline_fallbacks)
-            + " mib=" + std::to_string(static_cast<double>(bytes_received) / (1024.0 * 1024.0));
+            + " cpu_inline=" + std::to_string(runtime_stats.cpu_inline_fallbacks);
         if (gzip)
         {
-            result.note += " gzip=1 encoded_mib=" + std::to_string(static_cast<double>(bytes_received) / (1024.0 * 1024.0))
-                + " source_mib=" + std::to_string(static_cast<double>(expected_bytes * stream_count) / (1024.0 * 1024.0));
+            result.note += " gzip=1 payload=incompressible source_bytes="
+                + std::to_string(expected_bytes * stream_count) + " encoded_bytes=" + std::to_string(bytes_received);
+        }
+        else
+        {
+            result.note += " received_bytes=" + std::to_string(bytes_received);
         }
         if (failed)
         {
@@ -2477,6 +2720,7 @@ namespace selenite_bench
         delete state->recorder;
         state->recorder = nullptr;
         state.reset();
+        server_state.reset();
         server->stop();
         shutdown_bench_runtime(runtime);
         server.reset();
@@ -2631,6 +2875,10 @@ namespace selenite_bench
                 {
                     client->configure_request_compression(compressed_request, request_expected_response);
                 }
+                else if (mode == Http2BenchMode::plain)
+                {
+                    client->configure_expected_body("ok");
+                }
                 clients.push_back(std::move(client));
                 recorders.push_back(std::move(recorder));
                 dones.push_back(std::move(done));
@@ -2638,7 +2886,7 @@ namespace selenite_bench
             if (connected)
             {
                 reset_allocations();
-                WorkMark start = take_work_mark();
+                WorkMark start = take_work_mark(runtime.get());
                 for (std::size_t index = 0; index < clients.size(); ++index)
                 {
                     clients[index]->start(
@@ -2655,7 +2903,7 @@ namespace selenite_bench
                         break;
                     }
                 }
-                WorkEnd finish = take_work_end();
+                WorkEnd finish = take_work_end(runtime.get());
                 LatencyRecorder combined;
                 combined.reserve(total);
                 for (const auto& recorder : recorders)

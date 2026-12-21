@@ -43,14 +43,16 @@ local function emit_result(name, ops, elapsed, samples, extra)
     table.sort(sorted)
     local p50 = percentile(sorted, 0.5)
     local p99 = percentile(sorted, 0.99)
+    local p999 = percentile(sorted, 0.999)
     local rate = ops / elapsed
     local line = string.format(
-        "%s ops=%d ops/s=%.0f p50_us=%.1f p99_us=%.1f mode=separate wall_ms=%.1f",
+        "%s ops=%d ops/s=%.0f p50_us=%.1f p99_us=%.1f p999_us=%.1f mode=mock_loopback wall_ms=%.1f",
         name,
         ops,
         rate,
         p50,
         p99,
+        p999,
         elapsed * 1000.0
     )
     if extra and #extra > 0 then
@@ -813,57 +815,57 @@ end
 local started = now()
 
 run_case("nats_publish_64", function()
-    bench_nats_publish("nats_publish_64", 64, 256, 4096, 512)
+    bench_nats_publish("nats_publish_64", 64, 256, 32768, 4096)
 end)
 run_case("nats_publish_4096", function()
-    bench_nats_publish("nats_publish_4096", 4096, 64, 1024, 128)
+    bench_nats_publish("nats_publish_4096", 4096, 64, 8192, 1024)
 end)
 run_case("nats_publish_65536", function()
-    bench_nats_publish("nats_publish_65536", 65536, 16, 256, 32)
+    bench_nats_publish("nats_publish_65536", 65536, 16, 1024, 128)
 end)
 run_case("nats_request_64", function()
-    bench_nats_request("nats_request_64", 64, 32, 1024, 128)
+    bench_nats_request("nats_request_64", 64, 32, 4096, 512)
 end)
 run_case("nats_request_64_w1", function()
-    bench_nats_request("nats_request_64_w1", 64, 1, 512, 32)
+    bench_nats_request("nats_request_64_w1", 64, 1, 1024, 128)
 end)
 run_case("nats_fanout_64", function()
-    bench_nats_fanout("nats_fanout_64", 64, 4, 64, 1024, 128)
+    bench_nats_fanout("nats_fanout_64", 64, 4, 64, 8192, 1024)
 end)
 
 run_case("redis_ping", function()
-    bench_redis_cmd("redis_ping", "PING", 0, 1, 2000, 100)
+    bench_redis_cmd("redis_ping", "PING", 0, 1, 3000, 300)
 end)
 run_case("redis_set_64_d1", function()
-    bench_redis_cmd("redis_set_64_d1", "SET", 64, 1, 1000, 100)
+    bench_redis_cmd("redis_set_64_d1", "SET", 64, 1, 2000, 200)
 end)
 run_case("redis_set_64_d16", function()
-    bench_redis_cmd("redis_set_64_d16", "SET", 64, 16, 2048, 128)
+    bench_redis_cmd("redis_set_64_d16", "SET", 64, 16, 8192, 1024)
 end)
 run_case("redis_set_64_d32", function()
-    bench_redis_cmd("redis_set_64_d32", "SET", 64, 32, 2048, 128)
+    bench_redis_cmd("redis_set_64_d32", "SET", 64, 32, 8192, 1024)
 end)
 run_case("redis_get_64_d1", function()
-    bench_redis_cmd("redis_get_64_d1", "GET", 64, 1, 1000, 100)
+    bench_redis_cmd("redis_get_64_d1", "GET", 64, 1, 2000, 200)
 end)
 run_case("redis_get_64_d16", function()
-    bench_redis_cmd("redis_get_64_d16", "GET", 64, 16, 2048, 128)
+    bench_redis_cmd("redis_get_64_d16", "GET", 64, 16, 8192, 1024)
 end)
 run_case("redis_get_64_d32", function()
-    bench_redis_cmd("redis_get_64_d32", "GET", 64, 32, 2048, 128)
+    bench_redis_cmd("redis_get_64_d32", "GET", 64, 32, 8192, 1024)
 end)
 run_case("redis_pubsub_64", function()
-    bench_redis_pubsub("redis_pubsub_64", 64, 32, 1024, 128)
+    bench_redis_pubsub("redis_pubsub_64", 64, 32, 8192, 1024)
 end)
 
 run_case("mq_publish_qos0_64", function()
-    bench_mq_publish_qos0("mq_publish_qos0_64", 64, 128, 4096, 256)
+    bench_mq_publish_qos0("mq_publish_qos0_64", 64, 128, 32768, 4096)
 end)
 run_case("mq_publish_qos1_64", function()
-    bench_mq_publish_qos1("mq_publish_qos1_64", 64, 64, 2048, 128)
+    bench_mq_publish_qos1("mq_publish_qos1_64", 64, 64, 16384, 2048)
 end)
 run_case("mq_sub_deliver_64", function()
-    bench_mq_sub_deliver("mq_sub_deliver_64", 64, 64, 1024, 128)
+    bench_mq_sub_deliver("mq_sub_deliver_64", 64, 64, 16384, 2048)
 end)
 
 local total_elapsed = now() - started

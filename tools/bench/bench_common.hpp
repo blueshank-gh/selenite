@@ -5,6 +5,11 @@
 #include <string>
 #include <vector>
 
+namespace selenite
+{
+    struct Runtime;
+}
+
 namespace selenite_bench
 {
     struct BenchOptions
@@ -34,9 +39,10 @@ namespace selenite_bench
         double p95_us = 0.0;
         double p99_us = 0.0;
         double cpu_us_per_op = 0.0;
+        double worker_cpu_us_per_op = 0.0;
         double allocations_per_op = 0.0;
         std::size_t peak_queue_depth = 0;
-        double peak_rss_mb = 0.0;
+        double rss_mb = 0.0;
     };
 
     struct LatencyRecorder
@@ -51,6 +57,7 @@ namespace selenite_bench
     struct WorkMark
     {
         std::uint64_t cpu_ns = 0;
+        std::uint64_t worker_cpu_ns = 0;
         std::uint64_t allocations = 0;
         std::uint64_t wall_ns = 0;
     };
@@ -58,6 +65,7 @@ namespace selenite_bench
     struct WorkEnd
     {
         std::uint64_t cpu_ns = 0;
+        std::uint64_t worker_cpu_ns = 0;
         std::uint64_t allocations = 0;
         std::uint64_t wall_ns = 0;
     };
@@ -67,9 +75,9 @@ namespace selenite_bench
     std::uint64_t process_cpu_time_ns();
     std::uint64_t allocation_count();
     void reset_allocations();
-    double peak_rss_mb();
-    WorkMark take_work_mark();
-    WorkEnd take_work_end();
+    double current_rss_mb();
+    WorkMark take_work_mark(selenite::Runtime* runtime = nullptr);
+    WorkEnd take_work_end(selenite::Runtime* runtime = nullptr);
     void finish_result(
         ScenarioResult& result, const WorkMark& start, const WorkEnd& finish, std::uint64_t ops,
         const std::vector<double>& percentile_us, std::size_t peak_queue_depth);

@@ -13,7 +13,9 @@
 #if defined(_WIN32)
     #include <windows.h>
 #elif defined(__linux__)
+    #include <pthread.h>
     #include <sched.h>
+    #include <time.h>
     #include <unistd.h>
 #endif
 
@@ -21,6 +23,52 @@ namespace selenite
 {
     namespace
     {
+        std::uint64_t thread_cpu_time_ns(const std::thread& worker)
+        {
+#if defined(_WIN32)
+            if (!worker.joinable())
+            {
+                return 0;
+            }
+            FILETIME creation{};
+            FILETIME exit_time{};
+            FILETIME kernel{};
+            FILETIME user{};
+            std::thread& mutable_worker = const_cast<std::thread&>(worker);
+            if (!GetThreadTimes(reinterpret_cast<HANDLE>(mutable_worker.native_handle()), &creation, &exit_time, &kernel, &user))
+            {
+                return 0;
+            }
+            ULARGE_INTEGER kernel_value{};
+            ULARGE_INTEGER user_value{};
+            kernel_value.LowPart = kernel.dwLowDateTime;
+            kernel_value.HighPart = kernel.dwHighDateTime;
+            user_value.LowPart = user.dwLowDateTime;
+            user_value.HighPart = user.dwHighDateTime;
+            return (kernel_value.QuadPart + user_value.QuadPart) * 100ull;
+#elif defined(__linux__)
+            if (!worker.joinable())
+            {
+                return 0;
+            }
+            clockid_t clock_id{};
+            std::thread& mutable_worker = const_cast<std::thread&>(worker);
+            if (pthread_getcpuclockid(mutable_worker.native_handle(), &clock_id) != 0)
+            {
+                return 0;
+            }
+            timespec value{};
+            if (clock_gettime(clock_id, &value) != 0)
+            {
+                return 0;
+            }
+            return static_cast<std::uint64_t>(value.tv_sec) * 1000000000ull + static_cast<std::uint64_t>(value.tv_nsec);
+#else
+            (void)worker;
+            return 0;
+#endif
+        }
+
 #if defined(__linux__)
         bool read_first_line(const std::string& path, std::string& out)
         {
@@ -716,6 +764,17 @@ namespace selenite
         rejected_jobs_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    std::uint64_t RuntimeCpuPool::worker_cpu_time_ns() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::uint64_t total = 0;
+        for (const auto& worker : workers_)
+        {
+            total += thread_cpu_time_ns(worker);
+        }
+        return total;
+    }
+
     RuntimeCpuPoolDiagnostics RuntimeCpuPool::diagnostics() const
     {
         RuntimeCpuPoolDiagnostics out;
@@ -873,6 +932,20 @@ namespace selenite
     {
         std::lock_guard<std::mutex> lock(mutex_);
         return cpu_pool_;
+    }
+
+    std::uint64_t RuntimeIoPool::worker_cpu_time_ns() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::uint64_t total = 0;
+        for (const auto& shard : shards_)
+        {
+            if (shard)
+            {
+                total += thread_cpu_time_ns(shard->thread);
+            }
+        }
+        return total;
     }
 
     void RuntimeIoPool::start_shard(RuntimeIoShard& target)

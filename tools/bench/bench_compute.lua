@@ -104,7 +104,7 @@ local payload_4k = pattern_string(4096)
 local payload_64k = pattern_string(65536)
 
 local scalar32 = selenite.buffer.new(4)
-benchmark("buffer.u32 write+read", 8, function()
+benchmark("buffer.u32 write+read", nil, function()
     scalar32:seek(0)
     scalar32:write_u32(0xDEADBEEF)
     scalar32:seek(0)
@@ -115,7 +115,7 @@ end)
 
 local scalar64 = selenite.buffer.new(8)
 local scalar64_value = 1234567890123
-benchmark("buffer.u64 write+read", 16, function()
+benchmark("buffer.u64 write+read", nil, function()
     scalar64:seek(0)
     scalar64:write_u64(scalar64_value)
     scalar64:seek(0)

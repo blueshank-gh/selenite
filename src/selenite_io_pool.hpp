@@ -115,6 +115,7 @@ namespace selenite
         void record_inline_fallback();
         void record_rejected_job();
         RuntimeCpuPoolDiagnostics diagnostics() const;
+        std::uint64_t worker_cpu_time_ns() const;
 
     private:
         struct Entry
@@ -186,6 +187,7 @@ namespace selenite
         bool wait_until_idle(std::chrono::milliseconds timeout);
         void force_stop();
         void join_threads();
+        std::uint64_t worker_cpu_time_ns() const;
 
     private:
         void start_shard(RuntimeIoShard& target);

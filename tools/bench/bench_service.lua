@@ -63,10 +63,12 @@ local function report(name, ops, elapsed, samples, payload_bytes, window, mode, 
     table.sort(samples)
     local p50 = percentile(samples, 0.50)
     local p99 = percentile(samples, 0.99)
+    local p999 = percentile(samples, 0.999)
+    local max_us = #samples > 0 and samples[#samples] or 0
     local rate = ops / math.max(elapsed, 1e-9)
     local line = string.format(
-        "%s ops=%d ops/s=%.1f p50_us=%.1f p99_us=%.1f payload_bytes=%d window=%d mode=%s elapsed_s=%.3f",
-        name, ops, rate, p50, p99, payload_bytes, window, mode, elapsed)
+        "%s ops=%d ops/s=%.1f p50_us=%.1f p99_us=%.1f p999_us=%.1f max_us=%.1f payload_bytes=%d window=%d mode=%s elapsed_s=%.3f",
+        name, ops, rate, p50, p99, p999, max_us, payload_bytes, window, mode, elapsed)
     if extra ~= nil and extra ~= "" then
         line = line .. " " .. extra
     end
@@ -750,11 +752,12 @@ local function rtc_clear_pair_refs(pair)
 end
 
 local function rtc_connect_pair(label, protocol, on_remote_message)
-    local a, a_err = selenite.rtc.peer({ disable_auto_negotiation = true })
+    local connect_started = selenite.util.now()
+    local a, a_err = selenite.rtc.peer({ disable_auto_negotiation = true, bind_address = "127.0.0.1" })
     if a == nil then
         return nil, "peer_a:" .. tostring(a_err)
     end
-    local b, b_err = selenite.rtc.peer({ disable_auto_negotiation = true })
+    local b, b_err = selenite.rtc.peer({ disable_auto_negotiation = true, bind_address = "127.0.0.1" })
     if b == nil then
         pcall(a.close, a)
         a = nil
@@ -917,7 +920,7 @@ local function rtc_connect_pair(label, protocol, on_remote_message)
         end
         selenite.runtime()
     end
-
+    pair.connect_us = (selenite.util.now() - connect_started) * 1e6
     return pair, nil
 end
 
@@ -1061,7 +1064,7 @@ local function run_rtc_cases()
 
             phase(WARMUP, false)
             local ops, elapsed, samples = phase(DURATION, true)
-            report("rtc_echo_1k", ops, elapsed, samples, #payload, RTC_WINDOW, "in_process")
+            report("rtc_echo_1k", ops, elapsed, samples, #payload, RTC_WINDOW, "in_process", "shared_lua_runtime=1")
         end)
     end)
 
@@ -1078,6 +1081,7 @@ local function run_rtc_cases()
             if pair == nil then
                 error(err)
             end
+            local connect_us = pair.connect_us or 0
             local ok, fn_err = pcall(function()
                 local payload = "selenite-bench-cycle"
                 local sent, send_err = pair.dc_a:send(payload)
@@ -1101,19 +1105,22 @@ local function run_rtc_cases()
             if not drained then
                 error("cycle_handles_did_not_clear remaining=" .. tostring(remaining))
             end
-            return elapsed * 1e6
+            return elapsed * 1e6, connect_us
         end
 
-        local warm_us = run_cycle(0)
+        local warm_us, warm_connect_us = run_cycle(0)
         if warm_us > 2000000 then
             skip("rtc_cycle", string.format("slow_warmup_us=%.1f", warm_us))
             return
         end
 
         local samples = {}
+        local connect_samples = {}
         local total_started = selenite.util.now()
         for index = 1, RTC_CYCLE_MAX do
-            samples[#samples + 1] = run_cycle(index)
+            local elapsed_us, connect_us = run_cycle(index)
+            samples[#samples + 1] = elapsed_us
+            connect_samples[#connect_samples + 1] = connect_us
             local elapsed = selenite.util.now() - total_started
             if elapsed >= DURATION and #samples >= 3 then
                 break
@@ -1123,7 +1130,17 @@ local function run_rtc_cases()
             end
         end
         local elapsed = selenite.util.now() - total_started
-        report("rtc_cycle", #samples, elapsed, samples, #("selenite-bench-cycle"), 1, "in_process")
+        local connect_total = 0
+        local elapsed_total = 0
+        for index = 1, #samples do
+            elapsed_total = elapsed_total + samples[index]
+            connect_total = connect_total + (connect_samples[index] or 0)
+        end
+        local connect_avg = #samples > 0 and connect_total / #samples or 0
+        local teardown_avg = #samples > 0 and (elapsed_total - connect_total) / #samples or 0
+        report("rtc_cycle", #samples, elapsed, samples, #("selenite-bench-cycle"), 1, "in_process",
+            string.format("connect_avg_us=%.1f teardown_avg_us=%.1f warmup_connect_us=%.1f",
+                connect_avg, teardown_avg, warm_connect_us))
     end)
 end
 

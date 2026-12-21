@@ -94,7 +94,7 @@ namespace selenite_bench
 
         std::size_t peak_queue = 0;
         reset_allocations();
-        WorkMark start = take_work_mark();
+        WorkMark start = take_work_mark(runtime.get());
         go.store(true, std::memory_order_release);
         while (completed.load(std::memory_order_acquire) < total)
         {
@@ -113,7 +113,7 @@ namespace selenite_bench
         {
             thread.join();
         }
-        WorkEnd finish = take_work_end();
+        WorkEnd finish = take_work_end(runtime.get());
 
         LatencyRecorder recorder;
         recorder.samples_ns = std::move(latency_ns);
