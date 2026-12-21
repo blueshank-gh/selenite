@@ -32,6 +32,7 @@ permissions:
 
 env:
   VCPKG_CACHE_VERSION: "1"
+  COMPILER_CACHE_VERSION: "1"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -283,8 +284,9 @@ jobs:
     timeout-minutes: 75
     env:
       VCPKG_CACHE_VERSION: "1"
+      COMPILER_CACHE_VERSION: "1"
       SCCACHE_DIR: ${{ github.workspace }}/.sccache
-      SCCACHE_CACHE_SIZE: 1G
+      SCCACHE_CACHE_SIZE: 150M
     strategy:
       fail-fast: false
       matrix:
@@ -359,11 +361,7 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
-          restore-keys: |
-            sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-
-            sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
-            sccache-${{ runner.os }}-${{ matrix.arch }}-
+          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ env.COMPILER_CACHE_VERSION }}
 
       - name: Resolve MSVC environment
         id: msvc
@@ -443,7 +441,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
+          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ env.COMPILER_CACHE_VERSION }}
 
       - name: Test
         if: matrix.variant != 'baseline'
@@ -526,9 +524,10 @@ jobs:
     timeout-minutes: 60
     env:
       VCPKG_CACHE_VERSION: "1"
+      COMPILER_CACHE_VERSION: "1"
       LUAJIT_COMMIT: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 500M
+      CCACHE_MAXSIZE: 75M
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: "true"
     strategy:
@@ -568,6 +567,7 @@ jobs:
 
       - name: Install dependencies
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           if [ "${{ matrix.arch }}" = "x86" ]; then
             sudo dpkg --add-architecture i386
             sudo apt-get update
@@ -633,11 +633,7 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
-          restore-keys: |
-            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-
-            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
-            ccache-${{ runner.os }}-${{ matrix.arch }}-
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ env.COMPILER_CACHE_VERSION }}
 
       - name: Build 32-bit LuaJIT
         if: matrix.arch == 'x86' && matrix.variant != 'baseline'
@@ -701,7 +697,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ env.COMPILER_CACHE_VERSION }}
 
       - name: Verify static dependencies
         if: matrix.group != 'common'
@@ -798,9 +794,10 @@ jobs:
     timeout-minutes: 120
     env:
       VCPKG_CACHE_VERSION: "1"
+      COMPILER_CACHE_VERSION: "1"
       LUAJIT_COMMIT: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 500M
+      CCACHE_MAXSIZE: 75M
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: "true"
     strategy:
@@ -829,11 +826,7 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-arm-baseline-${{ matrix.group }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', 'cmake/toolchains/linux-arm.cmake') }}
-          restore-keys: |
-            ccache-${{ runner.os }}-arm-baseline-${{ matrix.group }}-
-            ccache-${{ runner.os }}-arm-baseline-
-            ccache-${{ runner.os }}-arm-
+          key: ccache-${{ runner.os }}-arm-baseline-${{ matrix.group }}-${{ env.COMPILER_CACHE_VERSION }}
 
       - name: Restore test runtimes cache
         id: runtimes-cache
@@ -844,6 +837,7 @@ jobs:
 
       - name: Install dependencies
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build ccache pkg-config autoconf autoconf-archive automake libtool \
@@ -881,7 +875,7 @@ jobs:
         env:
           CC: arm-linux-gnueabihf-gcc
           CXX: arm-linux-gnueabihf-g++
-          HOST_CC: arm-linux-gnueabihf-gcc
+          HOST_CC: gcc
           CROSS: arm-linux-gnueabihf-
         run: |
           bash tests/build_runtimes.sh --arch arm
@@ -929,7 +923,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-arm-baseline-${{ matrix.group }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', 'cmake/toolchains/linux-arm.cmake') }}
+          key: ccache-${{ runner.os }}-arm-baseline-${{ matrix.group }}-${{ env.COMPILER_CACHE_VERSION }}
 
       - name: Verify static dependencies
         if: matrix.group != 'common'
@@ -1058,6 +1052,7 @@ jobs:
       - name: Install 32-bit runtime
         if: matrix.arch == 'x86'
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo dpkg --add-architecture i386
           sudo apt-get update
           sudo apt-get install -y libc6:i386 libstdc++6:i386
@@ -1093,7 +1088,7 @@ jobs:
       USRSCTP_COMMIT: 07f871bda23943c43c9e74cc54f25130459de830
       PLOG_COMMIT: e5c033e317a01b2703d13aab42288d09b2efdafc
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 500M
+      CCACHE_MAXSIZE: 300M
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: "true"
     steps:
@@ -1105,6 +1100,7 @@ jobs:
 
       - name: Install dependencies
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build g++ ccache libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libbrotli-dev libzstd-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
 
@@ -1120,7 +1116,7 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-x64-asan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
+          key: ccache-${{ runner.os }}-x64-asan-${{ env.COMPILER_CACHE_VERSION }}
           restore-keys: |
             ccache-${{ runner.os }}-x64-asan-
 
@@ -1238,7 +1234,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-x64-asan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
+          key: ccache-${{ runner.os }}-x64-asan-${{ env.COMPILER_CACHE_VERSION }}
 
       - name: Test
         env:
@@ -1264,7 +1260,7 @@ jobs:
     timeout-minutes: 30
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 500M
+      CCACHE_MAXSIZE: 300M
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: "true"
     steps:
@@ -1276,6 +1272,7 @@ jobs:
 
       - name: Install dependencies
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build g++ ccache libssl-dev libnghttp2-dev libsodium-dev zlib1g-dev libbrotli-dev libzstd-dev libcurl4-openssl-dev luajit libluajit-5.1-dev
 
@@ -1284,7 +1281,7 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-x64-tsan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
+          key: ccache-${{ runner.os }}-x64-tsan-${{ env.COMPILER_CACHE_VERSION }}
           restore-keys: |
             ccache-${{ runner.os }}-x64-tsan-
 
@@ -1306,7 +1303,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-x64-tsan-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
+          key: ccache-${{ runner.os }}-x64-tsan-${{ env.COMPILER_CACHE_VERSION }}
 
       - name: Test
         env:
