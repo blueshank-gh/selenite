@@ -64,6 +64,11 @@ namespace selenite
         lua_setmetatable(L, -2);
         lua_setfield(L, LUA_REGISTRYINDEX, "selenite.http.chainlinks");
 
+        lua_newtable(L);
+        lua_setfield(L, LUA_REGISTRYINDEX, "selenite.http.request_json_fns");
+        lua_newtable(L);
+        lua_setfield(L, LUA_REGISTRYINDEX, "selenite.http.request_form_fns");
+
         if (luaL_newmetatable(L, "selenite.http.group") != 0)
         {
             lua_pushcclosure(L, &http_group_index, 0);

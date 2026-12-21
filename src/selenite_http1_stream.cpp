@@ -121,7 +121,6 @@ namespace selenite
         {
             if (!header_value.empty() || !header_name.empty())
             {
-                request_data.headers.emplace_back(header_name, header_value);
                 if (header_name_is(header_name, "host"))
                 {
                     ++host_count;
@@ -160,11 +159,20 @@ namespace selenite
                     {
                         connection_keep_alive = true;
                     }
+                    if (has_token(header_value, "upgrade"))
+                    {
+                        connection_upgrade = true;
+                    }
                 }
                 else if (header_name_is(header_name, "upgrade"))
                 {
                     has_upgrade = true;
                 }
+                else if (header_name_is(header_name, "expect"))
+                {
+                    has_expect_header = true;
+                }
+                request_data.headers.emplace_back(std::move(header_name), std::move(header_value));
             }
             header_name.clear();
             header_value.clear();
@@ -175,8 +183,7 @@ namespace selenite
         {
             finalize_header();
             const char* method_name = llhttp_method_name(static_cast<llhttp_method_t>(parser_ptr->method));
-            std::string method = method_name != nullptr ? method_name : "UNKNOWN";
-            if (method == "CONNECT" || method == "TRACE")
+            if (method_name != nullptr && (std::strcmp(method_name, "CONNECT") == 0 || std::strcmp(method_name, "TRACE") == 0))
             {
                 reject_status = 405;
                 reject_body = "method not allowed";
@@ -238,7 +245,7 @@ namespace selenite
                     return HPE_USER;
                 }
             }
-            const std::string* expect_header = request_data.find_header("expect");
+            const std::string* expect_header = has_expect_header ? request_data.find_header("expect") : nullptr;
             if (expect_header != nullptr)
             {
                 std::string expect = trim_ows(*expect_header);
@@ -278,8 +285,7 @@ namespace selenite
                 keep_alive = connection_keep_alive && !connection_close;
             }
             request_data.keep_alive = keep_alive;
-            const std::string* connection_header = request_data.find_header("connection");
-            request_data.upgrade = has_upgrade && connection_header != nullptr && has_token(*connection_header, "upgrade");
+            request_data.upgrade = has_upgrade && connection_upgrade;
             return 0;
         }
 
@@ -630,8 +636,7 @@ namespace selenite
                 status, headers, has_content_length, has_transfer_encoding, has_connection, no_body_status ? 0 : body.size(), false);
             if (!suppress_body && !body.empty())
             {
-                head.reserve(head.size() + body.size());
-                head += body;
+                head.append(body);
             }
             conn.append_output(std::move(head));
             conn.pending_write_done();
@@ -704,18 +709,24 @@ namespace selenite
             std::size_t body_length, bool streaming)
         {
             std::string out;
-            std::size_t reserve = 96;
+            const bool no_body_status = (status >= 100 && status < 200) || status == 204 || status == 304;
+            std::size_t reserve = 160;
+            if (!streaming && !no_body_status)
+            {
+                reserve += body_length;
+            }
             for (const auto& header : headers)
             {
                 reserve += header.first.size() + header.second.size() + 4;
             }
             out.reserve(reserve);
+            char number[32];
             out += "HTTP/1.1 ";
-            out += std::to_string(status);
+            auto status_result = std::to_chars(number, number + sizeof(number), status);
+            out.append(number, status_result.ptr);
             out += ' ';
             out += reason_phrase(status);
             out += "\r\n";
-            bool no_body_status = (status >= 100 && status < 200) || status == 204 || status == 304;
             for (const auto& header : headers)
             {
                 out += header.first;
@@ -735,7 +746,8 @@ namespace selenite
                 else if (!has_content_length && !has_transfer_encoding)
                 {
                     out += "Content-Length: ";
-                    out += std::to_string(body_length);
+                    auto length_result = std::to_chars(number, number + sizeof(number), body_length);
+                    out.append(number, length_result.ptr);
                     out += "\r\n";
                 }
             }

@@ -752,7 +752,7 @@ local function middleware(req, res, next)
             report("session store set failed")
         end
     end
-    register_hook(req, completion_hook)
+    register_hook(res, completion_hook)
 
     set_session_cookie(state.id)
     if type(next) == "function" then

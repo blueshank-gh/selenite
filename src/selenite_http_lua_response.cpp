@@ -271,7 +271,7 @@ namespace selenite
             {
                 status = 200;
             }
-            if (!response->exchange->send(status, response->headers, response->body))
+            if (!response->exchange->send(status, std::move(response->headers), std::move(response->body)))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "closed");
@@ -798,12 +798,13 @@ namespace selenite
 
     int http_session_register_hook(lua_State* L)
     {
-        if (!lua_istable(L, 1) || !lua_isfunction(L, 2))
+        if (!lua_isfunction(L, 2))
         {
             lua_pushboolean(L, 0);
             return 1;
         }
-        std::shared_ptr<HttpChainState> chain = read_http_chain_link(L, 1);
+        HttpResponseBox* box = static_cast<HttpResponseBox*>(luaL_checkudata(L, 1, "selenite.http.response"));
+        std::shared_ptr<HttpChainState> chain = box != nullptr && box->response ? box->response->chain.lock() : nullptr;
         if (!chain || chain->cancelled || chain->refs_released)
         {
             lua_pushboolean(L, 0);

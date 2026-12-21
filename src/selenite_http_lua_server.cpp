@@ -536,7 +536,8 @@ namespace selenite
             chain->exchange = exchange;
             chain->data = data;
             chain->response = response;
-            if (!rt->add_event_target(chain))
+            response->chain = chain;
+            if (rt->closed.load())
             {
                 exchange->send(503, {}, "server closed");
                 return;
@@ -544,15 +545,6 @@ namespace selenite
 
             int top = lua_gettop(L);
             push_http_request_table(L, *data, static_cast<long>(state->tunables.max_body_bytes));
-            int request_index = lua_gettop(L);
-            lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.chainlinks");
-            if (lua_istable(L, -1))
-            {
-                lua_pushvalue(L, request_index);
-                push_http_chain_link(L, chain);
-                lua_rawset(L, -3);
-            }
-            lua_pop(L, 1);
             chain->req_ref = luaL_ref(L, LUA_REGISTRYINDEX);
             push_http_response_userdata(L, response);
             chain->res_ref = luaL_ref(L, LUA_REGISTRYINDEX);
@@ -581,9 +573,15 @@ namespace selenite
                 auto locked_rt = weak_rt.lock();
                 if (locked_rt && !locked_rt->closed.load())
                 {
-                    HttpChainCancelEvent event;
-                    event.target = make_event_target(*active_chain);
-                    locked_rt->post_completion_event(make_stabilized_event(std::move(event)));
+                    locked_rt->post_completion([weak_chain](lua_State* L) {
+                        if (auto locked_chain = weak_chain.lock())
+                        {
+                            if (!locked_chain->closed.load())
+                            {
+                                cancel_http_chain(L, locked_chain);
+                            }
+                        }
+                    });
                 }
             };
             exchange->set_close_callback(cancel_chain_callback);

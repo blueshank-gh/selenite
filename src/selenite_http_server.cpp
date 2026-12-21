@@ -426,7 +426,10 @@ namespace selenite
             started = true;
             core->stopped.store(false);
             auto self = shared_from_this();
-            asio::post(*listener_io, [self]() { self->do_accept(); });
+            asio::post(*listener_io, [self]() {
+                self->core->start_timeout_sweeper();
+                self->do_accept();
+            });
             return true;
         }
 
@@ -463,7 +466,12 @@ namespace selenite
                 long hold_ms = shutdown_timeout_ms > 0 ? shutdown_timeout_ms + 250 : 250;
                 auto timer = std::make_shared<asio::steady_timer>(*listener_io);
                 timer->expires_after(std::chrono::milliseconds(hold_ms));
-                timer->async_wait([keep, timer](const asio::error_code&) {});
+                timer->async_wait([keep, timer](const asio::error_code&) { keep->core->stop_timeout_sweeper(); });
+            }
+            else if (!listener_io->stopped())
+            {
+                auto keep_core = core;
+                asio::post(*listener_io, [keep_core]() { keep_core->stop_timeout_sweeper(); });
             }
         }
 

@@ -7,8 +7,37 @@ namespace selenite
 
     namespace net_detail
     {
+        namespace
+        {
+            bool is_cookie_header(const std::string& name)
+            {
+                static constexpr const char* lower = "cookie";
+                if (name.size() != 6)
+                {
+                    return false;
+                }
+                for (std::size_t index = 0; index < 6; ++index)
+                {
+                    char c = name[index];
+                    if (c >= 'A' && c <= 'Z')
+                    {
+                        c = static_cast<char>(c - 'A' + 'a');
+                    }
+                    if (c != lower[index])
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        } // namespace
+
         void parse_query_string(const std::string& query, std::vector<std::pair<std::string, std::string>>& out)
         {
+            if (query.empty())
+            {
+                return;
+            }
             std::size_t start = 0;
             while (start <= query.size())
             {
@@ -431,12 +460,28 @@ namespace selenite
             lua_pushboolean(L, data.secure ? 1 : 0);
             lua_setfield(L, -2, "secure");
 
-            push_lua_unsigned(L, static_cast<unsigned long long>(max_body_bytes));
-            lua_pushcclosure(L, &http_request_json, 1);
-            lua_setfield(L, -2, "json");
-            push_lua_unsigned(L, static_cast<unsigned long long>(max_body_bytes));
-            lua_pushcclosure(L, &http_request_form, 1);
-            lua_setfield(L, -2, "form");
+            auto push_cached_helper = [&](const char* cache_key, const char* field_name, lua_CFunction fn) {
+                lua_getfield(L, LUA_REGISTRYINDEX, cache_key);
+                push_lua_unsigned(L, static_cast<unsigned long long>(max_body_bytes));
+                lua_pushvalue(L, -1);
+                lua_rawget(L, -3);
+                if (lua_isfunction(L, -1))
+                {
+                    lua_setfield(L, -4, field_name);
+                    lua_pop(L, 2);
+                    return;
+                }
+                lua_pop(L, 1);
+                lua_pushvalue(L, -1);
+                lua_pushcclosure(L, fn, 1);
+                lua_rawset(L, -3);
+                push_lua_unsigned(L, static_cast<unsigned long long>(max_body_bytes));
+                lua_rawget(L, -2);
+                lua_setfield(L, -3, field_name);
+                lua_pop(L, 1);
+            };
+            push_cached_helper("selenite.http.request_json_fns", "json", &http_request_json);
+            push_cached_helper("selenite.http.request_form_fns", "form", &http_request_form);
         }
 
         void fill_http_request_data(const HttpRequest& request, HttpRequestData& data)
@@ -450,10 +495,11 @@ namespace selenite
             data.remote_addr = request.remote_addr;
             data.remote_port = request.remote_port;
             data.secure = request.secure;
+            data.headers.reserve(request.headers.size());
             for (const auto& entry : request.headers)
             {
                 data.headers.emplace_back(entry.first, entry.second);
-                if (ascii_lower(entry.first) == "cookie")
+                if (is_cookie_header(entry.first))
                 {
                     parse_cookie_header(entry.second, data.cookies);
                 }

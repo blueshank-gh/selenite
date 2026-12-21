@@ -14,6 +14,19 @@ namespace selenite
     {
         namespace
         {
+            std::uint64_t timeout_deadline_ns(long ms)
+            {
+                return static_cast<std::uint64_t>(
+                           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count())
+                    + static_cast<std::uint64_t>(ms) * 1000000ull;
+            }
+
+            std::uint64_t steady_now_ns()
+            {
+                return static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            }
+
             void dispatch_connection_work(const std::shared_ptr<HttpConnection>& conn, std::function<void()> job)
             {
                 asio::io_context& target = conn->io();
@@ -50,12 +63,11 @@ namespace selenite
             : server(std::move(owner))
             , stream(std::move(socket_stream))
             , io_context(stream->io())
-            , phase_timer(io_context)
-            , write_timer(io_context)
         {
             if (auto core = server.lock())
             {
                 cached_limits = core->snapshot();
+                response_compression_enabled.store(cached_limits && cached_limits->compression, std::memory_order_relaxed);
             }
         }
 
@@ -73,9 +85,8 @@ namespace selenite
             {
                 protocol->on_connection_closed();
             }
-            asio::error_code ec;
-            phase_timer.cancel();
-            write_timer.cancel();
+            phase_deadline_ns.store(0, std::memory_order_relaxed);
+            write_deadline_ns.store(0, std::memory_order_relaxed);
         }
 
         asio::io_context& HttpConnection::io()
@@ -106,6 +117,7 @@ namespace selenite
             }
             post_action([limits](HttpConnection& conn) {
                 conn.cached_limits = limits;
+                conn.response_compression_enabled.store(limits->compression, std::memory_order_relaxed);
                 if (conn.protocol)
                 {
                     conn.protocol->update_tunables(*limits);
@@ -491,32 +503,29 @@ namespace selenite
         void HttpConnection::arm_phase_timer(long ms, std::function<void()> on_timeout)
         {
             assert_on_io();
+            (void)on_timeout;
             if (ms <= 0)
             {
-                asio::error_code ec;
-                phase_timer.cancel();
+                phase_deadline_ns.store(0, std::memory_order_release);
                 return;
             }
-            phase_timer.expires_after(std::chrono::milliseconds(ms));
-            auto self = shared_from_this();
-            phase_timer.async_wait([self, cb = std::move(on_timeout)](const asio::error_code& error) {
-                if (!error && !self->closed.load())
-                {
-                    cb();
-                }
-            });
+            phase_deadline_ns.store(timeout_deadline_ns(ms), std::memory_order_release);
         }
 
         void HttpConnection::arm_phase_close_timer(long ms)
         {
-            auto self = shared_from_this();
-            arm_phase_timer(ms, [self]() { self->close_now(true); });
+            assert_on_io();
+            if (ms <= 0)
+            {
+                phase_deadline_ns.store(0, std::memory_order_release);
+                return;
+            }
+            phase_deadline_ns.store(timeout_deadline_ns(ms), std::memory_order_release);
         }
 
         void HttpConnection::cancel_phase_timer()
         {
-            asio::error_code ec;
-            phase_timer.cancel();
+            phase_deadline_ns.store(0, std::memory_order_release);
         }
 
         long HttpConnection::cap_idle_timeout(long timeout_ms) const
@@ -560,24 +569,15 @@ namespace selenite
             }
             if (ms <= 0)
             {
-                asio::error_code ec;
-                write_timer.cancel();
+                write_deadline_ns.store(0, std::memory_order_release);
                 return;
             }
-            write_timer.expires_after(std::chrono::milliseconds(ms));
-            auto self = shared_from_this();
-            write_timer.async_wait([self](const asio::error_code& error) {
-                if (!error && !self->closed.load())
-                {
-                    self->close_now(true);
-                }
-            });
+            write_deadline_ns.store(timeout_deadline_ns(ms), std::memory_order_release);
         }
 
         void HttpConnection::cancel_write_timer()
         {
-            asio::error_code ec;
-            write_timer.cancel();
+            write_deadline_ns.store(0, std::memory_order_release);
         }
 
         void HttpConnection::close_now(bool notify)
@@ -587,9 +587,8 @@ namespace selenite
             {
                 return;
             }
-            asio::error_code ec;
-            phase_timer.cancel();
-            write_timer.cancel();
+            phase_deadline_ns.store(0, std::memory_order_relaxed);
+            write_deadline_ns.store(0, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lock(action_mutex);
                 actions.clear();
@@ -648,9 +647,8 @@ namespace selenite
             {
                 return;
             }
-            asio::error_code ec;
-            phase_timer.cancel();
-            write_timer.cancel();
+            phase_deadline_ns.store(0, std::memory_order_relaxed);
+            write_deadline_ns.store(0, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lock(action_mutex);
                 actions.clear();
@@ -682,9 +680,8 @@ namespace selenite
                 return nullptr;
             }
             closed.store(true);
-            asio::error_code ec;
-            phase_timer.cancel();
-            write_timer.cancel();
+            phase_deadline_ns.store(0, std::memory_order_relaxed);
+            write_deadline_ns.store(0, std::memory_order_relaxed);
             write_chunks.clear();
             active_write.clear();
             write_offset = 0;
@@ -1181,11 +1178,82 @@ namespace selenite
             : io(context)
             , options(std::move(opts))
             , handler(std::move(request_handler))
+            , timeout_sweep_timer(context)
         {
             tunables = std::make_shared<HttpServerTunables>(static_cast<const HttpServerTunables&>(options));
         }
 
-        HttpServerCore::~HttpServerCore() = default;
+        HttpServerCore::~HttpServerCore()
+        {
+            timeout_sweep_timer.cancel();
+        }
+
+        void HttpServerCore::start_timeout_sweeper()
+        {
+            if (stopped.load() || timeout_sweeper_running.exchange(true))
+            {
+                return;
+            }
+            auto self = shared_from_this();
+            timeout_sweep_timer.expires_after(std::chrono::milliseconds(10));
+            timeout_sweep_timer.async_wait([self](const asio::error_code& error) { self->on_timeout_sweep(error); });
+        }
+
+        void HttpServerCore::stop_timeout_sweeper()
+        {
+            timeout_sweeper_running.store(false);
+            timeout_sweep_timer.cancel();
+        }
+
+        void HttpServerCore::on_timeout_sweep(const asio::error_code& error)
+        {
+            if (error || !timeout_sweeper_running.load())
+            {
+                return;
+            }
+            const std::uint64_t now = steady_now_ns();
+            std::vector<std::shared_ptr<HttpConnection>> expired;
+            {
+                std::lock_guard<std::mutex> lock(connections_mutex);
+                for (const auto& conn : connections)
+                {
+                    if (!conn || conn->closed.load())
+                    {
+                        continue;
+                    }
+                    bool is_expired = false;
+                    std::uint64_t phase = conn->phase_deadline_ns.load(std::memory_order_acquire);
+                    if (phase != 0 && phase <= now && conn->phase_deadline_ns.compare_exchange_strong(phase, 0, std::memory_order_acq_rel))
+                    {
+                        is_expired = true;
+                    }
+                    std::uint64_t write = conn->write_deadline_ns.load(std::memory_order_acquire);
+                    if (write != 0 && write <= now && conn->write_deadline_ns.compare_exchange_strong(write, 0, std::memory_order_acq_rel))
+                    {
+                        is_expired = true;
+                    }
+                    if (is_expired)
+                    {
+                        expired.push_back(conn);
+                    }
+                }
+            }
+            for (const auto& conn : expired)
+            {
+                conn->post_action([](HttpConnection& connection) {
+                    if (!connection.closed.load())
+                    {
+                        connection.close_now(true);
+                    }
+                });
+            }
+            if (timeout_sweeper_running.load())
+            {
+                auto self = shared_from_this();
+                timeout_sweep_timer.expires_after(std::chrono::milliseconds(10));
+                timeout_sweep_timer.async_wait([self](const asio::error_code& wait_error) { self->on_timeout_sweep(wait_error); });
+            }
+        }
 
         std::shared_ptr<const HttpServerTunables> HttpServerCore::snapshot() const
         {

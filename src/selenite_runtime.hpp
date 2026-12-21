@@ -303,7 +303,11 @@ namespace selenite
         std::shared_ptr<TaskState> start_task(
             lua_State* L, int nargs, std::function<void(lua_State*, lua_State*)> on_complete,
             std::function<void(lua_State*, const std::string&, const std::string&)> on_error);
+        std::shared_ptr<TaskState> start_task_immediate(
+            lua_State* L, int nargs, std::function<void(lua_State*, lua_State*)> on_complete,
+            std::function<void(lua_State*, const std::string&, const std::string&)> on_error);
         void mark_task_ready(const std::shared_ptr<TaskState>& task);
+        void handle_task_resume(lua_State* L, const std::shared_ptr<TaskState>& task, int status);
         void resume_ready_tasks(lua_State* L, std::size_t max_resumes);
         void cancel_task(lua_State* L, const std::shared_ptr<TaskState>& task);
         void cancel_all_tasks(lua_State* L);

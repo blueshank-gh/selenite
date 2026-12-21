@@ -808,6 +808,11 @@ namespace selenite
         PathParamMatch match_route_path(const std::string& pattern, const std::string& path)
         {
             PathParamMatch result;
+            if (pattern == path && pattern.find_first_of("{}:?*") == std::string::npos)
+            {
+                result.matched = true;
+                return result;
+            }
             bool optional_trailing_slash = false;
             std::vector<RoutePatternNode> pattern_nodes = parse_route_pattern(pattern, optional_trailing_slash);
             std::vector<RoutePatternInstruction> instructions = compile_route_pattern(pattern_nodes);

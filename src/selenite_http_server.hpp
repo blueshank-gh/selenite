@@ -132,6 +132,12 @@ namespace selenite
 
         virtual const HttpRequest& request() const = 0;
         virtual bool send(int status, const HttpHeaderList& headers, const std::string& body) = 0;
+
+        virtual bool send(int status, HttpHeaderList&& headers, std::string&& body)
+        {
+            return send(status, headers, body);
+        }
+
         virtual bool start_stream(int status, const HttpHeaderList& headers) = 0;
         virtual bool write_chunk(const std::string& data) = 0;
         virtual bool finish_stream(const std::string& final_chunk) = 0;

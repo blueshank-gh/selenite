@@ -1563,6 +1563,75 @@ namespace selenite
         return task;
     }
 
+    std::shared_ptr<TaskState> Runtime::start_task_immediate(
+        lua_State* L, int nargs, std::function<void(lua_State*, lua_State*)> on_complete,
+        std::function<void(lua_State*, const std::string&, const std::string&)> on_error)
+    {
+        const int base_top = lua_gettop(L);
+        lua_State* co = lua_newthread(L);
+        int coroutine_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+        if (nargs >= 0)
+        {
+            lua_xmove(L, co, nargs + 1);
+        }
+        int status = resume_coroutine(co, nargs);
+        if (status == 0)
+        {
+            if (on_complete && !closed.load())
+            {
+                int top = lua_gettop(L);
+                try
+                {
+                    on_complete(L, co);
+                }
+                catch (...)
+                {
+                    lua_settop(L, top);
+                    report_callback_error(L, "task", "task completion error");
+                }
+                lua_settop(L, top);
+            }
+            unref_ref(L, coroutine_ref);
+            return nullptr;
+        }
+        if (status != LUA_YIELD)
+        {
+            std::string message;
+            std::string traceback;
+            extract_coroutine_error(co, message, traceback);
+            if (on_error && !closed.load())
+            {
+                int top = lua_gettop(L);
+                try
+                {
+                    on_error(L, message, traceback);
+                }
+                catch (...)
+                {
+                }
+                lua_settop(L, top);
+            }
+            else if (!closed.load())
+            {
+                report_callback_error(L, "task", traceback.empty() ? message : traceback);
+            }
+            unref_ref(L, coroutine_ref);
+            return nullptr;
+        }
+        auto task = std::make_shared<TaskState>();
+        task->id = next_task_id++;
+        task->runtime = shared_from_this();
+        task->co = co;
+        task->coroutine_ref = coroutine_ref;
+        task->resume_nargs = 0;
+        task->first_resume = false;
+        task->on_complete = std::move(on_complete);
+        task->on_error = std::move(on_error);
+        tasks[task->id] = task;
+        handle_task_resume(L, task, status);
+        return task;
+    }
+
     void Runtime::mark_task_ready(const std::shared_ptr<TaskState>& task)
     {
         if (!task || !task->alive || task->cancelled || task->queued)
@@ -1571,7 +1640,133 @@ namespace selenite
         }
         task->queued = true;
         ready_tasks.push_back(task);
-        queue_cv.notify_all();
+        if (queue_waiters != 0)
+        {
+            queue_cv.notify_all();
+        }
+    }
+
+    void Runtime::handle_task_resume(lua_State* L, const std::shared_ptr<TaskState>& task, int status)
+    {
+        lua_State* co = task->co;
+        if (status == 0)
+        {
+            auto on_complete = std::move(task->on_complete);
+            task->alive = false;
+            tasks.erase(task->id);
+            if (on_complete && !closed.load())
+            {
+                int top = lua_gettop(L);
+                try
+                {
+                    on_complete(L, co);
+                }
+                catch (...)
+                {
+                    lua_settop(L, top);
+                    report_callback_error(L, "task", "task completion error");
+                }
+                lua_settop(L, top);
+            }
+            unref_ref(L, task->coroutine_ref);
+            task->co = nullptr;
+            return;
+        }
+        if (status == LUA_YIELD)
+        {
+            if (lua_gettop(co) < 1 || !lua_isfunction(co, -1))
+            {
+                lua_settop(co, 0);
+                auto on_error = std::move(task->on_error);
+                task->alive = false;
+                task->cancelled = true;
+                tasks.erase(task->id);
+                unref_ref(L, task->coroutine_ref);
+                task->co = nullptr;
+                if (on_error)
+                {
+                    int top = lua_gettop(L);
+                    try
+                    {
+                        on_error(L, "invalid yield", "invalid yield");
+                    }
+                    catch (...)
+                    {
+                    }
+                    lua_settop(L, top);
+                }
+                else
+                {
+                    report_callback_error(L, "task", "invalid yield");
+                }
+                return;
+            }
+            int base_top = lua_gettop(L);
+            lua_xmove(co, L, 1);
+            task->awaiting = true;
+            push_task_resume_box(L, task);
+            lua_pushcclosure(L, &task_resume_callback, 1);
+            if (lua_pcall(L, 1, 0, 0) != 0)
+            {
+                std::size_t length = 0;
+                const char* value = lua_tolstring(L, -1, &length);
+                std::string message = value != nullptr ? std::string(value, length) : std::string("await thunk error");
+                lua_pop(L, 1);
+                lua_settop(L, base_top);
+                auto on_error = std::move(task->on_error);
+                task->alive = false;
+                task->cancelled = true;
+                task->awaiting = false;
+                tasks.erase(task->id);
+                unref_ref(L, task->coroutine_ref);
+                task->co = nullptr;
+                if (on_error)
+                {
+                    int top = lua_gettop(L);
+                    try
+                    {
+                        on_error(L, message, message);
+                    }
+                    catch (...)
+                    {
+                    }
+                    lua_settop(L, top);
+                }
+                else
+                {
+                    report_callback_error(L, "task", message);
+                }
+                return;
+            }
+            lua_settop(L, base_top);
+            return;
+        }
+        std::string message;
+        std::string traceback;
+        extract_coroutine_error(co, message, traceback);
+        auto on_error = std::move(task->on_error);
+        task->alive = false;
+        task->cancelled = true;
+        task->awaiting = false;
+        tasks.erase(task->id);
+        unref_ref(L, task->coroutine_ref);
+        task->co = nullptr;
+        if (on_error && !closed.load())
+        {
+            int top = lua_gettop(L);
+            try
+            {
+                on_error(L, message, traceback);
+            }
+            catch (...)
+            {
+            }
+            lua_settop(L, top);
+        }
+        else if (!closed.load())
+        {
+            report_callback_error(L, "task", traceback.empty() ? message : traceback);
+        }
     }
 
     void Runtime::resume_ready_tasks(lua_State* L, std::size_t max_resumes)
@@ -1591,124 +1786,7 @@ namespace selenite
             task->resume_nargs = 0;
             task->first_resume = false;
             int status = resume_coroutine(co, nargs);
-            if (status == 0)
-            {
-                auto on_complete = std::move(task->on_complete);
-                task->alive = false;
-                tasks.erase(task->id);
-                if (on_complete && !closed.load())
-                {
-                    int top = lua_gettop(L);
-                    try
-                    {
-                        on_complete(L, co);
-                    }
-                    catch (...)
-                    {
-                        lua_settop(L, top);
-                        report_callback_error(L, "task", "task completion error");
-                    }
-                    lua_settop(L, top);
-                }
-                unref_ref(L, task->coroutine_ref);
-                task->co = nullptr;
-                continue;
-            }
-            if (status == LUA_YIELD)
-            {
-                if (lua_gettop(co) < 1 || !lua_isfunction(co, -1))
-                {
-                    lua_settop(co, 0);
-                    auto on_error = std::move(task->on_error);
-                    task->alive = false;
-                    task->cancelled = true;
-                    tasks.erase(task->id);
-                    unref_ref(L, task->coroutine_ref);
-                    task->co = nullptr;
-                    if (on_error)
-                    {
-                        int top = lua_gettop(L);
-                        try
-                        {
-                            on_error(L, "invalid yield", "invalid yield");
-                        }
-                        catch (...)
-                        {
-                        }
-                        lua_settop(L, top);
-                    }
-                    else
-                    {
-                        report_callback_error(L, "task", "invalid yield");
-                    }
-                    continue;
-                }
-                int base_top = lua_gettop(L);
-                lua_xmove(co, L, 1);
-                task->awaiting = true;
-                push_task_resume_box(L, task);
-                lua_pushcclosure(L, &task_resume_callback, 1);
-                if (lua_pcall(L, 1, 0, 0) != 0)
-                {
-                    std::size_t length = 0;
-                    const char* value = lua_tolstring(L, -1, &length);
-                    std::string message = value != nullptr ? std::string(value, length) : std::string("await thunk error");
-                    lua_pop(L, 1);
-                    lua_settop(L, base_top);
-                    auto on_error = std::move(task->on_error);
-                    task->alive = false;
-                    task->cancelled = true;
-                    task->awaiting = false;
-                    tasks.erase(task->id);
-                    unref_ref(L, task->coroutine_ref);
-                    task->co = nullptr;
-                    if (on_error)
-                    {
-                        int top = lua_gettop(L);
-                        try
-                        {
-                            on_error(L, message, message);
-                        }
-                        catch (...)
-                        {
-                        }
-                        lua_settop(L, top);
-                    }
-                    else
-                    {
-                        report_callback_error(L, "task", message);
-                    }
-                    continue;
-                }
-                lua_settop(L, base_top);
-                continue;
-            }
-            std::string message;
-            std::string traceback;
-            extract_coroutine_error(co, message, traceback);
-            auto on_error = std::move(task->on_error);
-            task->alive = false;
-            task->cancelled = true;
-            task->awaiting = false;
-            tasks.erase(task->id);
-            unref_ref(L, task->coroutine_ref);
-            task->co = nullptr;
-            if (on_error && !closed.load())
-            {
-                int top = lua_gettop(L);
-                try
-                {
-                    on_error(L, message, traceback);
-                }
-                catch (...)
-                {
-                }
-                lua_settop(L, top);
-            }
-            else if (!closed.load())
-            {
-                report_callback_error(L, "task", traceback.empty() ? message : traceback);
-            }
+            handle_task_resume(L, task, status);
         }
     }
 

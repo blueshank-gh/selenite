@@ -143,30 +143,10 @@ namespace selenite
                 return;
             }
             chain->refs_released = true;
-            if (chain->rt)
-            {
-                chain->rt->retire_event_target(chain);
-            }
+            chain->closed.store(true);
             if (chain->response)
             {
                 finish_http_drain_waiter(L, chain->response->drain_waiter, false);
-            }
-            if (chain->req_ref != LUA_NOREF && chain->req_ref != LUA_REFNIL)
-            {
-                int top = lua_gettop(L);
-                lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.chainlinks");
-                if (lua_istable(L, -1))
-                {
-                    lua_rawgeti(L, LUA_REGISTRYINDEX, chain->req_ref);
-                    if (lua_istable(L, -1))
-                    {
-                        lua_pushvalue(L, -1);
-                        lua_pushnil(L);
-                        lua_settable(L, -4);
-                    }
-                    lua_pop(L, 1);
-                }
-                lua_settop(L, top);
             }
             unref_ref(L, chain->req_ref);
             unref_ref(L, chain->res_ref);
@@ -181,6 +161,8 @@ namespace selenite
                 unref_ref(L, ref);
             }
             chain->route_stages.clear();
+            unref_ref(L, chain->single_route_handler);
+            chain->single_route_handler = LUA_NOREF;
             for (auto& ref : chain->route_error_stages)
             {
                 unref_ref(L, ref);
@@ -598,7 +580,12 @@ namespace selenite
                 push_http_next(L, control);
             }
             int nargs = error_stage ? 4 : 3;
-            auto on_complete = [chain, control, kind, error_stage, route_phase, index](lua_State* L, lua_State*) {
+            auto on_complete = [chain, kind, error_stage, route_phase, index](lua_State* L, lua_State*) {
+                std::shared_ptr<HttpStageControl> control = chain->active_stage;
+                if (!control)
+                {
+                    return;
+                }
                 control->active = false;
                 chain->active_task.reset();
                 if (chain->active_stage == control)
@@ -738,7 +725,12 @@ namespace selenite
                 }
                 http_chain_no_response(L, chain, kind);
             };
-            auto on_error = [chain, control, kind, error_stage, index](lua_State* L, const std::string& message, const std::string& traceback) {
+            auto on_error = [chain, kind, error_stage, index](lua_State* L, const std::string& message, const std::string& traceback) {
+                std::shared_ptr<HttpStageControl> control = chain->active_stage;
+                if (!control)
+                {
+                    return;
+                }
                 control->active = false;
                 unref_ref(L, control->next_error_ref);
                 chain->active_task.reset();
@@ -762,10 +754,13 @@ namespace selenite
                     http_chain_enter_error(L, chain, 0);
                 }
             };
-            auto task = chain->rt->start_task(L, nargs, on_complete, on_error);
-            chain->active_task = task;
+            auto task = chain->rt->start_task_immediate(L, nargs, on_complete, on_error);
+            if (task)
+            {
+                chain->active_task = task;
+            }
             lua_settop(L, top);
-            if (chain->exchange && chain->exchange->is_closed())
+            if (chain->exchange && chain->exchange->is_closed() && !chain->cancelled && !chain->refs_released)
             {
                 cancel_http_chain(L, chain);
             }
@@ -775,6 +770,16 @@ namespace selenite
         {
             if (!chain || chain->cancelled || chain->refs_released)
             {
+                return;
+            }
+            if (route_phase && chain->route_stages.empty() && chain->single_route_handler != LUA_NOREF)
+            {
+                if (index >= 1)
+                {
+                    http_chain_no_response(L, chain, HttpStageKind::Handler);
+                    return;
+                }
+                http_chain_launch_stage(L, chain, chain->single_route_handler, HttpStageKind::Handler, false, true, 0);
                 return;
             }
             const std::vector<int>& refs = route_phase ? chain->route_stages : chain->server_stages;
@@ -864,19 +869,22 @@ namespace selenite
                 }
             }
             chain->data->path_params = matched != nullptr ? std::move(match.params) : std::vector<std::pair<std::string, std::string>>();
-            int top = lua_gettop(L);
-            lua_rawgeti(L, LUA_REGISTRYINDEX, chain->req_ref);
-            if (lua_istable(L, -1))
+            if (!chain->data->path_params.empty())
             {
-                lua_createtable(L, 0, static_cast<int>(chain->data->path_params.size()));
-                for (const auto& entry : chain->data->path_params)
+                int top = lua_gettop(L);
+                lua_rawgeti(L, LUA_REGISTRYINDEX, chain->req_ref);
+                if (lua_istable(L, -1))
                 {
-                    push_string(L, entry.second);
-                    lua_setfield(L, -2, entry.first.c_str());
+                    lua_createtable(L, 0, static_cast<int>(chain->data->path_params.size()));
+                    for (const auto& entry : chain->data->path_params)
+                    {
+                        push_string(L, entry.second);
+                        lua_setfield(L, -2, entry.first.c_str());
+                    }
+                    lua_setfield(L, -2, "params");
                 }
-                lua_setfield(L, -2, "params");
+                lua_settop(L, top);
             }
-            lua_settop(L, top);
             if (matched != nullptr)
             {
                 for (int middleware_ref : matched->middleware_refs)
@@ -906,17 +914,24 @@ namespace selenite
                     http_chain_finish(L, chain);
                     return;
                 }
-                chain->route_stages.push_back(handler);
+                if (chain->route_stages.empty())
+                {
+                    chain->single_route_handler = handler;
+                }
+                else
+                {
+                    chain->route_stages.push_back(handler);
+                }
             }
             else if (chain->server->on_request_ref != LUA_NOREF && chain->server->on_request_ref != LUA_REFNIL)
             {
                 int handler = copy_lua_handler(L, chain->server->on_request_ref);
                 if (handler != LUA_NOREF)
                 {
-                    chain->route_stages.push_back(handler);
+                    chain->single_route_handler = handler;
                 }
             }
-            if (chain->route_stages.empty())
+            if (chain->route_stages.empty() && chain->single_route_handler == LUA_NOREF)
             {
                 response.finished = true;
                 if (chain->exchange)

@@ -165,6 +165,8 @@ namespace selenite
 
             const HttpRequest& request() const override;
             bool send(int status, const HttpHeaderList& headers, const std::string& body) override;
+            bool send(int status, HttpHeaderList&& headers, std::string&& body) override;
+            bool send_impl(int status, HttpHeaderList headers, std::string body);
             bool start_stream(int status, const HttpHeaderList& headers) override;
             bool write_chunk(const std::string& data) override;
             bool finish_stream(const std::string& final_chunk) override;
@@ -248,7 +250,9 @@ namespace selenite
             std::string transfer_encoding_value;
             bool connection_close = false;
             bool connection_keep_alive = false;
+            bool connection_upgrade = false;
             bool has_upgrade = false;
+            bool has_expect_header = false;
             bool has_transfer_encoding = false;
             bool content_length_valid = true;
             bool body_expected = false;
@@ -355,8 +359,8 @@ namespace selenite
             std::weak_ptr<HttpServerCore> server;
             std::shared_ptr<SocketStream> stream;
             asio::io_context& io_context;
-            asio::steady_timer phase_timer;
-            asio::steady_timer write_timer;
+            std::atomic<std::uint64_t> phase_deadline_ns{ 0 };
+            std::atomic<std::uint64_t> write_deadline_ns{ 0 };
 
             std::vector<std::string> write_chunks;
             std::string active_write;
@@ -376,6 +380,7 @@ namespace selenite
 
             std::shared_ptr<HttpProtocol> protocol;
             mutable std::shared_ptr<const HttpServerTunables> cached_limits;
+            std::atomic<bool> response_compression_enabled{ false };
 
             HttpConnection(std::weak_ptr<HttpServerCore> owner, std::shared_ptr<SocketStream> socket_stream);
             ~HttpConnection();
@@ -447,6 +452,11 @@ namespace selenite
             void close_upgraded_streams();
             void begin_shutdown(long timeout_ms);
             void force_close_all(bool notify);
+            void start_timeout_sweeper();
+            void stop_timeout_sweeper();
+            void on_timeout_sweep(const asio::error_code& error);
+            asio::steady_timer timeout_sweep_timer;
+            std::atomic<bool> timeout_sweeper_running{ false };
         };
 
         struct ResponseCompressJob final : RuntimeCpuJob

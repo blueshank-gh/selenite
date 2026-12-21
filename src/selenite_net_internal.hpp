@@ -45,6 +45,7 @@ namespace selenite
 
         struct HttpDrainWaiter;
         struct HttpResponse;
+        struct HttpChainState;
         struct HttpServerState;
 
         struct HttpResponse
@@ -61,6 +62,7 @@ namespace selenite
             std::vector<std::pair<std::string, std::string>> headers;
             std::shared_ptr<HttpExchange> exchange;
             std::weak_ptr<HttpServerState> server_state;
+            std::weak_ptr<HttpChainState> chain;
             std::shared_ptr<HttpDrainWaiter> drain_waiter;
         };
 
@@ -459,6 +461,7 @@ namespace selenite
             std::vector<int> server_stages;
             std::size_t server_stage_index = 0;
             std::vector<int> route_stages;
+            int single_route_handler = LUA_NOREF;
             std::size_t route_stage_index = 0;
             std::vector<int> route_error_stages;
             std::vector<int> error_stages;
