@@ -241,6 +241,7 @@ namespace selenite
                                 compression_min = k_default_compression_min_bytes;
                             }
                             entry.compression_min_bytes = compression_min;
+                            read_string_list(L, 3, "subprotocols", entry.subprotocols);
                         }
                         std::vector<WsRouteEntry> replaced;
                         {
@@ -401,7 +402,7 @@ namespace selenite
                 return;
             }
             const HttpRequest& request = exchange->request();
-            bool is_ws_upgrade = request.upgrade && ws_header_has_token(request.header("connection"), "upgrade");
+            bool is_ws_upgrade = request.extended_connect || (request.upgrade && ws_header_has_token(request.header("connection"), "upgrade"));
             if (is_ws_upgrade)
             {
                 WsRouteEntry matched_route;
@@ -438,6 +439,7 @@ namespace selenite
                         flow->max_message = state->tunables.max_body_bytes;
                         flow->compression = matched_route.compression;
                         flow->compression_min_bytes = matched_route.compression_min_bytes;
+                        flow->supported_subprotocols = matched_route.subprotocols;
                         if (!rt->add_event_target(flow))
                         {
                             exchange->send(503, {}, "server closed");
@@ -516,7 +518,7 @@ namespace selenite
                     }
                     ws_accept_and_upgrade(
                         L, rt, exchange, refs, state->tunables.send_queue_capacity, state->tunables.max_body_bytes, matched_route.compression,
-                        matched_route.compression_min_bytes, std::string(), state->children);
+                        matched_route.compression_min_bytes, matched_route.subprotocols, state->children);
                     return;
                 }
             }

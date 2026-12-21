@@ -181,7 +181,7 @@ namespace selenite
 
             void notify_close();
             void notify_timeout();
-            void notify_drain();
+            virtual void notify_drain();
             void assert_on_io() const;
             std::shared_ptr<HttpConnection> lock_connection() const;
             std::shared_ptr<HttpServerCore> lock_server() const;

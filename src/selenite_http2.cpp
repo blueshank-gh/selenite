@@ -261,6 +261,219 @@ namespace selenite
             return true;
         }
 
+        std::size_t Http2Stream::tunnel_write_available() const
+        {
+            auto proto = protocol.lock();
+            return proto ? proto->stream_write_available(*this) : 0;
+        }
+
+        bool Http2Stream::tunnel_write_ready(std::size_t bytes) const
+        {
+            return tunnel_write_available() >= bytes;
+        }
+
+        bool Http2Stream::tunnel_open() const
+        {
+            return tunnel.load() && !tunnel_closed.load() && !closed.load();
+        }
+
+        void Http2Stream::notify_drain()
+        {
+            std::function<void()> callback;
+            {
+                std::lock_guard<std::mutex> lock(tunnel_mutex);
+                if (tunnel.load() && !tunnel_closed.load() && tunnel_drain_callback && tunnel_write_ready(tunnel_drain_bytes))
+                {
+                    callback = std::move(tunnel_drain_callback);
+                    tunnel_drain_callback = nullptr;
+                    tunnel_drain_bytes = 0;
+                }
+            }
+            if (callback)
+            {
+                callback();
+            }
+            HttpStream::notify_drain();
+        }
+
+        void Http2Stream::tunnel_push_data(const std::uint8_t* data, std::size_t len)
+        {
+            if (len == 0)
+            {
+                return;
+            }
+            std::function<void(const asio::error_code&, std::size_t)> handler;
+            std::size_t copied = 0;
+            {
+                std::lock_guard<std::mutex> lock(tunnel_mutex);
+                if (!tunnel.load() || tunnel_closed.load())
+                {
+                    return;
+                }
+                if (tunnel_read_handler && tunnel_read_buffer.size() > 0)
+                {
+                    copied = std::min(len, tunnel_read_buffer.size());
+                    std::memcpy(tunnel_read_buffer.data(), data, copied);
+                    handler = std::move(tunnel_read_handler);
+                    tunnel_read_buffer = asio::mutable_buffer();
+                    if (copied < len)
+                    {
+                        tunnel_read_chunks.emplace_back(reinterpret_cast<const char*>(data + copied), len - copied);
+                    }
+                }
+                else
+                {
+                    tunnel_read_chunks.emplace_back(reinterpret_cast<const char*>(data), len);
+                }
+            }
+            if (handler)
+            {
+                asio::post(*stream_io, [handler = std::move(handler), copied]() mutable { handler(asio::error_code(), copied); });
+            }
+        }
+
+        void Http2Stream::tunnel_notify_eof()
+        {
+            std::function<void(const asio::error_code&, std::size_t)> handler;
+            {
+                std::lock_guard<std::mutex> lock(tunnel_mutex);
+                if (tunnel_closed.load())
+                {
+                    return;
+                }
+                tunnel_remote_eof = true;
+                if (tunnel_read_handler && tunnel_read_chunks.empty())
+                {
+                    handler = std::move(tunnel_read_handler);
+                    tunnel_read_buffer = asio::mutable_buffer();
+                }
+            }
+            if (handler)
+            {
+                asio::post(*stream_io, [handler = std::move(handler)]() mutable { handler(asio::error::eof, 0); });
+            }
+        }
+
+        void Http2Stream::tunnel_read_some(asio::mutable_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler)
+        {
+            std::function<void(const asio::error_code&, std::size_t)> complete;
+            asio::error_code ec;
+            std::size_t bytes = 0;
+            {
+                std::lock_guard<std::mutex> lock(tunnel_mutex);
+                if (tunnel_closed.load())
+                {
+                    ec = asio::error::operation_aborted;
+                    complete = std::move(handler);
+                }
+                else if (buffer.size() == 0)
+                {
+                    complete = std::move(handler);
+                }
+                else
+                {
+                    while (!tunnel_read_chunks.empty() && bytes < buffer.size())
+                    {
+                        std::string& chunk = tunnel_read_chunks.front();
+                        std::size_t available = chunk.size() - tunnel_read_offset;
+                        std::size_t take = std::min(available, buffer.size() - bytes);
+                        std::memcpy(static_cast<char*>(buffer.data()) + bytes, chunk.data() + tunnel_read_offset, take);
+                        bytes += take;
+                        tunnel_read_offset += take;
+                        if (tunnel_read_offset == chunk.size())
+                        {
+                            tunnel_read_chunks.pop_front();
+                            tunnel_read_offset = 0;
+                        }
+                    }
+                    if (bytes > 0)
+                    {
+                        complete = std::move(handler);
+                    }
+                    else if (tunnel_remote_eof)
+                    {
+                        ec = asio::error::eof;
+                        complete = std::move(handler);
+                    }
+                    else
+                    {
+                        tunnel_read_buffer = buffer;
+                        tunnel_read_handler = std::move(handler);
+                        return;
+                    }
+                }
+            }
+            asio::post(*stream_io, [complete = std::move(complete), ec, bytes]() mutable { complete(ec, bytes); });
+        }
+
+        bool Http2Stream::tunnel_write(const std::string& data)
+        {
+            if (data.empty())
+            {
+                return true;
+            }
+            if (!tunnel_open())
+            {
+                return false;
+            }
+            return queue_write_chunk(data);
+        }
+
+        void Http2Stream::tunnel_set_drain_callback(std::size_t bytes, std::function<void()> callback)
+        {
+            bool call_now = false;
+            {
+                std::lock_guard<std::mutex> lock(tunnel_mutex);
+                if (!tunnel.load() || tunnel_closed.load() || tunnel_write_ready(bytes))
+                {
+                    call_now = true;
+                }
+                else
+                {
+                    tunnel_drain_bytes = bytes;
+                    tunnel_drain_callback = std::move(callback);
+                }
+            }
+            if (call_now && callback)
+            {
+                callback();
+            }
+        }
+
+        void Http2Stream::tunnel_finish()
+        {
+            if (!tunnel.load())
+            {
+                return;
+            }
+            auto conn = connection.lock();
+            if (!conn)
+            {
+                return;
+            }
+            auto self = std::static_pointer_cast<Http2Stream>(shared_from_this());
+            conn->post_action([self](HttpConnection& c) { self->handle_finish_stream_action(c, std::string()); });
+        }
+
+        void Http2Stream::tunnel_fail_reads()
+        {
+            std::function<void(const asio::error_code&, std::size_t)> handler;
+            {
+                std::lock_guard<std::mutex> lock(tunnel_mutex);
+                tunnel_closed.store(true);
+                tunnel_read_chunks.clear();
+                tunnel_read_offset = 0;
+                tunnel_read_buffer = asio::mutable_buffer();
+                handler = std::move(tunnel_read_handler);
+                tunnel_drain_callback = nullptr;
+                tunnel_drain_bytes = 0;
+            }
+            if (handler)
+            {
+                asio::post(*stream_io, [handler = std::move(handler)]() mutable { handler(asio::error::operation_aborted, 0); });
+            }
+        }
+
         bool Http2Stream::queue_write_chunk(const std::string& data)
         {
             auto conn = connection.lock();
@@ -289,9 +502,13 @@ namespace selenite
             return true;
         }
 
-        bool Http2Stream::upgrade_websocket(const std::string&, const HttpHeaderList&, UpgradeHandler)
+        bool Http2Stream::upgrade_websocket(const std::string& subprotocol, const HttpHeaderList& extra_headers, UpgradeHandler on_upgraded)
         {
-            return false;
+            if (!request_data.extended_connect)
+            {
+                return false;
+            }
+            return HttpStream::upgrade_websocket(subprotocol, extra_headers, std::move(on_upgraded));
         }
 
         void Http2Stream::add_header(
@@ -503,19 +720,20 @@ namespace selenite
             }
             request_data.method = method_value;
             request_data.http_version = "2";
+            bool extended_connect = false;
             if (has_protocol)
             {
-                if (to_lower(protocol_value) == "websocket")
+                if (method_value == "CONNECT" && to_lower(protocol_value) == "websocket")
                 {
-                    reject_set = true;
-                    reject_status = 400;
-                    reject_body = "websocket requires http/1.1";
+                    extended_connect = true;
+                }
+                else
+                {
+                    header_invalid = true;
                     return;
                 }
-                header_invalid = true;
-                return;
             }
-            if (method_value == "CONNECT" || method_value == "TRACE")
+            if (!extended_connect && (method_value == "CONNECT" || method_value == "TRACE"))
             {
                 reject_set = true;
                 reject_status = 405;
@@ -526,6 +744,25 @@ namespace selenite
             {
                 header_invalid = true;
                 return;
+            }
+            if (extended_connect)
+            {
+                if (!conn.stream || !conn.stream->using_tls())
+                {
+                    reject_set = true;
+                    reject_status = 400;
+                    reject_body = "websocket extended connect requires tls";
+                    return;
+                }
+                if (scheme_value != "https")
+                {
+                    reject_set = true;
+                    reject_status = 400;
+                    reject_body = "websocket extended connect requires https";
+                    return;
+                }
+                request_data.extended_connect = true;
+                request_data.protocol = "websocket";
             }
             if (!has_path || path_value.empty() || !valid_field_value(path_value, true))
             {
@@ -602,6 +839,13 @@ namespace selenite
                     reject_set = true;
                     reject_status = 413;
                     reject_body = "payload too large";
+                    return;
+                }
+                if (extended_connect && content_length_value != 0)
+                {
+                    reject_set = true;
+                    reject_status = 400;
+                    reject_body = "websocket connect must not have a body";
                     return;
                 }
             }
@@ -844,18 +1088,248 @@ namespace selenite
             proto->flush_send();
         }
 
-        void Http2Stream::handle_upgrade_action(HttpConnection& conn, const std::string&, const HttpHeaderList&, UpgradeHandler)
+        namespace
         {
-            if (conn.is_closed() || !conn.is_stream_active(this))
+            class Http2WsTransport final : public WsTransport, public std::enable_shared_from_this<Http2WsTransport>
+            {
+            public:
+                explicit Http2WsTransport(std::shared_ptr<Http2Stream> stream_ptr)
+                    : stream(std::move(stream_ptr))
+                    , io_context(*stream->stream_io)
+                {
+                }
+
+                asio::io_context& io() override
+                {
+                    return io_context;
+                }
+
+                bool is_open() const override
+                {
+                    return !closed.load() && stream->tunnel_open();
+                }
+
+                void async_read_some(asio::mutable_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler) override
+                {
+                    stream->tunnel_read_some(buffer, std::move(handler));
+                }
+
+                void async_write(asio::const_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler) override
+                {
+                    std::string data(static_cast<const char*>(buffer.data()), buffer.size());
+                    start_write_async(std::move(data), std::move(handler));
+                }
+
+                void async_write(
+                    const std::array<asio::const_buffer, 2>& buffers, std::function<void(const asio::error_code&, std::size_t)> handler) override
+                {
+                    std::string data;
+                    data.reserve(buffers[0].size() + buffers[1].size());
+                    data.append(static_cast<const char*>(buffers[0].data()), buffers[0].size());
+                    data.append(static_cast<const char*>(buffers[1].data()), buffers[1].size());
+                    start_write_async(std::move(data), std::move(handler));
+                }
+
+                void close() override
+                {
+                    if (closed.exchange(true))
+                    {
+                        return;
+                    }
+                    auto self = shared_from_this();
+                    asio::post(io_context, [self]() { self->finish(); });
+                }
+
+                void on_stream_closed()
+                {
+                    closed.store(true);
+                    stream->tunnel_fail_reads();
+                    fail_write(asio::error::operation_aborted);
+                }
+
+            private:
+                static constexpr std::size_t k_write_chunk_bytes = 16 * 1024;
+
+                void start_write_async(std::string data, std::function<void(const asio::error_code&, std::size_t)> handler)
+                {
+                    auto self = shared_from_this();
+                    if (io_context.get_executor().running_in_this_thread())
+                    {
+                        start_write(std::move(data), std::move(handler));
+                        return;
+                    }
+                    asio::post(io_context, [self, data = std::move(data), handler = std::move(handler)]() mutable {
+                        self->start_write(std::move(data), std::move(handler));
+                    });
+                }
+
+                void start_write(std::string data, std::function<void(const asio::error_code&, std::size_t)> handler)
+                {
+                    if (closed.load() || !stream->tunnel_open())
+                    {
+                        asio::post(io_context, [handler = std::move(handler)]() mutable { handler(asio::error::operation_aborted, 0); });
+                        return;
+                    }
+                    write_data = std::move(data);
+                    write_offset = 0;
+                    write_total = write_data.size();
+                    write_handler = std::move(handler);
+                    write_active = true;
+                    pump_write();
+                }
+
+                void pump_write()
+                {
+                    if (!write_active)
+                    {
+                        return;
+                    }
+                    while (write_offset < write_data.size())
+                    {
+                        std::size_t remaining = write_data.size() - write_offset;
+                        std::size_t available = stream->tunnel_write_available();
+                        if (available == 0)
+                        {
+                            if (!stream->tunnel_open())
+                            {
+                                complete_write(asio::error::operation_aborted, 0);
+                                return;
+                            }
+                            std::weak_ptr<Http2WsTransport> weak = weak_from_this();
+                            stream->tunnel_set_drain_callback(1, [weak]() {
+                                if (auto active = weak.lock())
+                                {
+                                    active->pump_write();
+                                }
+                            });
+                            return;
+                        }
+                        std::size_t chunk_size = std::min(remaining, std::min(k_write_chunk_bytes, available));
+                        if (!stream->tunnel_write(std::string(write_data.data() + write_offset, chunk_size)))
+                        {
+                            if (!stream->tunnel_open())
+                            {
+                                complete_write(asio::error::operation_aborted, 0);
+                                return;
+                            }
+                            std::weak_ptr<Http2WsTransport> weak = weak_from_this();
+                            stream->tunnel_set_drain_callback(1, [weak]() {
+                                if (auto active = weak.lock())
+                                {
+                                    active->pump_write();
+                                }
+                            });
+                            return;
+                        }
+                        write_offset += chunk_size;
+                    }
+                    complete_write(asio::error_code(), write_total);
+                }
+
+                void complete_write(const asio::error_code& ec, std::size_t bytes)
+                {
+                    if (!write_active)
+                    {
+                        return;
+                    }
+                    auto handler = std::move(write_handler);
+                    write_handler = nullptr;
+                    write_active = false;
+                    write_data.clear();
+                    write_offset = 0;
+                    write_total = 0;
+                    if (handler)
+                    {
+                        asio::post(io_context, [handler = std::move(handler), ec, bytes]() mutable { handler(ec, bytes); });
+                    }
+                }
+
+                void fail_write(const asio::error_code& ec)
+                {
+                    if (write_active)
+                    {
+                        complete_write(ec, 0);
+                    }
+                }
+
+                void finish()
+                {
+                    stream->tunnel_finish();
+                    stream->tunnel_fail_reads();
+                    fail_write(asio::error::operation_aborted);
+                }
+
+                std::shared_ptr<Http2Stream> stream;
+                asio::io_context& io_context;
+                std::atomic<bool> closed{ false };
+                std::string write_data;
+                std::size_t write_offset = 0;
+                std::size_t write_total = 0;
+                std::function<void(const asio::error_code&, std::size_t)> write_handler;
+                bool write_active = false;
+            };
+        } // namespace
+
+        void Http2Stream::handle_upgrade_action(
+            HttpConnection& conn, const std::string& subprotocol, const HttpHeaderList& extra_headers, UpgradeHandler on_upgraded)
+        {
+            if (conn.is_closed() || !conn.is_stream_active(this) || closed.load())
             {
                 return;
             }
-            cancel_handler_timer();
-            suppress_close_notify = true;
-            if (auto proto = protocol.lock())
+            if (!request_data.extended_connect)
             {
-                proto->reset_stream(*this, kHttp2HandlerAbortErrorCode, true);
-                proto->flush_send();
+                cancel_handler_timer();
+                suppress_close_notify = true;
+                if (auto proto = protocol.lock())
+                {
+                    proto->reset_stream(*this, kHttp2HandlerAbortErrorCode, true);
+                    proto->flush_send();
+                }
+                return;
+            }
+            cancel_handler_timer();
+            auto proto = protocol.lock();
+            if (!proto)
+            {
+                suppress_close_notify = true;
+                return;
+            }
+            HttpHeaderList headers = extra_headers;
+            if (!subprotocol.empty())
+            {
+                headers.emplace_back("sec-websocket-protocol", subprotocol);
+            }
+            tunnel.store(true);
+            suppress_close_notify = false;
+            if (!proto->begin_streaming_response(*this, 200, headers))
+            {
+                tunnel.store(false);
+                return;
+            }
+            proto->flush_send();
+            auto self = std::static_pointer_cast<Http2Stream>(shared_from_this());
+            auto transport = std::make_shared<Http2WsTransport>(self);
+            set_close_callback([weak_transport = std::weak_ptr<Http2WsTransport>(transport)]() {
+                if (auto active = weak_transport.lock())
+                {
+                    active->on_stream_closed();
+                }
+            });
+            try
+            {
+                if (on_upgraded)
+                {
+                    on_upgraded(transport, std::string());
+                }
+                else
+                {
+                    transport->close();
+                }
+            }
+            catch (...)
+            {
+                transport->close();
             }
         }
 
@@ -973,6 +1447,7 @@ namespace selenite
                 return;
             }
 
+            extended_connect_enabled = conn->stream && conn->stream->using_tls();
             std::vector<nghttp2_settings_entry> settings;
             auto add_setting = [&settings](nghttp2_settings_id id, std::uint32_t value) {
                 nghttp2_settings_entry entry{};
@@ -991,6 +1466,10 @@ namespace selenite
             }
             add_setting(NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, static_cast<std::uint32_t>(kHttp2LocalStreamWindow));
             add_setting(NGHTTP2_SETTINGS_ENABLE_PUSH, 0);
+            if (extended_connect_enabled)
+            {
+                add_setting(static_cast<nghttp2_settings_id>(0x08), 1);
+            }
             rv = nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, settings.data(), settings.size());
             if (rv != 0)
             {
@@ -1162,6 +1641,35 @@ namespace selenite
                     break;
                 }
             }
+        }
+
+        std::size_t Http2Connection::stream_write_available(const Http2Stream& stream) const
+        {
+            auto conn = connection.lock();
+            if (!conn || conn->is_closed())
+            {
+                return 0;
+            }
+            std::size_t available = std::numeric_limits<std::size_t>::max();
+            if (tunables.stream_buffer_bytes > 0)
+            {
+                std::size_t buffered = stream.buffered_out_bytes.load();
+                std::size_t remaining = buffered < tunables.stream_buffer_bytes ? tunables.stream_buffer_bytes - buffered : 0;
+                available = std::min(available, remaining);
+            }
+            if (tunables.write_high_water > 0)
+            {
+                std::size_t pending = conn->pending_write_bytes.load();
+                std::size_t remaining = pending < tunables.write_high_water ? tunables.write_high_water - pending : 0;
+                available = std::min(available, remaining);
+            }
+            if (connection_buffer_limit > 0)
+            {
+                std::size_t buffered = total_buffered_out_bytes.load();
+                std::size_t remaining = buffered < connection_buffer_limit ? connection_buffer_limit - buffered : 0;
+                available = std::min(available, remaining);
+            }
+            return available;
         }
 
         bool Http2Connection::try_reserve_stream_write(Http2Stream& stream, std::size_t bytes)
@@ -1669,6 +2177,16 @@ namespace selenite
                         send_early_error(*stream, stream->reject_status, stream->reject_body);
                         return 0;
                     }
+                    if (stream->request_data.extended_connect)
+                    {
+                        if ((frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0)
+                        {
+                            send_early_error(*stream, 400, "websocket connect must remain open");
+                            return 0;
+                        }
+                        dispatch_stream(*stream);
+                        return 0;
+                    }
                     if ((frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0)
                     {
                         dispatch_stream(*stream);
@@ -1707,6 +2225,14 @@ namespace selenite
                     if (!stream->early_response_sent)
                     {
                         send_early_error(*stream, stream->reject_status, stream->reject_body);
+                    }
+                    return 0;
+                }
+                if (stream->tunnel.load())
+                {
+                    if ((frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0)
+                    {
+                        stream->tunnel_notify_eof();
                     }
                     return 0;
                 }
@@ -1764,6 +2290,11 @@ namespace selenite
             auto stream = find_stream(stream_id);
             if (!stream || stream->headers_complete == false)
             {
+                return 0;
+            }
+            if (stream->tunnel.load())
+            {
+                stream->tunnel_push_data(data, len);
                 return 0;
             }
             if (stream->reject_set || stream->header_invalid || stream->dispatched)

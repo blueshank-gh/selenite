@@ -589,6 +589,38 @@ selenite_add_e2e_host(selenite_e2e_host_v53 DYN_SOL_USE_LUA53 5.3 53)
 selenite_add_e2e_host(selenite_e2e_host_v54 DYN_SOL_USE_LUA54 5.4 54)
 selenite_add_e2e_host(selenite_e2e_host_v55 DYN_SOL_USE_LUA55 5.5 55)
 
+function(selenite_add_build_group group)
+    add_custom_target(selenite_group_${group})
+    foreach(target IN LISTS ARGN)
+        if(TARGET ${target})
+            add_dependencies(selenite_group_${group} ${target})
+        endif()
+    endforeach()
+endfunction()
+
+selenite_add_build_group(v51 selenite_v51 selenite_e2e_host_v51)
+selenite_add_build_group(v52 selenite_v52 selenite_e2e_host_v52)
+selenite_add_build_group(v53 selenite_v53 selenite_e2e_host_v53)
+selenite_add_build_group(v54 selenite_v54 selenite_e2e_host_v54)
+selenite_add_build_group(v55 selenite_v55 selenite_e2e_host_v55)
+selenite_add_build_group(vjit selenite_vjit selenite_e2e_host)
+selenite_add_build_group(vluau
+    selenite_vluau
+    selenite_e2e_host_luau
+    selenite_dyn_sol_test_luau
+    selenite_runtime_event_test_luau
+    selenite_runtime_io_pool_test_luau
+)
+selenite_add_build_group(common
+    selenite_dyn_sol_test
+    selenite_runtime_event_test
+    selenite_runtime_io_pool_test
+    selenite_http_stream_lifecycle_test
+    selenite_http_stream_compression_test
+    selenite_h2_client_test
+    selenite_alpn_test
+)
+
 if(SELENITE_TEST_LUA)
     add_test(NAME e2e_raw_echo
         COMMAND selenite_e2e_host
@@ -992,12 +1024,22 @@ if(SELENITE_TEST_LUA)
                 --module $<TARGET_FILE:selenite_vjit>
                 --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http2_sharded.lua"
         )
+        add_test(NAME e2e_http2_ws
+            COMMAND selenite_e2e_host
+                --lua "${SELENITE_TEST_LUA}"
+                --module $<TARGET_FILE:selenite_vjit>
+                --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http2_ws.lua"
+        )
         set_tests_properties(e2e_http2 PROPERTIES
             TIMEOUT 60
             ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
         )
         set_tests_properties(e2e_http2_sharded PROPERTIES
             TIMEOUT 120
+            ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
+        )
+        set_tests_properties(e2e_http2_ws PROPERTIES
+            TIMEOUT 60
             ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
         )
     endif()
@@ -1188,12 +1230,17 @@ else()
     if(SELENITE_ENABLE_TLS AND SELENITE_ENABLE_HTTP2)
         add_test(NAME e2e_http2 COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http2.lua")
         add_test(NAME e2e_http2_sharded COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http2_sharded.lua")
+        add_test(NAME e2e_http2_ws COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http2_ws.lua")
         set_tests_properties(e2e_http2 PROPERTIES
             TIMEOUT 60
             ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
         )
         set_tests_properties(e2e_http2_sharded PROPERTIES
             TIMEOUT 120
+            ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
+        )
+        set_tests_properties(e2e_http2_ws PROPERTIES
+            TIMEOUT 60
             ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
         )
     endif()
@@ -1351,6 +1398,16 @@ endif()
                         --module $<TARGET_FILE:selenite_v${_version}>
                         --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http2_sharded.lua"
                 )
+                add_test(NAME e2e_v${_version}_http2_ws
+                    COMMAND selenite_e2e_host_v${_version}
+                        --lua "${_runtime}"
+                        --module $<TARGET_FILE:selenite_v${_version}>
+                        --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http2_ws.lua"
+                )
+                set_tests_properties(e2e_v${_version}_http2_ws PROPERTIES
+                    TIMEOUT 60
+                    ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
+                )
                 set_tests_properties(e2e_v${_version}_http2_sharded PROPERTIES
                     TIMEOUT 120
                     ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
@@ -1433,12 +1490,17 @@ endif()
         if(SELENITE_ENABLE_TLS AND SELENITE_ENABLE_HTTP2)
             selenite_add_luau_e2e(http2 e2e_http2.lua)
             selenite_add_luau_e2e(http2_sharded e2e_http2_sharded.lua)
+            selenite_add_luau_e2e(http2_ws e2e_http2_ws.lua)
             set_tests_properties(e2e_luau_http2 PROPERTIES
                 TIMEOUT 60
                 ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
             )
             set_tests_properties(e2e_luau_http2_sharded PROPERTIES
                 TIMEOUT 120
+                ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
+            )
+            set_tests_properties(e2e_luau_http2_ws PROPERTIES
+                TIMEOUT 60
                 ENVIRONMENT "SELENITE_TEST_TLS_CERT=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem;SELENITE_TEST_TLS_KEY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
             )
         endif()

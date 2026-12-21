@@ -386,6 +386,11 @@ namespace selenite
             }
             push_string(L, data.version);
             lua_setfield(L, -2, "http_version");
+            if (!data.protocol.empty())
+            {
+                push_string(L, data.protocol);
+                lua_setfield(L, -2, "protocol");
+            }
             push_headers(L, data.headers);
             lua_setfield(L, -2, "headers");
 
@@ -441,6 +446,7 @@ namespace selenite
             data.body = request.body;
             data.content_encoding = request.content_encoding;
             data.version = request.http_version;
+            data.protocol = request.protocol;
             data.remote_addr = request.remote_addr;
             data.remote_port = request.remote_port;
             data.secure = request.secure;

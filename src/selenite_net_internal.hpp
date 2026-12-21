@@ -113,6 +113,7 @@ namespace selenite
             int on_error_ref = LUA_NOREF;
             bool compression = false;
             long compression_min_bytes = k_default_compression_min_bytes;
+            std::string subprotocols;
         };
 
         struct WsHandlerRefs
@@ -301,6 +302,7 @@ namespace selenite
             std::size_t max_message = 0;
             bool compression = false;
             long compression_min_bytes = k_default_compression_min_bytes;
+            std::string supported_subprotocols;
             std::shared_ptr<WsChildList> children;
             std::mutex mutex;
             bool done = false;
@@ -397,7 +399,8 @@ namespace selenite
                 if (auto locked = rt.lock())
                 {
                     ws_accept_and_upgrade(
-                        L, locked, exchange, handlers, send_queue_capacity, max_message, compression, compression_min_bytes, std::string(), children);
+                        L, locked, exchange, handlers, send_queue_capacity, max_message, compression, compression_min_bytes, supported_subprotocols,
+                        children);
                 }
             }
 

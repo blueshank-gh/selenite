@@ -862,7 +862,7 @@ namespace selenite
     {
         asio::io_context& io;
         asio::steady_timer heartbeat_timer;
-        std::shared_ptr<SocketStream> stream;
+        std::shared_ptr<WsTransport> stream;
         bool is_client = false;
         std::size_t max_message = 0;
         std::size_t send_queue_capacity = 256;
@@ -900,10 +900,10 @@ namespace selenite
         std::deque<OutgoingFrame> write_queue;
         OutgoingFrame active_frame;
 
-        Impl(std::shared_ptr<SocketStream> socket_stream, bool client, WsConnectionOptions options, WsCallbacks cbs)
-            : io(socket_stream->io())
+        Impl(std::shared_ptr<WsTransport> transport, bool client, WsConnectionOptions options, WsCallbacks cbs)
+            : io(transport->io())
             , heartbeat_timer(io)
-            , stream(std::move(socket_stream))
+            , stream(std::move(transport))
             , is_client(client)
             , max_message(options.max_message)
             , send_queue_capacity(options.send_queue_capacity)
@@ -1805,8 +1805,8 @@ namespace selenite
     {
     }
 
-    WsConnection::WsConnection(std::shared_ptr<SocketStream> stream, bool is_client, WsConnectionOptions options, WsCallbacks callbacks)
-        : impl_(std::make_shared<Impl>(std::move(stream), is_client, std::move(options), std::move(callbacks)))
+    WsConnection::WsConnection(std::shared_ptr<WsTransport> transport, bool is_client, WsConnectionOptions options, WsCallbacks callbacks)
+        : impl_(std::make_shared<Impl>(std::move(transport), is_client, std::move(options), std::move(callbacks)))
     {
     }
 

@@ -361,7 +361,7 @@ namespace selenite
         }
 
         void start_server_ws_connection(
-            const std::shared_ptr<Runtime>& rt, const std::shared_ptr<WsSocketState>& socket, const std::shared_ptr<SocketStream>& stream,
+            const std::shared_ptr<Runtime>& rt, const std::shared_ptr<WsSocketState>& socket, const std::shared_ptr<WsTransport>& stream,
             const std::string& protocol, std::string initial_data)
         {
             WsCallbacks callbacks = make_ws_callbacks(socket);
@@ -457,19 +457,39 @@ namespace selenite
             return true;
         }
 
+        bool validate_ws_extended_connect_request(const HttpRequest& request, int& reject_status, std::string& reject_body)
+        {
+            if (request.method != "CONNECT" || request.protocol != "websocket" || request.http_version != "2")
+            {
+                reject_status = 400;
+                reject_body = "invalid websocket extended connect";
+                return false;
+            }
+            if (!request.secure)
+            {
+                reject_status = 400;
+                reject_body = "websocket extended connect requires tls";
+                return false;
+            }
+            return true;
+        }
+
         bool upgrade_exchange_to_ws(
             lua_State* L, const std::shared_ptr<Runtime>& rt, const std::shared_ptr<HttpExchange>& exchange,
             const std::shared_ptr<WsSocketState>& socket, const std::string& protocol, const std::string& extension_response)
         {
-            std::string accept = ws_accept_key(trim_ows(exchange->request().header("sec-websocket-key")));
             HttpHeaderList headers;
-            headers.emplace_back("Sec-WebSocket-Accept", accept);
+            if (!exchange->request().extended_connect)
+            {
+                std::string accept = ws_accept_key(trim_ows(exchange->request().header("sec-websocket-key")));
+                headers.emplace_back("Sec-WebSocket-Accept", accept);
+            }
             if (!extension_response.empty())
             {
                 headers.emplace_back("Sec-WebSocket-Extensions", extension_response);
             }
             bool started = exchange->upgrade_websocket(
-                protocol, headers, [rt, socket, protocol](std::shared_ptr<SocketStream> stream, std::string initial_data) {
+                protocol, headers, [rt, socket, protocol](std::shared_ptr<WsTransport> stream, std::string initial_data) {
                     start_server_ws_connection(rt, socket, stream, protocol, std::move(initial_data));
                 });
             if (!started)
@@ -489,7 +509,9 @@ namespace selenite
         {
             int reject_status = 400;
             std::string reject_body;
-            if (!validate_ws_upgrade_request(exchange->request(), reject_status, reject_body))
+            bool valid = exchange->request().extended_connect ? validate_ws_extended_connect_request(exchange->request(), reject_status, reject_body)
+                                                              : validate_ws_upgrade_request(exchange->request(), reject_status, reject_body);
+            if (!valid)
             {
                 exchange->send(reject_status, {}, reject_body);
                 return true;

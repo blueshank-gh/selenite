@@ -45,6 +45,7 @@ namespace selenite
         std::string body;
         std::string content_encoding;
         std::string version;
+        std::string protocol;
         std::string remote_addr;
         int remote_port = 0;
         bool secure = false;

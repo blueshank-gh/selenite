@@ -908,6 +908,49 @@ namespace
         return out;
     }
 
+    void append_u32_be(std::string& out, std::uint32_t value)
+    {
+        out.push_back(static_cast<char>((value >> 24) & 0xff));
+        out.push_back(static_cast<char>((value >> 16) & 0xff));
+        out.push_back(static_cast<char>((value >> 8) & 0xff));
+        out.push_back(static_cast<char>(value & 0xff));
+    }
+
+    void start_raw_tunnel_echo(std::shared_ptr<selenite::WsTransport> transport)
+    {
+        struct EchoState : std::enable_shared_from_this<EchoState>
+        {
+            std::shared_ptr<selenite::WsTransport> transport;
+            std::array<char, 16384> buffer{};
+
+            void start()
+            {
+                auto self = shared_from_this();
+                transport->async_read_some(asio::buffer(buffer), [self](const asio::error_code& ec, std::size_t bytes) {
+                    if (!ec && bytes > 0)
+                    {
+                        self->write(bytes);
+                    }
+                });
+            }
+
+            void write(std::size_t bytes)
+            {
+                auto self = shared_from_this();
+                transport->async_write(asio::buffer(buffer.data(), bytes), [self](const asio::error_code& ec, std::size_t) {
+                    if (!ec)
+                    {
+                        self->start();
+                    }
+                });
+            }
+        };
+
+        auto state = std::make_shared<EchoState>();
+        state->transport = std::move(transport);
+        state->start();
+    }
+
     void hpack_length(std::string& out, std::size_t value, int prefix_bits, std::uint8_t prefix_byte)
     {
         std::size_t max_prefix = (static_cast<std::size_t>(1) << prefix_bits) - 1;
@@ -1615,6 +1658,172 @@ int main(int argc, char** argv)
             check(state->ws_upgrade_failed, "upgrade_websocket rejected on h2");
         }
         check(ws_response.status == 200 && ws_response.body == "not-upgraded", "ws upgrade handler fallback");
+
+        {
+            TestServer ws_server;
+            selenite::HttpServerOptions ws_options;
+            ws_options.stream_buffer_bytes = 4096;
+            auto ws_handler = [](std::shared_ptr<selenite::HttpExchange> exchange) {
+                const auto& request = exchange->request();
+                if (request.path == "/h2-ws" && request.extended_connect)
+                {
+                    selenite::HttpHeaderList headers;
+                    headers.emplace_back("x-h2-ws", "yes");
+                    bool ok = exchange->upgrade_websocket("chat", headers, [](std::shared_ptr<selenite::WsTransport> transport, std::string) {
+                        start_raw_tunnel_echo(std::move(transport));
+                    });
+                    if (!ok)
+                    {
+                        exchange->send(400, {}, "upgrade failed");
+                    }
+                    return;
+                }
+                exchange->send(request.extended_connect ? 404 : 400, {}, "unexpected");
+            };
+            check(ws_server.start(cert_file, key_file, ws_options, ws_handler), "extended ws server start");
+            RawTlsClient ws_raw;
+            check(ws_raw.connect(ws_server.port()), "extended ws raw tls connect");
+            std::string preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            std::string client_settings;
+            client_settings.push_back(0);
+            client_settings.push_back(4);
+            append_u32_be(client_settings, 1024 * 1024);
+            preface += make_frame(NGHTTP2_SETTINGS, 0, 0, client_settings);
+            check(ws_raw.send(preface), "extended ws raw preface");
+            bool enable_connect = false;
+            for (;;)
+            {
+                RawFrame frame;
+                check(ws_raw.read_frame(frame, 3000), "extended ws server settings");
+                if (frame.type == NGHTTP2_SETTINGS && (frame.flags & NGHTTP2_FLAG_ACK) == 0)
+                {
+                    for (std::size_t i = 0; i + 6 <= frame.payload.size(); i += 6)
+                    {
+                        const auto* b = reinterpret_cast<const std::uint8_t*>(frame.payload.data() + i);
+                        std::uint16_t id = static_cast<std::uint16_t>((static_cast<std::uint16_t>(b[0]) << 8) | b[1]);
+                        std::uint32_t value = (static_cast<std::uint32_t>(b[2]) << 24) | (static_cast<std::uint32_t>(b[3]) << 16)
+                            | (static_cast<std::uint32_t>(b[4]) << 8) | static_cast<std::uint32_t>(b[5]);
+                        if (id == 8 && value == 1)
+                        {
+                            enable_connect = true;
+                        }
+                    }
+                    check(ws_raw.send(make_frame(NGHTTP2_SETTINGS, NGHTTP2_FLAG_ACK, 0, "")), "extended ws settings ack");
+                    break;
+                }
+            }
+            check(enable_connect, "server advertises SETTINGS_ENABLE_CONNECT_PROTOCOL");
+            HeaderList ws_request;
+            ws_request.emplace_back(":method", "CONNECT");
+            ws_request.emplace_back(":protocol", "websocket");
+            ws_request.emplace_back(":scheme", "https");
+            ws_request.emplace_back(":path", "/h2-ws");
+            ws_request.emplace_back(":authority", "127.0.0.1:" + std::to_string(ws_server.port()));
+            ws_request.emplace_back("sec-websocket-protocol", "chat");
+            std::string window_increment;
+            append_u32_be(window_increment, 1024 * 1024);
+            std::string request_bytes = make_frame(NGHTTP2_WINDOW_UPDATE, 0, 0, window_increment);
+            request_bytes += make_frame(NGHTTP2_HEADERS, NGHTTP2_FLAG_END_HEADERS, 1, encode_headers(ws_request));
+            check(ws_raw.send(request_bytes), "extended ws request send");
+            HeaderList response_headers;
+            bool got_response = false;
+            for (;;)
+            {
+                RawFrame frame;
+                check(ws_raw.read_frame(frame, 3000), "extended ws response read");
+                if (frame.type == NGHTTP2_HEADERS && frame.stream_id == 1)
+                {
+                    std::string block;
+                    check(read_header_block(ws_raw, frame, block, 3000), "extended ws response header block");
+                    response_headers = decode_headers(block);
+                    check((frame.flags & NGHTTP2_FLAG_END_STREAM) == 0, "extended ws response keeps stream open");
+                    got_response = true;
+                    break;
+                }
+                if (frame.type == NGHTTP2_RST_STREAM || frame.type == NGHTTP2_GOAWAY)
+                {
+                    break;
+                }
+            }
+            check(got_response, "extended ws response headers received");
+            int ws_status = 0;
+            bool has_ws_header = false;
+            bool has_ws_protocol = false;
+            bool has_ws_accept = false;
+            for (const auto& header : response_headers)
+            {
+                if (header.first == ":status")
+                {
+                    ws_status = std::atoi(header.second.c_str());
+                }
+                else if (header.first == "x-h2-ws" && header.second == "yes")
+                {
+                    has_ws_header = true;
+                }
+                else if (header.first == "sec-websocket-protocol" && header.second == "chat")
+                {
+                    has_ws_protocol = true;
+                }
+                else if (header.first == "sec-websocket-accept")
+                {
+                    has_ws_accept = true;
+                }
+            }
+            check(ws_status == 200, "extended ws status 200");
+            check(has_ws_header, "extended ws extra header");
+            check(has_ws_protocol, "extended ws subprotocol accepted");
+            check(!has_ws_accept, "extended ws omits accept header");
+            check(ws_raw.send(make_frame(NGHTTP2_WINDOW_UPDATE, 0, 1, window_increment)), "extended ws stream window");
+            std::string message = "hello-h2-ws";
+            check(ws_raw.send(make_frame(NGHTTP2_DATA, 0, 1, message)), "extended ws data send");
+            std::string incoming;
+            for (;;)
+            {
+                RawFrame frame;
+                check(ws_raw.read_frame(frame, 3000), "extended ws echo read");
+                if (frame.type == NGHTTP2_DATA && frame.stream_id == 1)
+                {
+                    incoming += frame.payload;
+                    if (incoming.size() >= message.size())
+                    {
+                        break;
+                    }
+                }
+                if (frame.type == NGHTTP2_RST_STREAM || frame.type == NGHTTP2_GOAWAY)
+                {
+                    break;
+                }
+            }
+            check(incoming == message, "extended ws data echo");
+            std::string large(65500, 'z');
+            for (std::size_t offset = 0; offset < large.size(); offset += 16384)
+            {
+                std::size_t chunk = std::min<std::size_t>(16384, large.size() - offset);
+                check(ws_raw.send(make_frame(NGHTTP2_DATA, 0, 1, large.substr(offset, chunk))), "extended ws large send");
+            }
+            incoming.clear();
+            for (;;)
+            {
+                RawFrame frame;
+                check(ws_raw.read_frame(frame, 5000), "extended ws large echo read");
+                if (frame.type == NGHTTP2_DATA && frame.stream_id == 1)
+                {
+                    incoming += frame.payload;
+                    if (incoming.size() >= large.size())
+                    {
+                        break;
+                    }
+                }
+                if (frame.type == NGHTTP2_RST_STREAM || frame.type == NGHTTP2_GOAWAY)
+                {
+                    break;
+                }
+            }
+            check(incoming == large, "extended ws large tunnel echo");
+            ws_raw.close();
+            ws_server.stop();
+        }
+        print_stage("http2 extended websocket");
         print_stage("streaming and no-body rules");
 
         std::int32_t wait_id = client.request("GET", "/wait", {}, "");

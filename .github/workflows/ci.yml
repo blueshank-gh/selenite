@@ -30,6 +30,9 @@ on:
 permissions:
   contents: read
 
+env:
+  VCPKG_CACHE_VERSION: "1"
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -235,31 +238,57 @@ jobs:
     timeout-minutes: 2
     outputs:
       variants: ${{ steps.select.outputs.variants }}
+      windows_matrix: ${{ steps.select.outputs.windows_matrix }}
+      linux_matrix: ${{ steps.select.outputs.linux_matrix }}
     steps:
       - name: Select variants
         id: select
         shell: bash
+        env:
+          INPUT_VARIANTS: ${{ inputs.variants }}
         run: |
-          if [ "${{ inputs.variants }}" = "all" ]; then
-            echo 'variants=["baseline","no-tls","no-sodium","no-rtc","minimal"]' >> "$GITHUB_OUTPUT"
-          else
-            echo 'variants=["baseline"]' >> "$GITHUB_OUTPUT"
-          fi
+          python3 - <<'PY'
+          import json
+          import os
+
+          variants = ["baseline", "no-tls", "no-sodium", "no-rtc", "minimal"] if os.environ.get("INPUT_VARIANTS") == "all" else ["baseline"]
+          groups = ["v51", "v52", "v53", "v54", "v55", "vjit", "vluau", "common"]
+
+          def build_matrix(archs, include_non_baseline_arm=True):
+              entries = []
+              for arch in archs:
+                  for variant in variants:
+                      if arch == "arm64" and variant != "baseline" and not include_non_baseline_arm:
+                          continue
+                      if variant == "baseline":
+                          for group in groups:
+                              entries.append({"arch": arch, "variant": variant, "group": group})
+                      else:
+                          entries.append({"arch": arch, "variant": variant, "group": "all"})
+              return entries
+
+          windows = build_matrix(["x64", "x86"])
+          linux = build_matrix(["x64", "x86", "arm64"], include_non_baseline_arm=False)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("variants=" + json.dumps(variants, separators=(",", ":")) + "\n")
+              output.write("windows_matrix=" + json.dumps(windows, separators=(",", ":")) + "\n")
+              output.write("linux_matrix=" + json.dumps(linux, separators=(",", ":")) + "\n")
+          PY
 
   build-windows:
-    name: windows-${{ matrix.arch }}-${{ matrix.variant }}
+    name: windows-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}
     needs: [changes, format, plan]
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
+      VCPKG_CACHE_VERSION: "1"
       SCCACHE_DIR: ${{ github.workspace }}/.sccache
       SCCACHE_CACHE_SIZE: 1G
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, x86]
-        variant: ${{ fromJSON(needs.plan.outputs.variants) }}
+        include: ${{ fromJSON(needs.plan.outputs.windows_matrix) }}
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -282,7 +311,7 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ env.VCPKG_CACHE_VERSION }}
           restore-keys: |
             vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
             vcpkg-${{ runner.os }}-${{ matrix.arch }}-
@@ -310,11 +339,11 @@ jobs:
           "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Save vcpkg cache
-        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        if: (matrix.group == 'common' || matrix.group == 'all') && steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ env.VCPKG_CACHE_VERSION }}
 
       - name: Install sccache
         shell: pwsh
@@ -330,8 +359,9 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
+          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
           restore-keys: |
+            sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-
             sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
             sccache-${{ runner.os }}-${{ matrix.arch }}-
 
@@ -363,14 +393,14 @@ jobs:
 
       - name: Restore test runtimes cache
         id: runtimes-cache
-        if: matrix.variant == 'baseline'
+        if: matrix.variant == 'baseline' && matrix.group == 'common'
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: test-runtimes
           key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.ps1') }}
 
       - name: Build test runtimes
-        if: matrix.variant == 'baseline' && steps.runtimes-cache.outputs.cache-hit != 'true'
+        if: matrix.variant == 'baseline' && matrix.group == 'common' && steps.runtimes-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File tests/build_runtimes.ps1 -Arch "${{ matrix.arch }}"
@@ -379,7 +409,7 @@ jobs:
           }
 
       - name: Save test runtimes cache
-        if: matrix.variant == 'baseline' && steps.runtimes-cache.outputs.cache-hit != 'true'
+        if: matrix.variant == 'baseline' && matrix.group == 'common' && steps.runtimes-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: test-runtimes
@@ -387,9 +417,15 @@ jobs:
 
       - name: Configure
         shell: cmd
-        run: call "${{ steps.msvc.outputs.wrapper }}" cmake -S . -B build/windows-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DSELENITE_ENABLE_TLS=%SELENITE_TLS% -DSELENITE_ENABLE_SODIUM=%SELENITE_SODIUM% -DSELENITE_ENABLE_RTC=%SELENITE_RTC% -DSELENITE_STATIC_DEPS=ON -DSELENITE_REQUIRE_TLS=%SELENITE_TLS% -DSELENITE_REQUIRE_SODIUM=%SELENITE_SODIUM% -DSELENITE_REQUIRE_RTC=%SELENITE_RTC% -DSELENITE_REQUIRE_BROTLI=ON -DSELENITE_REQUIRE_ZSTD=ON
+        run: call "${{ steps.msvc.outputs.wrapper }}" cmake -S . -B build/windows-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DSELENITE_BUILD_BENCHMARKS=OFF -DSELENITE_ENABLE_TLS=%SELENITE_TLS% -DSELENITE_ENABLE_SODIUM=%SELENITE_SODIUM% -DSELENITE_ENABLE_RTC=%SELENITE_RTC% -DSELENITE_STATIC_DEPS=ON -DSELENITE_REQUIRE_TLS=%SELENITE_TLS% -DSELENITE_REQUIRE_SODIUM=%SELENITE_SODIUM% -DSELENITE_REQUIRE_RTC=%SELENITE_RTC% -DSELENITE_REQUIRE_BROTLI=ON -DSELENITE_REQUIRE_ZSTD=ON
 
-      - name: Build
+      - name: Build group
+        if: matrix.group != 'all'
+        shell: cmd
+        run: call "${{ steps.msvc.outputs.wrapper }}" cmake --build build/windows-${{ matrix.arch }} --parallel --target selenite_group_${{ matrix.group }}
+
+      - name: Build all
+        if: matrix.group == 'all'
         shell: cmd
         run: call "${{ steps.msvc.outputs.wrapper }}" cmake --build build/windows-${{ matrix.arch }} --parallel
 
@@ -403,11 +439,11 @@ jobs:
           }
 
       - name: Save compiler cache
-        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        if: always() && steps.compiler-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.sccache
-          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
+          key: sccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
 
       - name: Test
         if: matrix.variant != 'baseline'
@@ -422,44 +458,74 @@ jobs:
         shell: pwsh
         run: |
           $bits = if ("${{ matrix.arch }}" -eq "x64") { "win64" } else { "win86" }
-          $expected = @("v51", "v52", "v53", "v54", "v55", "vjit", "vluau") |
-            ForEach-Object { "selenite_$($_)_$bits.dll" }
+          $group = "${{ matrix.group }}"
           $bin = "build/windows-${{ matrix.arch }}/bin/Release"
           if (-not (Test-Path -LiteralPath $bin)) {
             throw "$bin was not produced"
           }
-          $found = Get-ChildItem -LiteralPath $bin -Recurse -File
-          $missing = @()
-          foreach ($name in $expected) {
-            if (-not ($found | Where-Object { $_.Name -eq $name })) {
-              $missing += $name
+          $found = Get-ChildItem -LiteralPath $bin -Recurse -File | ForEach-Object { $_.Name }
+          if ($group -eq "all") {
+            $expected = @("v51", "v52", "v53", "v54", "v55", "vjit", "vluau") |
+              ForEach-Object { "selenite_$($_)_$bits.dll" }
+          } elseif ($group -eq "common") {
+            $expected = @(
+              "selenite_dyn_sol_test.exe",
+              "selenite_runtime_event_test.exe",
+              "selenite_runtime_io_pool_test.exe",
+              "selenite_http_stream_lifecycle_test.exe"
+            )
+          } else {
+            $hostName = if ($group -eq "vjit") {
+              "selenite_e2e_host.exe"
+            } elseif ($group -eq "vluau") {
+              "selenite_e2e_host_luau.exe"
+            } else {
+              "selenite_e2e_host_${group}.exe"
             }
+            $expected = @("selenite_${group}_${bits}.dll", $hostName)
           }
+          $missing = @($expected | Where-Object { $found -notcontains $_ })
           if ($missing.Count -gt 0) {
             throw "missing build outputs: $($missing -join ', ')"
           }
 
-      - name: Upload baseline binary
-        if: matrix.variant == 'baseline'
+      - name: Prepare artifact anchor
+        if: matrix.variant == 'baseline' && matrix.group != 'common'
+        shell: pwsh
+        run: Set-Content -LiteralPath "ci-artifact-${{ matrix.arch }}-${{ matrix.group }}.txt" -Value "${{ matrix.group }}"
+
+      - name: Upload baseline module
+        if: matrix.variant == 'baseline' && matrix.group != 'common'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: windows-${{ matrix.arch }}-release
+          name: windows-${{ matrix.arch }}-baseline-module-${{ matrix.group }}
+          path: |
+            build/windows-${{ matrix.arch }}/bin/Release
+            ci-artifact-${{ matrix.arch }}-${{ matrix.group }}.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload baseline common
+        if: matrix.variant == 'baseline' && matrix.group == 'common'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-${{ matrix.arch }}-baseline-common
           path: |
             build/windows-${{ matrix.arch }}/bin/Release
             build/windows-${{ matrix.arch }}/CTestTestfile.cmake
             build/windows-${{ matrix.arch }}/tests/CTestTestfile.cmake
-            build/windows-${{ matrix.arch }}/tools/bench/CTestTestfile.cmake
             test-runtimes
           if-no-files-found: error
           retention-days: 14
 
   build-linux:
-    name: linux-${{ matrix.arch }}-${{ matrix.variant }}
+    name: linux-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}
     needs: [changes, format, plan]
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     env:
+      VCPKG_CACHE_VERSION: "1"
       LUAJIT_COMMIT: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 500M
@@ -468,17 +534,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, x86, arm64]
-        variant: ${{ fromJSON(needs.plan.outputs.variants) }}
-        exclude:
-          - arch: arm64
-            variant: no-tls
-          - arch: arm64
-            variant: no-sodium
-          - arch: arm64
-            variant: no-rtc
-          - arch: arm64
-            variant: minimal
+        include: ${{ fromJSON(needs.plan.outputs.linux_matrix) }}
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -505,7 +561,7 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ env.VCPKG_CACHE_VERSION }}
           restore-keys: |
             vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
             vcpkg-${{ runner.os }}-${{ matrix.arch }}-
@@ -566,19 +622,20 @@ jobs:
           fi
 
       - name: Save vcpkg cache
-        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        if: (matrix.group == 'common' || matrix.group == 'all') && steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: vcpkg-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ env.VCPKG_CACHE_VERSION }}
 
       - name: Restore compiler cache
         id: compiler-cache
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
           restore-keys: |
+            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-
             ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-
             ccache-${{ runner.os }}-${{ matrix.arch }}-
 
@@ -594,19 +651,19 @@ jobs:
 
       - name: Restore test runtimes cache
         id: runtimes-cache
-        if: matrix.variant == 'baseline'
+        if: matrix.variant == 'baseline' && matrix.group == 'common'
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: test-runtimes
           key: runtimes-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tests/build_runtimes.sh') }}
 
       - name: Build test runtimes
-        if: matrix.variant == 'baseline' && steps.runtimes-cache.outputs.cache-hit != 'true'
+        if: matrix.variant == 'baseline' && matrix.group == 'common' && steps.runtimes-cache.outputs.cache-hit != 'true'
         run: |
           bash tests/build_runtimes.sh --arch "${{ matrix.arch }}"
 
       - name: Save test runtimes cache
-        if: matrix.variant == 'baseline' && steps.runtimes-cache.outputs.cache-hit != 'true'
+        if: matrix.variant == 'baseline' && matrix.group == 'common' && steps.runtimes-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: test-runtimes
@@ -629,7 +686,13 @@ jobs:
           fi
           cmake --preset "linux-${{ matrix.arch }}" "${flags[@]}"
 
-      - name: Build
+      - name: Build group
+        if: matrix.group != 'all'
+        run: |
+          cmake --build --preset "linux-${{ matrix.arch }}-release" --parallel --target selenite_group_${{ matrix.group }}
+
+      - name: Build all
+        if: matrix.group == 'all'
         run: |
           cmake --build --preset "linux-${{ matrix.arch }}-release" --parallel
 
@@ -638,9 +701,10 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.variant }}-${{ matrix.group }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json') }}
 
       - name: Verify static dependencies
+        if: matrix.group != 'common'
         shell: bash
         run: |
           case "${{ matrix.arch }}" in
@@ -648,7 +712,11 @@ jobs:
             arm64) bits=linuxarm64 ;;
             *) bits=linux64 ;;
           esac
-          module="build/linux-${{ matrix.arch }}/bin/Release/selenite_vjit_${bits}.so"
+          target="${{ matrix.group }}"
+          if [ "$target" = "all" ]; then
+            target=vjit
+          fi
+          module="build/linux-${{ matrix.arch }}/bin/Release/selenite_${target}_${bits}.so"
           if readelf -d "$module" | grep -E 'NEEDED.*(libcurl|libnghttp2|libsodium|libssl|libcrypto|libdatachannel|libjuice|libusrsctp|libbrotli|libzstd|libstdc\+\+|libgcc_s)'; then
             echo "unexpected shared dependency in $module" >&2
             exit 1
@@ -667,23 +735,52 @@ jobs:
             arm64) bits=linuxarm64 ;;
             *) bits=linux64 ;;
           esac
-          missing=0
-          for target in v51 v52 v53 v54 v55 vjit vluau; do
-            name="selenite_${target}_${bits}.so"
-            if ! find "build/linux-${{ matrix.arch }}/bin/Release" -type f -name "$name" -print -quit | grep -q .; then
-              echo "missing build output: $name" >&2
-              missing=1
+          group="${{ matrix.group }}"
+          if [ "$group" = "common" ]; then
+            test -x "build/linux-${{ matrix.arch }}/bin/Release/selenite_http_stream_lifecycle_test"
+            exit 0
+          fi
+          if [ "$group" = "all" ]; then
+            missing=0
+            for target in v51 v52 v53 v54 v55 vjit vluau; do
+              name="selenite_${target}_${bits}.so"
+              if ! find "build/linux-${{ matrix.arch }}/bin/Release" -type f -name "$name" -print -quit | grep -q .; then
+                echo "missing build output: $name" >&2
+                missing=1
+              fi
+            done
+            if [ "$missing" -ne 0 ]; then
+              exit 1
             fi
-          done
-          if [ "$missing" -ne 0 ]; then
+            exit 0
+          fi
+          name="selenite_${group}_${bits}.so"
+          if ! find "build/linux-${{ matrix.arch }}/bin/Release" -type f -name "$name" -print -quit | grep -q .; then
+            echo "missing build output: $name" >&2
             exit 1
           fi
 
-      - name: Upload baseline binary
-        if: matrix.variant == 'baseline'
+      - name: Prepare artifact anchor
+        if: matrix.variant == 'baseline' && matrix.group != 'common'
+        shell: bash
+        run: printf '%s\n' "${{ matrix.group }}" > "ci-artifact-${{ matrix.arch }}-${{ matrix.group }}.txt"
+
+      - name: Upload baseline module
+        if: matrix.variant == 'baseline' && matrix.group != 'common'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: linux-${{ matrix.arch }}-release
+          name: linux-${{ matrix.arch }}-baseline-module-${{ matrix.group }}
+          path: |
+            build/linux-${{ matrix.arch }}/bin/Release
+            ci-artifact-${{ matrix.arch }}-${{ matrix.group }}.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload baseline common
+        if: matrix.variant == 'baseline' && matrix.group == 'common'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-${{ matrix.arch }}-baseline-common
           path: |
             build/linux-${{ matrix.arch }}/bin/Release
             build/linux-${{ matrix.arch }}/CTestTestfile.cmake
@@ -694,17 +791,22 @@ jobs:
           retention-days: 14
 
   linux-arm:
-    name: linux-arm
+    name: linux-arm-${{ matrix.group }}
     needs: [changes, format]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     env:
+      VCPKG_CACHE_VERSION: "1"
       LUAJIT_COMMIT: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 500M
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: "true"
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [v51, v52, v53, v54, v55, vjit, vluau, common]
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -717,7 +819,7 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.vcpkg-cache
-          key: vcpkg-${{ runner.os }}-arm-baseline-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: vcpkg-${{ runner.os }}-arm-baseline-${{ env.VCPKG_CACHE_VERSION }}
           restore-keys: |
             vcpkg-${{ runner.os }}-arm-baseline-
             vcpkg-${{ runner.os }}-arm-
@@ -727,8 +829,9 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-arm-baseline-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', 'cmake/toolchains/linux-arm.cmake') }}
+          key: ccache-${{ runner.os }}-arm-baseline-${{ matrix.group }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', 'cmake/toolchains/linux-arm.cmake') }}
           restore-keys: |
+            ccache-${{ runner.os }}-arm-baseline-${{ matrix.group }}-
             ccache-${{ runner.os }}-arm-baseline-
             ccache-${{ runner.os }}-arm-
 
@@ -767,11 +870,11 @@ jobs:
           echo "SELENITE_RTC_ROOT=$prefix" >> "$GITHUB_ENV"
 
       - name: Save vcpkg cache
-        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        if: matrix.group == 'common' && steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.vcpkg-cache
-          key: vcpkg-${{ runner.os }}-arm-baseline-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: vcpkg-${{ runner.os }}-arm-baseline-${{ env.VCPKG_CACHE_VERSION }}
 
       - name: Build test runtimes
         if: steps.runtimes-cache.outputs.cache-hit != 'true'
@@ -784,7 +887,7 @@ jobs:
           bash tests/build_runtimes.sh --arch arm
 
       - name: Save test runtimes cache
-        if: steps.runtimes-cache.outputs.cache-hit != 'true'
+        if: matrix.group == 'common' && steps.runtimes-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: test-runtimes
@@ -817,21 +920,22 @@ jobs:
           )
           cmake --preset linux-arm "${flags[@]}"
 
-      - name: Build
+      - name: Build group
         run: |
-          cmake --build --preset linux-arm-release --parallel
+          cmake --build --preset linux-arm-release --parallel --target selenite_group_${{ matrix.group }}
 
       - name: Save compiler cache
         if: steps.compiler-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-arm-baseline-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', 'cmake/toolchains/linux-arm.cmake') }}
+          key: ccache-${{ runner.os }}-arm-baseline-${{ matrix.group }}-${{ hashFiles('src/**', 'include/**', 'tests/**', 'tools/bench/**', 'third_party/dyn_sol/**', 'CMakeLists.txt', 'CMakePresets.json', 'cmake/toolchains/linux-arm.cmake') }}
 
       - name: Verify static dependencies
+        if: matrix.group != 'common'
         shell: bash
         run: |
-          module="build/linux-arm/bin/Release/selenite_vjit_linuxarm.so"
+          module="build/linux-arm/bin/Release/selenite_${{ matrix.group }}_linuxarm.so"
           if readelf -d "$module" | grep -E 'NEEDED.*(libcurl|libnghttp2|libsodium|libssl|libcrypto|libdatachannel|libjuice|libusrsctp|libbrotli|libzstd|libstdc\+\+|libgcc_s)'; then
             echo "unexpected shared dependency in $module" >&2
             exit 1
@@ -840,32 +944,48 @@ jobs:
       - name: Verify outputs
         shell: bash
         run: |
-          missing=0
-          for target in v51 v52 v53 v54 v55 vjit vluau; do
-            name="selenite_${target}_linuxarm.so"
-            if ! find "build/linux-arm/bin/Release" -type f -name "$name" -print -quit | grep -q .; then
-              echo "missing build output: $name" >&2
-              missing=1
-            fi
-          done
-          if [ "$missing" -ne 0 ]; then
+          if [ "${{ matrix.group }}" = "common" ]; then
+            test -x "build/linux-arm/bin/Release/selenite_http_stream_lifecycle_test"
+            exit 0
+          fi
+          name="selenite_${{ matrix.group }}_linuxarm.so"
+          if ! find "build/linux-arm/bin/Release" -type f -name "$name" -print -quit | grep -q .; then
+            echo "missing build output: $name" >&2
             exit 1
           fi
 
       - name: Test
+        shell: bash
         run: |
-          ctest --test-dir build/linux-arm --output-on-failure --parallel 1
+          group="${{ matrix.group }}"
+          if [ "$group" = "common" ]; then
+            ctest --test-dir build/linux-arm --output-on-failure --parallel 1 \
+              -R '^(runtime_io_pool|runtime_event_layer|http_stream_lifecycle|http_stream_compression|h2_client_behaviors|alpn_negotiation|dyn_sol_symbol_resolution)$'
+          elif [ "$group" = "vjit" ]; then
+            ctest --test-dir build/linux-arm --output-on-failure --parallel 1 \
+              -E '^(e2e_v5[1-5]_|e2e_luau_|artifact_selenite_v5[1-5]$|artifact_selenite_vluau$|dyn_sol_symbol_resolution$|runtime_event_layer$|runtime_io_pool$|http_stream_lifecycle$|http_stream_compression$|h2_client_behaviors$|alpn_negotiation$|dyn_sol_symbol_resolution_luau$|runtime_event_layer_luau$|runtime_io_pool_luau$)'
+          elif [ "$group" = "vluau" ]; then
+            ctest --test-dir build/linux-arm --output-on-failure --parallel 1 \
+              -R '^(e2e_luau_|dyn_sol_symbol_resolution_luau$|runtime_event_layer_luau$|runtime_io_pool_luau$|artifact_selenite_vluau$)'
+          else
+            version="${group#v}"
+            ctest --test-dir build/linux-arm --output-on-failure --parallel 1 \
+              -R "^(e2e_v${version}_|artifact_selenite_v${version}$)"
+          fi
 
-      - name: Upload baseline binary
+      - name: Prepare artifact anchor
+        if: matrix.group != 'common'
+        shell: bash
+        run: printf '%s\n' "${{ matrix.group }}" > "ci-artifact-arm-${{ matrix.group }}.txt"
+
+      - name: Upload baseline module
+        if: matrix.group != 'common'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: linux-arm-release
+          name: linux-arm-baseline-module-${{ matrix.group }}
           path: |
             build/linux-arm/bin/Release
-            build/linux-arm/CTestTestfile.cmake
-            build/linux-arm/tests/CTestTestfile.cmake
-            build/linux-arm/tools/bench/CTestTestfile.cmake
-            test-runtimes
+            ci-artifact-arm-${{ matrix.group }}.txt
           if-no-files-found: error
           retention-days: 14
 
@@ -889,7 +1009,8 @@ jobs:
       - name: Download baseline artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: windows-${{ matrix.arch }}-release
+          pattern: windows-${{ matrix.arch }}-baseline-*
+          merge-multiple: true
           path: ${{ github.workspace }}
 
       - name: Test
@@ -930,7 +1051,8 @@ jobs:
       - name: Download baseline artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: linux-${{ matrix.arch }}-release
+          pattern: linux-${{ matrix.arch }}-baseline-*
+          merge-multiple: true
           path: ${{ github.workspace }}
 
       - name: Install 32-bit runtime
@@ -1211,37 +1333,43 @@ jobs:
       - name: Download Windows x64 binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: windows-x64-release
+          pattern: windows-x64-baseline-module-*
+          merge-multiple: true
           path: artifacts/windows/x64
 
       - name: Download Windows x86 binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: windows-x86-release
+          pattern: windows-x86-baseline-module-*
+          merge-multiple: true
           path: artifacts/windows/x86
 
       - name: Download Linux binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: linux-x64-release
+          pattern: linux-x64-baseline-module-*
+          merge-multiple: true
           path: artifacts/linux/x64
 
       - name: Download Linux x86 binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: linux-x86-release
+          pattern: linux-x86-baseline-module-*
+          merge-multiple: true
           path: artifacts/linux/x86
 
       - name: Download Linux arm64 binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: linux-arm64-release
+          pattern: linux-arm64-baseline-module-*
+          merge-multiple: true
           path: artifacts/linux/arm64
 
       - name: Download Linux arm binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: linux-arm-release
+          pattern: linux-arm-baseline-module-*
+          merge-multiple: true
           path: artifacts/linux/arm
 
       - name: Stage package

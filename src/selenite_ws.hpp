@@ -70,7 +70,7 @@ namespace selenite
     public:
         WsConnection(
             std::shared_ptr<SocketStream> stream, bool is_client, std::size_t max_message, std::size_t send_queue_capacity, WsCallbacks callbacks);
-        WsConnection(std::shared_ptr<SocketStream> stream, bool is_client, WsConnectionOptions options, WsCallbacks callbacks);
+        WsConnection(std::shared_ptr<WsTransport> transport, bool is_client, WsConnectionOptions options, WsCallbacks callbacks);
         ~WsConnection();
 
         WsConnection(const WsConnection&) = delete;

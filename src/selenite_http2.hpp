@@ -92,6 +92,17 @@ namespace selenite
             std::size_t out_offset = 0;
             std::atomic<std::size_t> buffered_out_bytes{ 0 };
 
+            std::atomic<bool> tunnel{ false };
+            std::atomic<bool> tunnel_closed{ false };
+            std::mutex tunnel_mutex;
+            std::deque<std::string> tunnel_read_chunks;
+            std::size_t tunnel_read_offset = 0;
+            asio::mutable_buffer tunnel_read_buffer;
+            std::function<void(const asio::error_code&, std::size_t)> tunnel_read_handler;
+            bool tunnel_remote_eof = false;
+            std::function<void()> tunnel_drain_callback;
+            std::size_t tunnel_drain_bytes = 0;
+
             Http2Stream(std::weak_ptr<HttpConnection> conn, asio::io_context& io, std::int32_t id, std::weak_ptr<Http2Connection> proto);
 
             const HttpRequest& request() const override;
@@ -99,6 +110,17 @@ namespace selenite
             std::size_t pending_write_bytes() const override;
             bool is_drain_ready() const override;
             bool drain_resume_ready() const override;
+            void notify_drain() override;
+
+            bool tunnel_open() const;
+            void tunnel_push_data(const std::uint8_t* data, std::size_t len);
+            void tunnel_notify_eof();
+            void tunnel_read_some(asio::mutable_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
+            bool tunnel_write(const std::string& data);
+            std::size_t tunnel_write_available() const;
+            void tunnel_set_drain_callback(std::size_t bytes, std::function<void()> callback);
+            void tunnel_finish();
+            void tunnel_fail_reads();
 
             void add_header(
                 const std::uint8_t* name, std::size_t namelen, const std::uint8_t* value, std::size_t valuelen, const HttpServerTunables& limits);
@@ -125,6 +147,7 @@ namespace selenite
 
         private:
             bool begin_streaming(HttpConnection& conn, int status, const HttpHeaderList& headers);
+            bool tunnel_write_ready(std::size_t bytes) const;
             void append_outbound_reserved(const std::string& data);
             void append_outbound_unreserved(const std::string& data);
         };
@@ -136,6 +159,7 @@ namespace selenite
             std::array<char, 16384> read_buffer{};
             bool reading = false;
             bool close_after_write = false;
+            bool extended_connect_enabled = false;
             bool peer_goaway = false;
             bool local_goaway = false;
             bool shutting_down = false;
@@ -176,6 +200,7 @@ namespace selenite
             void release_buffered(Http2Stream& stream, std::size_t bytes);
             void add_total_buffered(std::size_t bytes);
             void release_total_buffered(std::size_t bytes);
+            std::size_t stream_write_available(const Http2Stream& stream) const;
             bool stream_drain_ready(const Http2Stream& stream) const;
             bool stream_drain_resume_ready(const Http2Stream& stream) const;
             void notify_drain_if_needed();

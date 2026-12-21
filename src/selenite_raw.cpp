@@ -1001,7 +1001,47 @@ namespace selenite
         table_string(L, options, "ca_pem", ca_pem);
         table_string(L, options, "cert_pem", cert_pem);
         table_string(L, options, "key_pem", key_pem);
-        if ((!ca_pem.empty() || !cert_pem.empty() || !key_pem.empty()) && (!tls_requested || cert_pem.empty() != key_pem.empty()))
+        std::vector<std::string> alpn_protocols;
+        lua_getfield(L, options, "alpn_protocols");
+        if (!lua_isnil(L, -1))
+        {
+            if (!lua_istable(L, -1))
+            {
+                lua_pop(L, 1);
+                lua_pushnil(L);
+                lua_pushstring(L, "invalid_argument");
+                return 2;
+            }
+#if LUA_VERSION_NUM >= 502
+            std::size_t alpn_count = static_cast<std::size_t>(lua_rawlen(L, -1));
+#else
+            std::size_t alpn_count = static_cast<std::size_t>(lua_objlen(L, -1));
+#endif
+            for (std::size_t i = 1; i <= alpn_count; ++i)
+            {
+                lua_rawgeti(L, -1, static_cast<int>(i));
+                if (!lua_isstring(L, -1))
+                {
+                    lua_pop(L, 2);
+                    lua_pushnil(L);
+                    lua_pushstring(L, "invalid_argument");
+                    return 2;
+                }
+                std::size_t len = 0;
+                const char* value = lua_tolstring(L, -1, &len);
+                alpn_protocols.emplace_back(value, len);
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+        if (alpn_protocols.size() > 255)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "invalid_argument");
+            return 2;
+        }
+        if ((!ca_pem.empty() || !cert_pem.empty() || !key_pem.empty() || !alpn_protocols.empty())
+            && (!tls_requested || cert_pem.empty() != key_pem.empty()))
         {
             lua_pushnil(L);
             lua_pushstring(L, "tls_config");
@@ -1030,7 +1070,7 @@ namespace selenite
         if (tls_requested)
         {
             std::string tls_error;
-            tls_context = make_client_tls_context(verify_tls, ca_pem, cert_pem, key_pem, tls_error);
+            tls_context = make_client_tls_context(verify_tls, ca_pem, cert_pem, key_pem, tls_error, alpn_protocols);
             if (!tls_context)
             {
                 lua_pushnil(L);

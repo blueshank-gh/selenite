@@ -2091,7 +2091,7 @@ namespace selenite_bench
         auto server = make_bench_http_server(runtime, server_options, [ws_server_state](std::shared_ptr<selenite::HttpExchange> exchange) {
             const bool started = exchange->upgrade_websocket(
                 std::string(), selenite::HttpHeaderList(),
-                [ws_server_state](std::shared_ptr<selenite::SocketStream> stream, std::string initial_data) {
+                [ws_server_state](std::shared_ptr<selenite::WsTransport> stream, std::string initial_data) {
                     auto holder = std::make_shared<WsServerHolder>();
                     selenite::WsCallbacks callbacks;
                     callbacks.on_message = [holder](std::string message, bool binary) {
@@ -2102,8 +2102,11 @@ namespace selenite_bench
                     };
                     callbacks.on_error = [](const std::string&, const std::string&) {};
                     callbacks.on_close = []() {};
+                    selenite::WsConnectionOptions connection_options;
+                    connection_options.max_message = 0;
+                    connection_options.send_queue_capacity = 1024;
                     auto connection = std::make_shared<selenite::WsConnection>(
-                        std::move(stream), false, 0, 1024, std::move(callbacks));
+                        std::move(stream), false, std::move(connection_options), std::move(callbacks));
                     holder->connection = connection;
                     {
                         std::lock_guard<std::mutex> lock(ws_server_state->mutex);

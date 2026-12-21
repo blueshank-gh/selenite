@@ -216,7 +216,8 @@ namespace selenite
     }
 
     std::shared_ptr<asio::ssl::context> make_client_tls_context(
-        bool verify_tls, const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem, std::string& error_code)
+        bool verify_tls, const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem, std::string& error_code,
+        const std::vector<std::string>& alpn_protocols)
     {
         try
         {
@@ -246,6 +247,27 @@ namespace selenite
             {
                 context->use_certificate_chain(asio::buffer(cert_pem.data(), cert_pem.size()));
                 context->use_private_key(asio::buffer(key_pem.data(), key_pem.size()), asio::ssl::context::pem);
+            }
+            if (!alpn_protocols.empty())
+            {
+                std::string wire;
+                for (const auto& protocol : alpn_protocols)
+                {
+                    if (protocol.empty() || protocol.size() > 255)
+                    {
+                        error_code = "tls_error";
+                        return nullptr;
+                    }
+                    wire.push_back(static_cast<char>(protocol.size()));
+                    wire += protocol;
+                }
+                if (SSL_CTX_set_alpn_protos(
+                        context->native_handle(), reinterpret_cast<const unsigned char*>(wire.data()), static_cast<unsigned int>(wire.size()))
+                    != 0)
+                {
+                    error_code = "tls_error";
+                    return nullptr;
+                }
             }
             return context;
         }

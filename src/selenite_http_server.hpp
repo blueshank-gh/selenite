@@ -36,6 +36,8 @@ namespace selenite
         bool keep_alive = true;
         bool upgrade = false;
         bool secure = false;
+        bool extended_connect = false;
+        std::string protocol;
 
         std::string header(const std::string& name) const;
         bool has_header(const std::string& name) const;
@@ -120,10 +122,10 @@ namespace selenite
     class HttpExchange : public std::enable_shared_from_this<HttpExchange>
     {
     public:
-        // The handler receives ownership of the upgraded SocketStream after the
-        // 101 response is flushed. HttpServer tracks the stream weakly and
-        // closes it on stop to cancel upgrades that the handler keeps open.
-        using UpgradeHandler = std::function<void(std::shared_ptr<SocketStream>, std::string)>;
+        // The handler receives ownership of the upgraded transport after the
+        // upgrade response is flushed. HttpServer tracks raw SocketStream upgrades
+        // weakly and closes them on stop to cancel upgrades that the handler keeps open.
+        using UpgradeHandler = std::function<void(std::shared_ptr<WsTransport>, std::string)>;
 
         virtual ~HttpExchange() = default;
 
