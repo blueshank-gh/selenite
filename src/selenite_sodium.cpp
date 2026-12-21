@@ -3,6 +3,7 @@
 #include <sodium.h>
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <mutex>
@@ -45,9 +46,14 @@ namespace selenite
         bool ensure_sodium()
         {
             static std::once_flag flag;
-            static bool ready = false;
-            std::call_once(flag, []() { ready = sodium_init() >= 0; });
-            return ready;
+            static std::atomic<int> state{ 0 };
+            int current = state.load(std::memory_order_acquire);
+            if (current != 0)
+            {
+                return current > 0;
+            }
+            std::call_once(flag, []() { state.store(sodium_init() >= 0 ? 1 : -1, std::memory_order_release); });
+            return state.load(std::memory_order_acquire) > 0;
         }
 
         template<typename Fn> int guarded(lua_State* L, Fn&& fn)
@@ -136,6 +142,19 @@ namespace selenite
         {
             lua_pushlstring(L, reinterpret_cast<const char*>(data), length);
             return 1;
+        }
+
+        template<typename Fn> int with_output_buffer(std::size_t length, Fn&& fn)
+        {
+            constexpr std::size_t kStackBuffer = 2048;
+            const std::size_t buffer_size = length == 0 ? 1 : length;
+            if (buffer_size <= kStackBuffer)
+            {
+                std::array<unsigned char, kStackBuffer> buffer;
+                return fn(buffer.data(), buffer_size);
+            }
+            std::vector<unsigned char> buffer(buffer_size);
+            return fn(buffer.data(), buffer.size());
         }
 
         int push_random(lua_State* L, std::size_t length)
@@ -246,7 +265,8 @@ namespace selenite
 
             static bool available()
             {
-                return crypto_aead_aes256gcm_is_available() != 0;
+                static const bool ready = crypto_aead_aes256gcm_is_available() != 0;
+                return ready;
             }
 
             static int encrypt(
@@ -395,13 +415,15 @@ namespace selenite
                 return fail(L, "unsupported", "aead algorithm is not available");
             }
 
-            std::vector<unsigned char> ciphertext(message_length + Traits::abytes);
-            unsigned long long ciphertext_length = 0;
-            if (Traits::encrypt(ciphertext.data(), &ciphertext_length, message, static_cast<unsigned long long>(message_length), nonce, key) != 0)
-            {
-                return fail(L, "internal", "aead encryption failed");
-            }
-            return push_bytes(L, ciphertext.data(), static_cast<std::size_t>(ciphertext_length));
+            return with_output_buffer(message_length + Traits::abytes, [&](unsigned char* ciphertext, std::size_t capacity) {
+                (void)capacity;
+                unsigned long long ciphertext_length = 0;
+                if (Traits::encrypt(ciphertext, &ciphertext_length, message, static_cast<unsigned long long>(message_length), nonce, key) != 0)
+                {
+                    return fail(L, "internal", "aead encryption failed");
+                }
+                return push_bytes(L, ciphertext, static_cast<std::size_t>(ciphertext_length));
+            });
         }
 
         template<typename Traits> int aead_decrypt_run(lua_State* L)
@@ -433,15 +455,16 @@ namespace selenite
             }
 
             const std::size_t plain_length = ciphertext_length - Traits::abytes;
-            std::vector<unsigned char> plaintext(plain_length == 0 ? 1 : plain_length);
-            unsigned long long plain_length_out = 0;
-            if (Traits::decrypt(plaintext.data(), &plain_length_out, ciphertext, static_cast<unsigned long long>(ciphertext_length), nonce, key) != 0)
-            {
-                return fail(L, "crypto_error", "authentication failed");
-            }
-            lua_pushlstring(L, reinterpret_cast<const char*>(plaintext.data()), static_cast<std::size_t>(plain_length_out));
-            sodium_memzero(plaintext.data(), plaintext.size());
-            return 1;
+            return with_output_buffer(plain_length, [&](unsigned char* plaintext, std::size_t capacity) {
+                unsigned long long plain_length_out = 0;
+                if (Traits::decrypt(plaintext, &plain_length_out, ciphertext, static_cast<unsigned long long>(ciphertext_length), nonce, key) != 0)
+                {
+                    return fail(L, "crypto_error", "authentication failed");
+                }
+                lua_pushlstring(L, reinterpret_cast<const char*>(plaintext), static_cast<std::size_t>(plain_length_out));
+                sodium_memzero(plaintext, capacity);
+                return 1;
+            });
         }
 
         template<typename Traits> int aead_encode_run(lua_State* L)
@@ -463,17 +486,18 @@ namespace selenite
                 return fail(L, "unsupported", "aead algorithm is not available");
             }
 
-            std::vector<unsigned char> output(Traits::nonce_bytes + message_length + Traits::abytes);
-            randombytes_buf(output.data(), Traits::nonce_bytes);
-            unsigned long long ciphertext_length = 0;
-            if (Traits::encrypt(
-                    output.data() + Traits::nonce_bytes, &ciphertext_length, message, static_cast<unsigned long long>(message_length), output.data(),
-                    key)
-                != 0)
-            {
-                return fail(L, "internal", "aead encryption failed");
-            }
-            return push_bytes(L, output.data(), Traits::nonce_bytes + static_cast<std::size_t>(ciphertext_length));
+            return with_output_buffer(Traits::nonce_bytes + message_length + Traits::abytes, [&](unsigned char* output, std::size_t capacity) {
+                (void)capacity;
+                randombytes_buf(output, Traits::nonce_bytes);
+                unsigned long long ciphertext_length = 0;
+                if (Traits::encrypt(
+                        output + Traits::nonce_bytes, &ciphertext_length, message, static_cast<unsigned long long>(message_length), output, key)
+                    != 0)
+                {
+                    return fail(L, "internal", "aead encryption failed");
+                }
+                return push_bytes(L, output, Traits::nonce_bytes + static_cast<std::size_t>(ciphertext_length));
+            });
         }
 
         template<typename Traits> int aead_decode_run(lua_State* L)
@@ -501,18 +525,18 @@ namespace selenite
 
             const std::size_t body_length = ciphertext_length - Traits::nonce_bytes;
             const std::size_t plain_length = body_length - Traits::abytes;
-            std::vector<unsigned char> plaintext(plain_length == 0 ? 1 : plain_length);
-            unsigned long long plain_length_out = 0;
-            if (Traits::decrypt(
-                    plaintext.data(), &plain_length_out, ciphertext + Traits::nonce_bytes, static_cast<unsigned long long>(body_length), ciphertext,
-                    key)
-                != 0)
-            {
-                return fail(L, "crypto_error", "authentication failed");
-            }
-            lua_pushlstring(L, reinterpret_cast<const char*>(plaintext.data()), static_cast<std::size_t>(plain_length_out));
-            sodium_memzero(plaintext.data(), plaintext.size());
-            return 1;
+            return with_output_buffer(plain_length, [&](unsigned char* plaintext, std::size_t capacity) {
+                unsigned long long plain_length_out = 0;
+                if (Traits::decrypt(
+                        plaintext, &plain_length_out, ciphertext + Traits::nonce_bytes, static_cast<unsigned long long>(body_length), ciphertext, key)
+                    != 0)
+                {
+                    return fail(L, "crypto_error", "authentication failed");
+                }
+                lua_pushlstring(L, reinterpret_cast<const char*>(plaintext), static_cast<std::size_t>(plain_length_out));
+                sodium_memzero(plaintext, capacity);
+                return 1;
+            });
         }
 
         aead_algorithm current_aead(lua_State* L)
@@ -812,12 +836,13 @@ namespace selenite
                 return fail(L, "internal", "libsodium initialization failed");
             }
 
-            std::vector<unsigned char> ciphertext(message_length + crypto_secretbox_MACBYTES);
-            if (crypto_secretbox_easy(ciphertext.data(), message, message_length, nonce, key) != 0)
-            {
-                return fail(L, "internal", "secretbox encryption failed");
-            }
-            return push_bytes(L, ciphertext.data(), ciphertext.size());
+            return with_output_buffer(message_length + crypto_secretbox_MACBYTES, [&](unsigned char* ciphertext, std::size_t capacity) {
+                if (crypto_secretbox_easy(ciphertext, message, message_length, nonce, key) != 0)
+                {
+                    return fail(L, "internal", "secretbox encryption failed");
+                }
+                return push_bytes(L, ciphertext, capacity);
+            });
         });
     }
 
@@ -851,14 +876,15 @@ namespace selenite
             }
 
             const std::size_t plain_length = ciphertext_length - crypto_secretbox_MACBYTES;
-            std::vector<unsigned char> plaintext(plain_length == 0 ? 1 : plain_length);
-            if (crypto_secretbox_open_easy(plaintext.data(), ciphertext, ciphertext_length, nonce, key) != 0)
-            {
-                return fail(L, "crypto_error", "authentication failed");
-            }
-            lua_pushlstring(L, reinterpret_cast<const char*>(plaintext.data()), plain_length);
-            sodium_memzero(plaintext.data(), plaintext.size());
-            return 1;
+            return with_output_buffer(plain_length, [&](unsigned char* plaintext, std::size_t capacity) {
+                if (crypto_secretbox_open_easy(plaintext, ciphertext, ciphertext_length, nonce, key) != 0)
+                {
+                    return fail(L, "crypto_error", "authentication failed");
+                }
+                lua_pushlstring(L, reinterpret_cast<const char*>(plaintext), plain_length);
+                sodium_memzero(plaintext, plain_length == 0 ? 0 : capacity);
+                return 1;
+            });
         });
     }
 
@@ -882,13 +908,15 @@ namespace selenite
                 return fail(L, "internal", "libsodium initialization failed");
             }
 
-            std::vector<unsigned char> output(crypto_secretbox_NONCEBYTES + message_length + crypto_secretbox_MACBYTES);
-            randombytes_buf(output.data(), crypto_secretbox_NONCEBYTES);
-            if (crypto_secretbox_easy(output.data() + crypto_secretbox_NONCEBYTES, message, message_length, output.data(), key) != 0)
-            {
-                return fail(L, "internal", "secretbox encryption failed");
-            }
-            return push_bytes(L, output.data(), output.size());
+            return with_output_buffer(
+                crypto_secretbox_NONCEBYTES + message_length + crypto_secretbox_MACBYTES, [&](unsigned char* output, std::size_t capacity) {
+                    randombytes_buf(output, crypto_secretbox_NONCEBYTES);
+                    if (crypto_secretbox_easy(output + crypto_secretbox_NONCEBYTES, message, message_length, output, key) != 0)
+                    {
+                        return fail(L, "internal", "secretbox encryption failed");
+                    }
+                    return push_bytes(L, output, capacity);
+                });
         });
     }
 
@@ -918,14 +946,15 @@ namespace selenite
 
             const std::size_t body_length = ciphertext_length - crypto_secretbox_NONCEBYTES;
             const std::size_t plain_length = body_length - crypto_secretbox_MACBYTES;
-            std::vector<unsigned char> plaintext(plain_length == 0 ? 1 : plain_length);
-            if (crypto_secretbox_open_easy(plaintext.data(), ciphertext + crypto_secretbox_NONCEBYTES, body_length, ciphertext, key) != 0)
-            {
-                return fail(L, "crypto_error", "authentication failed");
-            }
-            lua_pushlstring(L, reinterpret_cast<const char*>(plaintext.data()), plain_length);
-            sodium_memzero(plaintext.data(), plaintext.size());
-            return 1;
+            return with_output_buffer(plain_length, [&](unsigned char* plaintext, std::size_t capacity) {
+                if (crypto_secretbox_open_easy(plaintext, ciphertext + crypto_secretbox_NONCEBYTES, body_length, ciphertext, key) != 0)
+                {
+                    return fail(L, "crypto_error", "authentication failed");
+                }
+                lua_pushlstring(L, reinterpret_cast<const char*>(plaintext), plain_length);
+                sodium_memzero(plaintext, plain_length == 0 ? 0 : capacity);
+                return 1;
+            });
         });
     }
 
@@ -990,12 +1019,13 @@ namespace selenite
                 return fail(L, "internal", "libsodium initialization failed");
             }
 
-            std::vector<unsigned char> ciphertext(message_length + crypto_box_MACBYTES);
-            if (crypto_box_easy(ciphertext.data(), message, message_length, nonce, peer_public, secret) != 0)
-            {
-                return fail(L, "internal", "box encryption failed");
-            }
-            return push_bytes(L, ciphertext.data(), ciphertext.size());
+            return with_output_buffer(message_length + crypto_box_MACBYTES, [&](unsigned char* ciphertext, std::size_t capacity) {
+                if (crypto_box_easy(ciphertext, message, message_length, nonce, peer_public, secret) != 0)
+                {
+                    return fail(L, "internal", "box encryption failed");
+                }
+                return push_bytes(L, ciphertext, capacity);
+            });
         });
     }
 
@@ -1034,14 +1064,15 @@ namespace selenite
             }
 
             const std::size_t plain_length = ciphertext_length - crypto_box_MACBYTES;
-            std::vector<unsigned char> plaintext(plain_length == 0 ? 1 : plain_length);
-            if (crypto_box_open_easy(plaintext.data(), ciphertext, ciphertext_length, nonce, peer_public, secret) != 0)
-            {
-                return fail(L, "crypto_error", "authentication failed");
-            }
-            lua_pushlstring(L, reinterpret_cast<const char*>(plaintext.data()), plain_length);
-            sodium_memzero(plaintext.data(), plaintext.size());
-            return 1;
+            return with_output_buffer(plain_length, [&](unsigned char* plaintext, std::size_t capacity) {
+                if (crypto_box_open_easy(plaintext, ciphertext, ciphertext_length, nonce, peer_public, secret) != 0)
+                {
+                    return fail(L, "crypto_error", "authentication failed");
+                }
+                lua_pushlstring(L, reinterpret_cast<const char*>(plaintext), plain_length);
+                sodium_memzero(plaintext, capacity);
+                return 1;
+            });
         });
     }
 
@@ -1070,13 +1101,14 @@ namespace selenite
                 return fail(L, "internal", "libsodium initialization failed");
             }
 
-            std::vector<unsigned char> output(crypto_box_NONCEBYTES + message_length + crypto_box_MACBYTES);
-            randombytes_buf(output.data(), crypto_box_NONCEBYTES);
-            if (crypto_box_easy(output.data() + crypto_box_NONCEBYTES, message, message_length, output.data(), peer_public, secret) != 0)
-            {
-                return fail(L, "internal", "box encryption failed");
-            }
-            return push_bytes(L, output.data(), output.size());
+            return with_output_buffer(crypto_box_NONCEBYTES + message_length + crypto_box_MACBYTES, [&](unsigned char* output, std::size_t capacity) {
+                randombytes_buf(output, crypto_box_NONCEBYTES);
+                if (crypto_box_easy(output + crypto_box_NONCEBYTES, message, message_length, output, peer_public, secret) != 0)
+                {
+                    return fail(L, "internal", "box encryption failed");
+                }
+                return push_bytes(L, output, capacity);
+            });
         });
     }
 
@@ -1111,14 +1143,15 @@ namespace selenite
 
             const std::size_t body_length = ciphertext_length - crypto_box_NONCEBYTES;
             const std::size_t plain_length = body_length - crypto_box_MACBYTES;
-            std::vector<unsigned char> plaintext(plain_length == 0 ? 1 : plain_length);
-            if (crypto_box_open_easy(plaintext.data(), ciphertext + crypto_box_NONCEBYTES, body_length, ciphertext, peer_public, secret) != 0)
-            {
-                return fail(L, "crypto_error", "authentication failed");
-            }
-            lua_pushlstring(L, reinterpret_cast<const char*>(plaintext.data()), plain_length);
-            sodium_memzero(plaintext.data(), plaintext.size());
-            return 1;
+            return with_output_buffer(plain_length, [&](unsigned char* plaintext, std::size_t capacity) {
+                if (crypto_box_open_easy(plaintext, ciphertext + crypto_box_NONCEBYTES, body_length, ciphertext, peer_public, secret) != 0)
+                {
+                    return fail(L, "crypto_error", "authentication failed");
+                }
+                lua_pushlstring(L, reinterpret_cast<const char*>(plaintext), plain_length);
+                sodium_memzero(plaintext, capacity);
+                return 1;
+            });
         });
     }
 

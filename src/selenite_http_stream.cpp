@@ -24,11 +24,7 @@ namespace selenite
         HttpStream::~HttpStream()
         {
             cancel_cpu();
-            if (handler_timer)
-            {
-                handler_timer->cancel();
-                handler_timer.reset();
-            }
+            handler_deadline_ns.store(0, std::memory_order_relaxed);
         }
 
         const HttpRequest& HttpStream::request() const
@@ -535,37 +531,28 @@ namespace selenite
             return conn ? conn->lock_server() : nullptr;
         }
 
-        void HttpStream::arm_handler_timer(long ms, std::function<void()> on_timeout)
+        void HttpStream::arm_handler_timer(long ms)
         {
             assert_on_io();
-            if (ms <= 0 || stream_io == nullptr)
+            if (ms <= 0)
             {
-                if (handler_timer)
-                {
-                    handler_timer->cancel();
-                }
+                handler_deadline_ns.store(0, std::memory_order_release);
                 return;
             }
-            if (!handler_timer)
+            auto conn = lock_connection();
+            if (!conn)
             {
-                handler_timer = std::make_unique<asio::steady_timer>(*stream_io);
+                handler_deadline_ns.store(0, std::memory_order_release);
+                return;
             }
-            handler_timer->expires_after(std::chrono::milliseconds(ms));
-            auto self = std::static_pointer_cast<HttpStream>(shared_from_this());
-            handler_timer->async_wait([self, cb = std::move(on_timeout)](const asio::error_code& error) {
-                if (!error)
-                {
-                    cb();
-                }
-            });
+            const std::uint64_t deadline = timeout_deadline_ns(ms);
+            handler_deadline_ns.store(deadline, std::memory_order_release);
+            conn->note_handler_deadline(deadline);
         }
 
         void HttpStream::cancel_handler_timer()
         {
-            if (handler_timer)
-            {
-                handler_timer->cancel();
-            }
+            handler_deadline_ns.store(0, std::memory_order_release);
         }
 
         void HttpStream::set_cpu_cancel(const std::shared_ptr<RuntimeCpuCancel>& cancel)

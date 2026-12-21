@@ -297,6 +297,7 @@ namespace selenite
         if (tls_context_)
         {
             tls_stream_ = std::make_unique<asio::ssl::stream<asio::ip::tcp::socket>>(std::move(socket_), *tls_context_);
+            SSL_clear_mode(tls_stream_->native_handle(), SSL_MODE_RELEASE_BUFFERS);
             if (is_client_)
             {
                 if (!server_name_.empty())

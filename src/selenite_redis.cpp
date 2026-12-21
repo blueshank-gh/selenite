@@ -84,18 +84,13 @@ namespace selenite
             std::mutex mutex;
             Completion completion;
             std::atomic<bool> finished{ false };
-            std::shared_ptr<asio::steady_timer> timer;
+            std::uint64_t deadline_ns = 0;
 
             void settle_response(RespValue value)
             {
                 if (finished.exchange(true))
                 {
                     return;
-                }
-                if (timer)
-                {
-                    timer->cancel();
-                    timer.reset();
                 }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -118,11 +113,6 @@ namespace selenite
                 if (finished.exchange(true))
                 {
                     return;
-                }
-                if (timer)
-                {
-                    timer->cancel();
-                    timer.reset();
                 }
                 {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -233,6 +223,7 @@ namespace selenite
             explicit RedisClientState(asio::io_context& io)
                 : connect_timer(io)
                 , reconnect_timer(io)
+                , command_timer(io)
             {
             }
 
@@ -240,6 +231,7 @@ namespace selenite
             {
                 io_closed.store(true);
                 close_socket();
+                command_timer.cancel();
                 write_queue.clear();
                 incoming.clear();
                 pending_requests.clear();
@@ -282,6 +274,8 @@ namespace selenite
             std::shared_ptr<SocketStream> stream;
             asio::steady_timer connect_timer;
             asio::steady_timer reconnect_timer;
+            asio::steady_timer command_timer;
+            std::uint64_t command_timer_deadline_ns = 0;
             std::array<char, k_redis_read_buffer> read_buffer{};
             std::string incoming;
             std::deque<std::shared_ptr<std::string>> write_queue;
@@ -313,7 +307,8 @@ namespace selenite
             void post_connect();
             void post_reconnect();
             void fail_pending_requests(const std::string& code, const std::string& message);
-            void cancel_request(const std::shared_ptr<RedisRequest>& request);
+            void arm_command_timer(std::uint64_t deadline_ns);
+            void on_command_timer();
             void stop_transport() override;
             void release_refs(lua_State* L) override;
             bool dispatch_event(Runtime&, const std::shared_ptr<AuxHandle>&, EventPayload&, lua_State*) override;
@@ -322,10 +317,6 @@ namespace selenite
         void RedisRequest::stop_transport()
         {
             finished.store(true);
-            if (auto owner = client.lock())
-            {
-                owner->cancel_request(shared_from_this());
-            }
         }
 
         void RedisRequest::release_refs(lua_State* L)
@@ -486,30 +477,79 @@ namespace selenite
             return false;
         }
 
-        void RedisClientState::cancel_request(const std::shared_ptr<RedisRequest>& request)
+        void RedisClientState::arm_command_timer(std::uint64_t deadline_ns)
         {
-            auto self = shared_from_this();
-            std::shared_ptr<Runtime> rt = runtime.lock();
-            if (!rt || rt->io.stopped())
+            if (deadline_ns == 0)
             {
-                if (request->timer)
-                {
-                    request->timer->cancel();
-                    request->timer.reset();
-                }
+                command_timer_deadline_ns = 0;
+                command_timer.cancel();
                 return;
             }
-            asio::post(rt->io, [self, request]() {
-                if (request->timer)
+            if (command_timer_deadline_ns != 0 && command_timer_deadline_ns <= deadline_ns)
+            {
+                return;
+            }
+            command_timer_deadline_ns = deadline_ns;
+            const std::uint64_t now_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            const std::chrono::nanoseconds delay(deadline_ns > now_ns ? deadline_ns - now_ns : 0);
+            command_timer.expires_after(delay);
+            auto self = shared_from_this();
+            command_timer.async_wait([self](const asio::error_code& ec) {
+                if (ec)
                 {
-                    request->timer->cancel();
-                    request->timer.reset();
+                    return;
                 }
+                self->on_command_timer();
             });
+        }
+
+        void RedisClientState::on_command_timer()
+        {
+            command_timer_deadline_ns = 0;
+            if (io_closed.load() || closed.load() || !connected.load())
+            {
+                return;
+            }
+            const std::uint64_t now_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            std::vector<std::shared_ptr<RedisRequest>> expired;
+            std::uint64_t next_deadline_ns = 0;
+            for (const auto& weak : pending_requests)
+            {
+                auto request = weak.lock();
+                if (!request || request->finished.load() || request->deadline_ns == 0)
+                {
+                    continue;
+                }
+                if (request->deadline_ns <= now_ns)
+                {
+                    expired.push_back(std::move(request));
+                }
+                else if (next_deadline_ns == 0 || request->deadline_ns < next_deadline_ns)
+                {
+                    next_deadline_ns = request->deadline_ns;
+                }
+            }
+            if (!expired.empty())
+            {
+                for (const auto& request : expired)
+                {
+                    request->settle_error("timeout", "command timed out");
+                }
+                terminate("timeout", "command timed out", true);
+                return;
+            }
+            if (next_deadline_ns != 0)
+            {
+                arm_command_timer(next_deadline_ns);
+            }
         }
 
         void RedisClientState::fail_pending_requests(const std::string& code, const std::string& message)
         {
+            command_timer_deadline_ns = 0;
+            command_timer.cancel();
             const std::size_t count = pending_requests.size();
             std::deque<std::weak_ptr<RedisRequest>> pending;
             pending.swap(pending_requests);
@@ -1974,8 +2014,8 @@ namespace selenite
                 lua_pushstring(L, "invalid_argument");
                 return 2;
             }
-            std::vector<std::string> args;
-            args.reserve(static_cast<std::size_t>(last_arg - 1));
+            const int arg_count = last_arg - 1;
+            std::size_t reserve_size = 32;
             for (int i = 2; i <= last_arg; ++i)
             {
                 const int type = lua_type(L, i);
@@ -1987,22 +2027,29 @@ namespace selenite
                 }
                 std::size_t length = 0;
                 const char* value = lua_tolstring(L, i, &length);
-                if (value == nullptr)
+                if (value == nullptr || (i == 2 && length == 0))
                 {
                     lua_pushnil(L);
                     lua_pushstring(L, "invalid_argument");
                     return 2;
                 }
-                args.emplace_back(value, length);
-            }
-            if (args.empty() || args[0].empty())
-            {
-                lua_pushnil(L);
-                lua_pushstring(L, "invalid_argument");
-                return 2;
+                reserve_size += length + 32;
             }
             std::string encoded;
-            append_resp_command(encoded, args);
+            encoded.reserve(reserve_size);
+            encoded.push_back('*');
+            encoded += std::to_string(arg_count);
+            encoded += "\r\n";
+            for (int i = 2; i <= last_arg; ++i)
+            {
+                std::size_t length = 0;
+                const char* value = lua_tolstring(L, i, &length);
+                encoded.push_back('$');
+                encoded += std::to_string(length);
+                encoded += "\r\n";
+                encoded.append(value, length);
+                encoded += "\r\n";
+            }
             if (encoded.size() > k_redis_max_command_bytes)
             {
                 lua_pushnil(L);
@@ -2063,27 +2110,12 @@ namespace selenite
                 self->queue_raw(std::make_shared<std::string>(std::move(encoded)));
                 if (timeout_ms > 0)
                 {
-                    auto timer = std::make_shared<asio::steady_timer>(self->connect_timer.get_executor());
-                    timer->expires_after(std::chrono::milliseconds(timeout_ms));
-                    std::weak_ptr<RedisRequest> weak_request = request;
-                    timer->async_wait([self, weak_request](const asio::error_code& ec) {
-                        if (ec)
-                        {
-                            return;
-                        }
-                        if (auto active = weak_request.lock())
-                        {
-                            if (!active->finished.load())
-                            {
-                                active->settle_error("timeout", "command timed out");
-                                if (!self->io_closed.load() && self->connected.load())
-                                {
-                                    self->terminate("timeout", "command timed out", true);
-                                }
-                            }
-                        }
-                    });
-                    request->timer = timer;
+                    const std::uint64_t deadline_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                                                     std::chrono::steady_clock::now().time_since_epoch())
+                                                                                     .count())
+                        + static_cast<std::uint64_t>(timeout_ms) * 1000000ull;
+                    request->deadline_ns = deadline_ns;
+                    self->arm_command_timer(deadline_ns);
                 }
             });
             push_state_userdata(L, request, "selenite.redis.request");

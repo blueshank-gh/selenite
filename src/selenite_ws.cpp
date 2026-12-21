@@ -915,6 +915,7 @@ namespace selenite
         std::mutex write_mutex;
         std::deque<OutgoingFrame> write_queue;
         std::size_t inflight_frames = 0;
+        bool write_scheduled = false;
 
         Impl(std::shared_ptr<WsTransport> transport, bool client, WsConnectionOptions options, WsCallbacks cbs)
             : io(transport->io())
@@ -971,7 +972,7 @@ namespace selenite
             }
             z_stream& stream = deflate_context->stream;
             output.clear();
-            std::array<unsigned char, 16384> buffer{};
+            std::array<unsigned char, 16384> buffer;
             const unsigned char* data = reinterpret_cast<const unsigned char*>(input.data());
             std::size_t remaining = input.size();
             while (remaining > 0)
@@ -1073,7 +1074,7 @@ namespace selenite
             z_stream& stream = inflate_context->stream;
             output.clear();
             std::size_t cap = effective_max_message();
-            std::array<unsigned char, 16384> buffer{};
+            std::array<unsigned char, 16384> buffer;
             const unsigned char* data = reinterpret_cast<const unsigned char*>(compressed.data());
             std::size_t remaining = compressed.size();
             while (remaining > 0)
@@ -1655,7 +1656,11 @@ namespace selenite
                     return;
                 }
                 write_queue.push_front(std::move(frame));
-                post = !writing;
+                post = !writing && !write_scheduled;
+                if (post)
+                {
+                    write_scheduled = true;
+                }
             }
             if (post)
             {
@@ -1682,7 +1687,8 @@ namespace selenite
             std::shared_ptr<std::string> batch;
             {
                 std::lock_guard<std::mutex> lock(write_mutex);
-                if (write_queue.empty())
+                write_scheduled = false;
+                if (writing || write_queue.empty())
                 {
                     return;
                 }
@@ -1717,8 +1723,8 @@ namespace selenite
                     write_queue.erase(write_queue.begin(), write_queue.begin() + static_cast<std::ptrdiff_t>(take_count));
                 }
                 inflight_frames = take_count;
+                writing.store(true);
             }
-            writing.store(true);
             auto self = shared_from_this();
             auto finish = [self](const asio::error_code& error, std::size_t) {
                 {
@@ -1795,7 +1801,11 @@ namespace selenite
                     frame = encode_frame(binary ? 0x2 : 0x1, std::move(data), true, is_client);
                 }
                 write_queue.push_back(std::move(frame));
-                post = !writing;
+                post = !writing && !write_scheduled;
+                if (post)
+                {
+                    write_scheduled = true;
+                }
             }
             if (post)
             {

@@ -111,7 +111,9 @@ namespace selenite
             }
 
             bool all_integer_keys = true;
-            std::vector<long long> integer_keys;
+            std::size_t integer_key_count = 0;
+            long long min_key = 0;
+            long long max_key = 0;
             lua_pushnil(L);
             while (lua_next(L, index) != 0)
             {
@@ -120,7 +122,18 @@ namespace selenite
                     const double key = static_cast<double>(lua_tonumber(L, -2));
                     if (key >= 1.0 && key <= 9007199254740992.0 && key == std::floor(key))
                     {
-                        integer_keys.push_back(static_cast<long long>(key));
+                        const long long integer_key = static_cast<long long>(key);
+                        if (integer_key_count == 0)
+                        {
+                            min_key = integer_key;
+                            max_key = integer_key;
+                        }
+                        else
+                        {
+                            min_key = std::min(min_key, integer_key);
+                            max_key = std::max(max_key, integer_key);
+                        }
+                        ++integer_key_count;
                     }
                     else
                     {
@@ -134,24 +147,12 @@ namespace selenite
                 lua_pop(L, 1);
             }
 
-            bool array_like = all_integer_keys && !integer_keys.empty();
-            if (array_like)
-            {
-                std::sort(integer_keys.begin(), integer_keys.end());
-                for (std::size_t i = 0; i < integer_keys.size(); ++i)
-                {
-                    if (integer_keys[i] != static_cast<long long>(i + 1))
-                    {
-                        array_like = false;
-                        break;
-                    }
-                }
-            }
+            const bool array_like = all_integer_keys && integer_key_count > 0 && min_key == 1 && max_key == static_cast<long long>(integer_key_count);
 
             if (array_like)
             {
                 Json array = Json::array();
-                const std::size_t count = integer_keys.size();
+                const std::size_t count = integer_key_count;
                 for (std::size_t i = 1; i <= count; ++i)
                 {
                     lua_rawgeti(L, index, static_cast<int>(i));
@@ -190,7 +191,7 @@ namespace selenite
                     lua_pop(L, 2);
                     return false;
                 }
-                object[key] = std::move(value);
+                object.emplace(std::move(key), std::move(value));
                 lua_pop(L, 1);
             }
 
@@ -288,7 +289,7 @@ namespace selenite
                         lua_pop(L, 2);
                         return false;
                     }
-                    lua_settable(L, table);
+                    lua_rawset(L, table);
                 }
                 return true;
             }
@@ -556,10 +557,9 @@ namespace selenite
                 return true;
             }
 
-            bool decode_entities(const std::string& raw, std::string& out)
+            bool decode_entities(std::string_view raw, std::string& out)
             {
-                out.clear();
-                out.reserve(raw.size());
+                out.reserve(out.size() + raw.size());
                 std::size_t i = 0;
                 while (i < raw.size())
                 {
@@ -571,11 +571,11 @@ namespace selenite
                         continue;
                     }
                     const std::size_t end = raw.find(';', i + 1);
-                    if (end == std::string::npos)
+                    if (end == std::string_view::npos)
                     {
                         return fail("unterminated entity");
                     }
-                    const std::string entity = raw.substr(i + 1, end - i - 1);
+                    const std::string_view entity = raw.substr(i + 1, end - i - 1);
                     if (entity == "amp")
                     {
                         out.push_back('&');
@@ -670,14 +670,38 @@ namespace selenite
                     {
                         return fail("unterminated attribute value");
                     }
-                    const std::string raw = source_.substr(start, position_ - start);
+                    const std::string_view raw(source_.data() + start, position_ - start);
                     ++position_;
                     std::string value;
                     if (!decode_entities(raw, value))
                     {
                         return false;
                     }
-                    if (!attribute_names.insert(attribute_name).second)
+                    bool duplicate = false;
+                    if (node.attributes.size() >= 16)
+                    {
+                        if (attribute_names.empty())
+                        {
+                            attribute_names.reserve(node.attributes.size() + 1);
+                            for (const auto& existing : node.attributes)
+                            {
+                                attribute_names.insert(existing.first);
+                            }
+                        }
+                        duplicate = !attribute_names.insert(attribute_name).second;
+                    }
+                    else
+                    {
+                        for (const auto& existing : node.attributes)
+                        {
+                            if (existing.first == attribute_name)
+                            {
+                                duplicate = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (duplicate)
                     {
                         return fail("duplicate attribute");
                     }
@@ -754,13 +778,11 @@ namespace selenite
                     {
                         ++position_;
                     }
-                    const std::string raw = source_.substr(start, position_ - start);
-                    std::string text;
-                    if (!decode_entities(raw, text))
+                    const std::string_view raw(source_.data() + start, position_ - start);
+                    if (!decode_entities(raw, node.text))
                     {
                         return false;
                     }
-                    node.text += text;
                 }
             }
 
@@ -1038,7 +1060,7 @@ namespace selenite
             {
                 lua_pushlstring(L, attribute.first.data(), attribute.first.size());
                 lua_pushlstring(L, attribute.second.data(), attribute.second.size());
-                lua_settable(L, -3);
+                lua_rawset(L, -3);
             }
             lua_setfield(L, -2, "attributes");
 
@@ -1063,19 +1085,28 @@ namespace selenite
 
         int hex_value(unsigned char value)
         {
-            if (value >= '0' && value <= '9')
-            {
-                return value - '0';
-            }
-            if (value >= 'a' && value <= 'f')
-            {
-                return value - 'a' + 10;
-            }
-            if (value >= 'A' && value <= 'F')
-            {
-                return value - 'A' + 10;
-            }
-            return -1;
+            static const std::array<std::int8_t, 256> table = []() {
+                std::array<std::int8_t, 256> values{};
+                values.fill(static_cast<std::int8_t>(-1));
+                for (int i = 0; i < 256; ++i)
+                {
+                    const unsigned char c = static_cast<unsigned char>(i);
+                    if (c >= '0' && c <= '9')
+                    {
+                        values[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(c - '0');
+                    }
+                    else if (c >= 'a' && c <= 'f')
+                    {
+                        values[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(c - 'a' + 10);
+                    }
+                    else if (c >= 'A' && c <= 'F')
+                    {
+                        values[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(c - 'A' + 10);
+                    }
+                }
+                return values;
+            }();
+            return table[value];
         }
 
         std::string encode_hex(const unsigned char* data, std::size_t length)
@@ -1140,18 +1171,19 @@ namespace selenite
         std::string encode_base64(const unsigned char* data, std::size_t length)
         {
             static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            std::string out;
-            out.reserve(((length + 2) / 3) * 4);
+            std::string out(((length + 2) / 3) * 4, '\0');
+            char* dest = out.data();
+            std::size_t pos = 0;
 
             std::size_t i = 0;
             for (; i + 2 < length; i += 3)
             {
                 const unsigned int block = (static_cast<unsigned int>(data[i]) << 16) | (static_cast<unsigned int>(data[i + 1]) << 8)
                     | static_cast<unsigned int>(data[i + 2]);
-                out.push_back(alphabet[(block >> 18) & 0x3F]);
-                out.push_back(alphabet[(block >> 12) & 0x3F]);
-                out.push_back(alphabet[(block >> 6) & 0x3F]);
-                out.push_back(alphabet[block & 0x3F]);
+                dest[pos++] = alphabet[(block >> 18) & 0x3F];
+                dest[pos++] = alphabet[(block >> 12) & 0x3F];
+                dest[pos++] = alphabet[(block >> 6) & 0x3F];
+                dest[pos++] = alphabet[block & 0x3F];
             }
 
             if (i < length)
@@ -1162,10 +1194,10 @@ namespace selenite
                 {
                     block |= static_cast<unsigned int>(data[i + 1]) << 8;
                 }
-                out.push_back(alphabet[(block >> 18) & 0x3F]);
-                out.push_back(alphabet[(block >> 12) & 0x3F]);
-                out.push_back(two ? alphabet[(block >> 6) & 0x3F] : '=');
-                out.push_back('=');
+                dest[pos++] = alphabet[(block >> 18) & 0x3F];
+                dest[pos++] = alphabet[(block >> 12) & 0x3F];
+                dest[pos++] = two ? alphabet[(block >> 6) & 0x3F] : '=';
+                dest[pos++] = '=';
             }
             return out;
         }
@@ -1204,8 +1236,12 @@ namespace selenite
                 }
             }
 
-            out.clear();
-            out.reserve((data_length * 3) / 4 + 3);
+            const std::size_t full_groups = data_length / 4;
+            const std::size_t remainder = data_length % 4;
+            const std::size_t output_length = full_groups * 3 + (remainder == 2 ? 1 : remainder == 3 ? 2 : 0);
+            out.resize(output_length);
+            char* dest = out.data();
+            std::size_t pos = 0;
             static const std::array<std::int8_t, 256> table = []() {
                 std::array<std::int8_t, 256> values{};
                 values.fill(static_cast<std::int8_t>(-1));
@@ -1233,9 +1269,9 @@ namespace selenite
                 }
                 const unsigned int block = (static_cast<unsigned int>(v0) << 18) | (static_cast<unsigned int>(v1) << 12)
                     | (static_cast<unsigned int>(v2) << 6) | static_cast<unsigned int>(v3);
-                out.push_back(static_cast<char>((block >> 16) & 0xFFu));
-                out.push_back(static_cast<char>((block >> 8) & 0xFFu));
-                out.push_back(static_cast<char>(block & 0xFFu));
+                dest[pos++] = static_cast<char>((block >> 16) & 0xFFu);
+                dest[pos++] = static_cast<char>((block >> 8) & 0xFFu);
+                dest[pos++] = static_cast<char>(block & 0xFFu);
             }
             unsigned int buffer = 0;
             int bits = 0;
@@ -1252,9 +1288,10 @@ namespace selenite
                 if (bits >= 8)
                 {
                     bits -= 8;
-                    out.push_back(static_cast<char>((buffer >> bits) & 0xFFu));
+                    dest[pos++] = static_cast<char>((buffer >> bits) & 0xFFu);
                 }
             }
+            out.resize(pos);
             return true;
         }
 
@@ -1310,7 +1347,7 @@ namespace selenite
             return true;
         }
 
-        bool consume_csv_newline(const std::string& input, std::size_t& position)
+        bool consume_csv_newline(std::string_view input, std::size_t& position)
         {
             if (position >= input.size())
             {
@@ -1333,7 +1370,7 @@ namespace selenite
             return false;
         }
 
-        bool parse_csv_rows(const std::string& input, char delimiter, std::vector<std::vector<std::string>>& rows, std::string& error)
+        bool parse_csv_rows(std::string_view input, char delimiter, std::vector<std::vector<std::string>>& rows, std::string& error)
         {
             rows.clear();
             std::size_t position = 0;
@@ -1411,6 +1448,7 @@ namespace selenite
                     }
                     else
                     {
+                        const std::size_t start = position;
                         while (position < input.size())
                         {
                             const char c = input[position];
@@ -1423,9 +1461,9 @@ namespace selenite
                                 error = "unexpected quote in unquoted csv field";
                                 return false;
                             }
-                            field.push_back(c);
                             ++position;
                         }
+                        field.assign(input.data() + start, position - start);
                         row.push_back(std::move(field));
                         if (position >= input.size())
                         {
@@ -1622,7 +1660,7 @@ namespace selenite
             return true;
         }
 
-        bool decode_form_component(const std::string& input, std::string& out, std::string& error)
+        bool decode_form_component(std::string_view input, std::string& out, std::string& error)
         {
             out.clear();
             out.reserve(input.size());
@@ -1663,7 +1701,7 @@ namespace selenite
                 || value == '.' || value == '~';
         }
 
-        void append_form_component(std::string& out, const std::string& input)
+        void append_form_component(std::string& out, std::string_view input)
         {
             static const char digits[] = "0123456789ABCDEF";
             for (unsigned char value : input)
@@ -1684,40 +1722,45 @@ namespace selenite
                 }
             }
         }
+
+        bool parse_form_urlencoded_view(std::string_view input, std::vector<std::pair<std::string, std::string>>& out, std::string& error)
+        {
+            out.clear();
+            std::size_t start = 0;
+            while (start <= input.size())
+            {
+                const std::size_t amp = input.find('&', start);
+                const std::size_t end = amp == std::string_view::npos ? input.size() : amp;
+                if (end > start)
+                {
+                    std::size_t equal = input.find('=', start);
+                    if (equal == std::string_view::npos || equal >= end)
+                    {
+                        equal = end;
+                    }
+                    const std::string_view raw_key = input.substr(start, equal - start);
+                    const std::string_view raw_value = equal < end ? input.substr(equal + 1, end - equal - 1) : std::string_view();
+                    std::string key;
+                    std::string value;
+                    if (!decode_form_component(raw_key, key, error) || !decode_form_component(raw_value, value, error))
+                    {
+                        return false;
+                    }
+                    out.emplace_back(std::move(key), std::move(value));
+                }
+                if (amp == std::string_view::npos)
+                {
+                    break;
+                }
+                start = amp + 1;
+            }
+            return true;
+        }
     } // namespace
 
     bool parse_form_urlencoded(const std::string& input, std::vector<std::pair<std::string, std::string>>& out, std::string& error)
     {
-        out.clear();
-        std::size_t start = 0;
-        while (start <= input.size())
-        {
-            const std::size_t amp = input.find('&', start);
-            const std::size_t end = amp == std::string::npos ? input.size() : amp;
-            if (end > start)
-            {
-                std::size_t equal = input.find('=', start);
-                if (equal == std::string::npos || equal >= end)
-                {
-                    equal = end;
-                }
-                const std::string raw_key = input.substr(start, equal - start);
-                const std::string raw_value = equal < end ? input.substr(equal + 1, end - equal - 1) : std::string();
-                std::string key;
-                std::string value;
-                if (!decode_form_component(raw_key, key, error) || !decode_form_component(raw_value, value, error))
-                {
-                    return false;
-                }
-                out.emplace_back(std::move(key), std::move(value));
-            }
-            if (amp == std::string::npos)
-            {
-                break;
-            }
-            start = amp + 1;
-        }
-        return true;
+        return parse_form_urlencoded_view(input, out, error);
     }
 
     bool json_encode_value(lua_State* L, int index, bool pretty, bool sort_keys, std::string& out, std::string& error, std::string* code)
@@ -2211,8 +2254,7 @@ namespace selenite
 
         std::vector<std::vector<std::string>> rows;
         std::string error;
-        const std::string input(data != nullptr ? data : "", length);
-        if (!parse_csv_rows(input, delimiter, rows, error))
+        if (!parse_csv_rows(std::string_view(data != nullptr ? data : "", length), delimiter, rows, error))
         {
             return fail(L, "csv_error", error);
         }
@@ -2265,7 +2307,7 @@ namespace selenite
                 {
                     lua_pushlstring(L, "", 0);
                 }
-                lua_settable(L, -3);
+                lua_rawset(L, -3);
             }
             lua_rawseti(L, -2, static_cast<int>(i));
         }
@@ -2320,7 +2362,7 @@ namespace selenite
         {
             return fail(L, "invalid_argument", "fields must be a table");
         }
-        std::vector<std::pair<std::string, std::string>> fields;
+        std::vector<std::pair<std::string_view, std::string_view>> fields;
         lua_pushnil(L);
         while (lua_next(L, 1) != 0)
         {
@@ -2334,7 +2376,11 @@ namespace selenite
                 lua_pop(L, 2);
                 return fail(L, "invalid_argument", "form field values must be strings");
             }
-            fields.emplace_back(read_lua_string(L, -2), read_lua_string(L, -1));
+            std::size_t key_length = 0;
+            std::size_t value_length = 0;
+            const char* key = lua_tolstring(L, -2, &key_length);
+            const char* value = lua_tolstring(L, -1, &value_length);
+            fields.emplace_back(std::string_view(key, key_length), std::string_view(value, value_length));
             lua_pop(L, 1);
         }
         std::sort(fields.begin(), fields.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
@@ -2363,7 +2409,7 @@ namespace selenite
         const char* data = lua_tolstring(L, 1, &length);
         std::vector<std::pair<std::string, std::string>> fields;
         std::string error;
-        if (!parse_form_urlencoded(std::string(data != nullptr ? data : "", length), fields, error))
+        if (!parse_form_urlencoded_view(std::string_view(data != nullptr ? data : "", length), fields, error))
         {
             return fail(L, "invalid_form", error);
         }
@@ -2372,7 +2418,7 @@ namespace selenite
         {
             lua_pushlstring(L, field.first.data(), field.first.size());
             lua_pushlstring(L, field.second.data(), field.second.size());
-            lua_settable(L, -3);
+            lua_rawset(L, -3);
         }
         return 1;
     }

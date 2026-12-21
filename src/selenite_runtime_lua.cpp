@@ -254,25 +254,6 @@ namespace selenite
         report_callback_error(L, source, lua_error_message(L, -1));
     }
 
-    void invoke_self(lua_State* L, const std::shared_ptr<Handle>& h, int ref, const std::function<int(lua_State*)>& push_args)
-    {
-        if (h->closed.load() || ref == LUA_NOREF || ref == LUA_REFNIL || h->self_ref == LUA_NOREF)
-        {
-            return;
-        }
-
-        int top = lua_gettop(L);
-        lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
-        if (!push_self_reference(L, h->self_ref))
-        {
-            lua_settop(L, top);
-            return;
-        }
-        int nargs = 1 + (push_args ? push_args(L) : 0);
-        pcall_callback(L, nargs, 0, "callback");
-        lua_settop(L, top);
-    }
-
     void dispatch_runtime_errors(lua_State* L, Runtime& rt, std::vector<CallbackError>& errors, bool requeue_remaining)
     {
         int handler_ref = rt.on_error_ref;

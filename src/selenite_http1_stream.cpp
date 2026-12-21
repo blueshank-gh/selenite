@@ -428,14 +428,13 @@ namespace selenite
             {
                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - dispatched_at).count();
                 const long remaining = timeout_ms - static_cast<long>(elapsed);
-                auto self = std::static_pointer_cast<Http1Stream>(shared_from_this());
                 if (remaining <= 0)
                 {
-                    self->handle_handler_timeout();
+                    handle_handler_timeout();
                 }
                 else
                 {
-                    arm_handler_timer(remaining, [self]() { self->handle_handler_timeout(); });
+                    arm_handler_timer(remaining);
                 }
             }
             notify_request_dispatched(conn);

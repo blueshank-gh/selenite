@@ -12,15 +12,15 @@ namespace selenite
 {
     namespace http_detail
     {
+        std::uint64_t timeout_deadline_ns(long ms)
+        {
+            return static_cast<std::uint64_t>(
+                       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count())
+                + static_cast<std::uint64_t>(ms) * 1000000ull;
+        }
+
         namespace
         {
-            std::uint64_t timeout_deadline_ns(long ms)
-            {
-                return static_cast<std::uint64_t>(
-                           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count())
-                    + static_cast<std::uint64_t>(ms) * 1000000ull;
-            }
-
             std::uint64_t steady_now_ns()
             {
                 return static_cast<std::uint64_t>(
@@ -87,6 +87,7 @@ namespace selenite
             }
             phase_deadline_ns.store(0, std::memory_order_relaxed);
             write_deadline_ns.store(0, std::memory_order_relaxed);
+            handler_deadline_ns.store(0, std::memory_order_relaxed);
         }
 
         asio::io_context& HttpConnection::io()
@@ -313,6 +314,79 @@ namespace selenite
                 {
                     streams.push_back(entry.second);
                 }
+            }
+        }
+
+        void HttpConnection::note_handler_deadline(std::uint64_t deadline)
+        {
+            if (deadline == 0)
+            {
+                return;
+            }
+            std::uint64_t current = handler_deadline_ns.load(std::memory_order_relaxed);
+            while (current == 0 || deadline < current)
+            {
+                if (handler_deadline_ns.compare_exchange_weak(current, deadline, std::memory_order_release, std::memory_order_relaxed))
+                {
+                    return;
+                }
+            }
+        }
+
+        void HttpConnection::process_handler_timeouts()
+        {
+            assert_on_io();
+            if (closed.load())
+            {
+                return;
+            }
+            std::shared_ptr<HttpStream> single;
+            std::vector<std::shared_ptr<HttpStream>> streams;
+            snapshot_active_streams(single, streams);
+            const std::uint64_t now = steady_now_ns();
+            auto handle_stream = [&](const std::shared_ptr<HttpStream>& stream_ptr) {
+                if (!stream_ptr || closed.load())
+                {
+                    return;
+                }
+                std::uint64_t deadline = stream_ptr->handler_deadline_ns.load(std::memory_order_acquire);
+                if (deadline != 0 && deadline <= now
+                    && stream_ptr->handler_deadline_ns.compare_exchange_strong(deadline, 0, std::memory_order_acq_rel))
+                {
+                    stream_ptr->handle_handler_timeout();
+                }
+            };
+            if (single)
+            {
+                handle_stream(single);
+            }
+            for (const auto& stream_ptr : streams)
+            {
+                handle_stream(stream_ptr);
+            }
+            std::uint64_t next = 0;
+            auto consider = [&](const std::shared_ptr<HttpStream>& stream_ptr) {
+                if (!stream_ptr)
+                {
+                    return;
+                }
+                const std::uint64_t deadline = stream_ptr->handler_deadline_ns.load(std::memory_order_acquire);
+                if (deadline != 0 && (next == 0 || deadline < next))
+                {
+                    next = deadline;
+                }
+            };
+            if (single)
+            {
+                consider(single);
+            }
+            for (const auto& stream_ptr : streams)
+            {
+                consider(stream_ptr);
+            }
+            if (next != 0)
+            {
+                note_handler_deadline(next);
             }
         }
 
@@ -589,6 +663,7 @@ namespace selenite
             }
             phase_deadline_ns.store(0, std::memory_order_relaxed);
             write_deadline_ns.store(0, std::memory_order_relaxed);
+            handler_deadline_ns.store(0, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lock(action_mutex);
                 actions.clear();
@@ -649,6 +724,7 @@ namespace selenite
             }
             phase_deadline_ns.store(0, std::memory_order_relaxed);
             write_deadline_ns.store(0, std::memory_order_relaxed);
+            handler_deadline_ns.store(0, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lock(action_mutex);
                 actions.clear();
@@ -682,6 +758,7 @@ namespace selenite
             closed.store(true);
             phase_deadline_ns.store(0, std::memory_order_relaxed);
             write_deadline_ns.store(0, std::memory_order_relaxed);
+            handler_deadline_ns.store(0, std::memory_order_relaxed);
             write_chunks.clear();
             active_write.clear();
             write_offset = 0;
@@ -1213,6 +1290,7 @@ namespace selenite
             }
             const std::uint64_t now = steady_now_ns();
             std::vector<std::shared_ptr<HttpConnection>> expired;
+            std::vector<std::shared_ptr<HttpConnection>> handler_expired;
             {
                 std::lock_guard<std::mutex> lock(connections_mutex);
                 for (const auto& conn : connections)
@@ -1232,9 +1310,16 @@ namespace selenite
                     {
                         is_expired = true;
                     }
+                    std::uint64_t handler = conn->handler_deadline_ns.load(std::memory_order_acquire);
+                    const bool handler_due = handler != 0 && handler <= now
+                        && conn->handler_deadline_ns.compare_exchange_strong(handler, 0, std::memory_order_acq_rel);
                     if (is_expired)
                     {
                         expired.push_back(conn);
+                    }
+                    else if (handler_due)
+                    {
+                        handler_expired.push_back(conn);
                     }
                 }
             }
@@ -1244,6 +1329,15 @@ namespace selenite
                     if (!connection.closed.load())
                     {
                         connection.close_now(true);
+                    }
+                });
+            }
+            for (const auto& conn : handler_expired)
+            {
+                conn->post_action([](HttpConnection& connection) {
+                    if (!connection.closed.load())
+                    {
+                        connection.process_handler_timeouts();
                     }
                 });
             }

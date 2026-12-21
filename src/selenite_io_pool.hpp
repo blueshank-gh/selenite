@@ -194,6 +194,7 @@ namespace selenite
 
         mutable std::mutex mutex_;
         std::vector<std::unique_ptr<RuntimeIoShard>> shards_;
+        std::atomic<std::size_t> worker_count_{ 1 };
         std::atomic<std::size_t> next_shard{ 0 };
         std::size_t cpu_budget_ = 1;
         RuntimeCpuPool* cpu_pool_ = nullptr;

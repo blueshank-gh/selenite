@@ -2110,14 +2110,7 @@ namespace selenite
                 return 0;
             }
             auto stream = std::make_shared<Http2Stream>(connection, conn->io(), stream_id, weak_from_this());
-            if (auto core = conn->lock_server())
-            {
-                stream->limits = *core->snapshot();
-            }
-            else
-            {
-                stream->limits = tunables;
-            }
+            stream->limits = tunables;
             conn->register_stream(stream);
             streams.emplace(stream_id, std::move(stream));
             return 0;
@@ -2676,14 +2669,13 @@ namespace selenite
             {
                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - dispatched_at).count();
                 const long remaining = timeout_ms - static_cast<long>(elapsed);
-                auto self = std::static_pointer_cast<Http2Stream>(stream.shared_from_this());
                 if (remaining <= 0)
                 {
-                    self->handle_handler_timeout();
+                    stream.handle_handler_timeout();
                 }
                 else
                 {
-                    stream.arm_handler_timer(remaining, [self]() { self->handle_handler_timeout(); });
+                    stream.arm_handler_timer(remaining);
                 }
             }
         }

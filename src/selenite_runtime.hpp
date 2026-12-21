@@ -15,12 +15,14 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -213,6 +215,94 @@ namespace selenite
         std::vector<StabilizedEvent> events;
     };
 
+    template<typename T, std::size_t BlockSize> class ChunkedQueue
+    {
+    public:
+        bool empty() const
+        {
+            return size_ == 0;
+        }
+
+        std::size_t size() const
+        {
+            return size_;
+        }
+
+        void push_back(T&& value)
+        {
+            if (blocks_.empty() || blocks_.back()->tail == BlockSize)
+            {
+                if (spare_)
+                {
+                    blocks_.push_back(std::move(spare_));
+                }
+                else
+                {
+                    blocks_.push_back(std::make_unique<Block>());
+                }
+            }
+            Block& block = *blocks_.back();
+            block.slots[block.tail].emplace(std::move(value));
+            ++block.tail;
+            ++size_;
+        }
+
+        T& front()
+        {
+            Block& block = *blocks_.front();
+            return *block.slots[block.head];
+        }
+
+        void pop_front()
+        {
+            Block& block = *blocks_.front();
+            block.slots[block.head].reset();
+            ++block.head;
+            --size_;
+            if (block.head == block.tail)
+            {
+                if (!spare_)
+                {
+                    auto spare = std::move(blocks_.front());
+                    blocks_.pop_front();
+                    spare->head = 0;
+                    spare->tail = 0;
+                    spare_ = std::move(spare);
+                }
+                else
+                {
+                    blocks_.pop_front();
+                }
+            }
+        }
+
+        void clear()
+        {
+            for (auto& block : blocks_)
+            {
+                for (std::size_t i = block->head; i < block->tail; ++i)
+                {
+                    block->slots[i].reset();
+                }
+            }
+            blocks_.clear();
+            spare_.reset();
+            size_ = 0;
+        }
+
+    private:
+        struct Block
+        {
+            std::array<std::optional<T>, BlockSize> slots;
+            std::size_t head = 0;
+            std::size_t tail = 0;
+        };
+
+        std::deque<std::unique_ptr<Block>> blocks_;
+        std::unique_ptr<Block> spare_;
+        std::size_t size_ = 0;
+    };
+
     struct TaskState : std::enable_shared_from_this<TaskState>
     {
         std::uint64_t id = 0;
@@ -239,16 +329,18 @@ namespace selenite
         std::thread::id owner_thread_id;
 
         std::mutex queue_mutex;
-        std::deque<RuntimeCallback> queue;
-        std::deque<RuntimeCallback> completion_queue;
-        std::deque<StabilizedEvent> event_queue;
-        std::deque<StabilizedEvent> completion_event_queue;
+        ChunkedQueue<RuntimeCallback, 64> queue;
+        ChunkedQueue<RuntimeCallback, 64> completion_queue;
+        ChunkedQueue<StabilizedEvent, 32> event_queue;
+        ChunkedQueue<StabilizedEvent, 32> completion_event_queue;
         DrainStorage drain_storage;
         bool draining = false;
-        std::size_t queue_capacity = k_default_queue_capacity;
+        std::atomic<std::size_t> queue_capacity{ k_default_queue_capacity };
+        std::size_t queued_size = 0;
+        std::size_t completion_size = 0;
         std::atomic<std::size_t> pump_max_events_{ k_default_max_events };
         std::atomic<std::size_t> pump_max_tasks_{ k_default_max_tasks };
-        queue_overflow_mode overflow_mode = queue_overflow_mode::drop;
+        std::atomic<queue_overflow_mode> overflow_mode{ queue_overflow_mode::drop };
         std::atomic<std::size_t> dropped{ 0 };
         std::atomic<bool> last_error_queue_full{ false };
         std::atomic<bool> closed{ false };
@@ -266,16 +358,18 @@ namespace selenite
         std::atomic<std::size_t> errors_dropped{ 0 };
         std::atomic<std::size_t> errors_total{ 0 };
         std::condition_variable queue_cv;
-        std::size_t queue_waiters = 0;
+        std::atomic<std::size_t> queue_waiters{ 0 };
         int on_error_ref = LUA_NOREF;
 
         std::mutex handles_mutex;
         std::unordered_map<std::uint64_t, std::shared_ptr<Handle>> handles;
+        std::atomic<std::size_t> handle_count_value{ 0 };
         std::atomic<std::uint64_t> next_id{ 1 };
         std::atomic<std::uint64_t> next_generation{ 1 };
 
         std::mutex aux_mutex;
         std::unordered_map<std::uint64_t, std::shared_ptr<AuxHandle>> aux_handles;
+        std::atomic<std::size_t> aux_handle_count_value{ 0 };
 
         std::mutex event_targets_mutex;
         std::unordered_map<std::uint64_t, std::shared_ptr<EventTargetBase>> event_targets;
@@ -299,6 +393,7 @@ namespace selenite
 
         std::mutex gc_cleanup_mutex;
         std::vector<std::function<void(lua_State*)>> gc_cleanups;
+        std::atomic<bool> gc_cleanups_pending{ false };
 
         std::shared_ptr<TaskState> start_task(
             lua_State* L, int nargs, std::function<void(lua_State*, lua_State*)> on_complete,
@@ -399,13 +494,35 @@ namespace selenite
     bool push_self_reference(lua_State* L, int ref);
     void unref_self_reference(lua_State* L, int& ref);
     void unref_all(lua_State* L, Handle& h);
-    void invoke_self(lua_State* L, const std::shared_ptr<Handle>& h, int ref, const std::function<int(lua_State*)>& push_args);
     void push_error_table(lua_State* L, const char* code, const std::string& message);
     std::string lua_error_message(lua_State* L, int index);
     bool pcall_callback(lua_State* L, int nargs, int nresults, const char* source);
     void report_callback_error(lua_State* L, const char* source, const char* message);
     void report_callback_error(lua_State* L, const char* source, const std::string& message);
     void report_callback_error(lua_State* L, const char* source);
+
+    template<typename PushArgs> inline void invoke_self(lua_State* L, const std::shared_ptr<Handle>& h, int ref, PushArgs&& push_args)
+    {
+        if (h->closed.load() || ref == LUA_NOREF || ref == LUA_REFNIL || h->self_ref == LUA_NOREF)
+        {
+            return;
+        }
+
+        int top = lua_gettop(L);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+        if (!push_self_reference(L, h->self_ref))
+        {
+            lua_settop(L, top);
+            return;
+        }
+        int nargs = 1;
+        if constexpr (!std::is_same_v<std::decay_t<PushArgs>, std::nullptr_t>)
+        {
+            nargs += push_args(L);
+        }
+        pcall_callback(L, nargs, 0, "callback");
+        lua_settop(L, top);
+    }
 
     void raw_setup_metatable(lua_State* L);
     void push_handle_userdata(lua_State* L, const std::shared_ptr<Handle>& h, bool weak = true);

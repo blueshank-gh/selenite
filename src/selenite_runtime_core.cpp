@@ -361,6 +361,7 @@ namespace selenite
             else
             {
                 gc_cleanups.push_back(std::move(fn));
+                gc_cleanups_pending.store(true, std::memory_order_release);
             }
         }
         if (abandoned)
@@ -371,10 +372,15 @@ namespace selenite
 
     void Runtime::drain_gc_cleanups(lua_State* L)
     {
+        if (!gc_cleanups_pending.load(std::memory_order_acquire))
+        {
+            return;
+        }
         std::vector<std::function<void(lua_State*)>> tasks;
         {
             std::lock_guard<std::mutex> lock(gc_cleanup_mutex);
             tasks.swap(gc_cleanups);
+            gc_cleanups_pending.store(false, std::memory_order_release);
         }
         for (auto& task : tasks)
         {
@@ -387,10 +393,15 @@ namespace selenite
 
     void Runtime::abandon_gc_cleanups()
     {
+        if (!gc_cleanups_pending.load(std::memory_order_acquire))
+        {
+            return;
+        }
         std::vector<std::function<void(lua_State*)>> tasks;
         {
             std::lock_guard<std::mutex> lock(gc_cleanup_mutex);
             tasks.swap(gc_cleanups);
+            gc_cleanups_pending.store(false, std::memory_order_release);
         }
         for (auto& task : tasks)
         {
@@ -542,6 +553,8 @@ namespace selenite
             completion_queue.clear();
             event_queue.clear();
             completion_event_queue.clear();
+            queued_size = 0;
+            completion_size = 0;
         }
 
         {
@@ -561,6 +574,7 @@ namespace selenite
         {
             std::lock_guard<std::mutex> lock(handles_mutex);
             handles.clear();
+            handle_count_value.store(0, std::memory_order_release);
         }
         for (auto& h : live)
         {
@@ -573,6 +587,7 @@ namespace selenite
         {
             std::lock_guard<std::mutex> lock(aux_mutex);
             aux_handles.clear();
+            aux_handle_count_value.store(0, std::memory_order_release);
         }
         {
             std::vector<int> refs;
@@ -641,21 +656,22 @@ namespace selenite
             {
                 return false;
             }
-            if (queue.size() + event_queue.size() >= queue_capacity)
+            if (queue.size() + event_queue.size() >= queue_capacity.load(std::memory_order_relaxed))
             {
                 ++dropped;
-                if (overflow_mode == queue_overflow_mode::error)
+                if (overflow_mode.load(std::memory_order_relaxed) == queue_overflow_mode::error)
                 {
                     last_error_queue_full.store(true);
                 }
                 return false;
             }
             queue.push_back(std::move(fn));
-            notify = queue_waiters != 0;
+            ++queued_size;
+            notify = queue_waiters.load(std::memory_order_relaxed) != 0;
         }
         if (notify)
         {
-            queue_cv.notify_all();
+            queue_cv.notify_one();
         }
         return true;
     }
@@ -674,21 +690,22 @@ namespace selenite
             {
                 return false;
             }
-            if (queue.size() + event_queue.size() >= queue_capacity)
+            if (queue.size() + event_queue.size() >= queue_capacity.load(std::memory_order_relaxed))
             {
                 ++dropped;
-                if (overflow_mode == queue_overflow_mode::error)
+                if (overflow_mode.load(std::memory_order_relaxed) == queue_overflow_mode::error)
                 {
                     last_error_queue_full.store(true);
                 }
                 return false;
             }
             event_queue.push_back(std::move(event));
-            notify = queue_waiters != 0;
+            ++queued_size;
+            notify = queue_waiters.load(std::memory_order_relaxed) != 0;
         }
         if (notify)
         {
-            queue_cv.notify_all();
+            queue_cv.notify_one();
         }
         return true;
     }
@@ -703,11 +720,12 @@ namespace selenite
                 return false;
             }
             completion_queue.push_back(std::move(fn));
-            notify = queue_waiters != 0;
+            ++completion_size;
+            notify = queue_waiters.load(std::memory_order_relaxed) != 0;
         }
         if (notify)
         {
-            queue_cv.notify_all();
+            queue_cv.notify_one();
         }
         return true;
     }
@@ -727,11 +745,12 @@ namespace selenite
                 return false;
             }
             completion_event_queue.push_back(std::move(event));
-            notify = queue_waiters != 0;
+            ++completion_size;
+            notify = queue_waiters.load(std::memory_order_relaxed) != 0;
         }
         if (notify)
         {
-            queue_cv.notify_all();
+            queue_cv.notify_one();
         }
         return true;
     }
@@ -769,6 +788,8 @@ namespace selenite
             {
                 storage->events.reserve(reserve_target);
             }
+            std::size_t taken_queued = 0;
+            std::size_t taken_completions = 0;
             std::size_t take = max_events;
             while (take > 0 && (!completion_event_queue.empty() || !completion_queue.empty()))
             {
@@ -777,12 +798,14 @@ namespace selenite
                     storage->completion_events.push_back(std::move(completion_event_queue.front()));
                     completion_event_queue.pop_front();
                     --take;
+                    ++taken_completions;
                 }
                 if (take > 0 && !completion_queue.empty())
                 {
                     storage->completion_callbacks.push_back(std::move(completion_queue.front()));
                     completion_queue.pop_front();
                     --take;
+                    ++taken_completions;
                 }
             }
             while (take > 0 && (!event_queue.empty() || !queue.empty()))
@@ -792,14 +815,18 @@ namespace selenite
                     storage->events.push_back(std::move(event_queue.front()));
                     event_queue.pop_front();
                     --take;
+                    ++taken_queued;
                 }
                 if (take > 0 && !queue.empty())
                 {
                     storage->callbacks.push_back(std::move(queue.front()));
                     queue.pop_front();
                     --take;
+                    ++taken_queued;
                 }
             }
+            queued_size -= taken_queued;
+            completion_size -= taken_completions;
         }
         std::size_t executed = 0;
         bool stopped = false;
@@ -908,14 +935,20 @@ namespace selenite
         {
             h->runtime_keepalive = std::move(self);
         }
-        handles[h->id] = h;
+        if (handles.insert_or_assign(h->id, h).second)
+        {
+            handle_count_value.fetch_add(1, std::memory_order_release);
+        }
     }
 
     void Runtime::remove_handle(std::uint64_t id, lua_State* L)
     {
         {
             std::lock_guard<std::mutex> lock(handles_mutex);
-            handles.erase(id);
+            if (handles.erase(id) != 0)
+            {
+                handle_count_value.fetch_sub(1, std::memory_order_release);
+            }
         }
         std::vector<int> refs;
         {
@@ -960,14 +993,20 @@ namespace selenite
         {
             h->runtime_keepalive = std::move(self);
         }
-        aux_handles[h->id] = h;
+        if (aux_handles.insert_or_assign(h->id, h).second)
+        {
+            aux_handle_count_value.fetch_add(1, std::memory_order_release);
+        }
     }
 
     void Runtime::remove_aux_handle(std::uint64_t id, lua_State* L)
     {
         {
             std::lock_guard<std::mutex> lock(aux_mutex);
-            aux_handles.erase(id);
+            if (aux_handles.erase(id) != 0)
+            {
+                aux_handle_count_value.fetch_sub(1, std::memory_order_release);
+            }
         }
         std::vector<int> refs;
         {
@@ -1166,27 +1205,25 @@ namespace selenite
 
     std::size_t Runtime::handle_count()
     {
-        std::lock_guard<std::mutex> lock(handles_mutex);
-        return handles.size() + aux_handle_count();
+        return handle_count_value.load(std::memory_order_acquire) + aux_handle_count_value.load(std::memory_order_acquire);
     }
 
     std::size_t Runtime::aux_handle_count()
     {
-        std::lock_guard<std::mutex> lock(aux_mutex);
-        return aux_handles.size();
+        return aux_handle_count_value.load(std::memory_order_acquire);
     }
 
     std::size_t Runtime::queued_count()
     {
         std::lock_guard<std::mutex> lock(queue_mutex);
-        return queue.size() + event_queue.size();
+        return queued_size;
     }
 
     void Runtime::configure(std::size_t capacity, queue_overflow_mode mode)
     {
         std::lock_guard<std::mutex> lock(queue_mutex);
-        queue_capacity = capacity;
-        overflow_mode = mode;
+        queue_capacity.store(capacity, std::memory_order_relaxed);
+        overflow_mode.store(mode, std::memory_order_relaxed);
     }
 
     void Runtime::configure_pump(std::size_t max_events, std::size_t max_tasks)
@@ -1231,7 +1268,7 @@ namespace selenite
             return true;
         }
         auto ready = [&]() { return closed.load() || has_work(); };
-        ++queue_waiters;
+        queue_waiters.fetch_add(1, std::memory_order_relaxed);
         if (has_timeout)
         {
             queue_cv.wait_until(lock, deadline, ready);
@@ -1240,7 +1277,7 @@ namespace selenite
         {
             queue_cv.wait(lock, ready);
         }
-        --queue_waiters;
+        queue_waiters.fetch_sub(1, std::memory_order_relaxed);
         return !closed.load() && has_work();
     }
 
@@ -1256,14 +1293,12 @@ namespace selenite
 
     std::size_t Runtime::capacity()
     {
-        std::lock_guard<std::mutex> lock(queue_mutex);
-        return queue_capacity;
+        return queue_capacity.load(std::memory_order_relaxed);
     }
 
     queue_overflow_mode Runtime::overflow_mode_value()
     {
-        std::lock_guard<std::mutex> lock(queue_mutex);
-        return overflow_mode;
+        return overflow_mode.load(std::memory_order_relaxed);
     }
 
     RuntimeStats Runtime::stats()
@@ -1271,12 +1306,12 @@ namespace selenite
         RuntimeStats out;
         {
             std::lock_guard<std::mutex> lock(queue_mutex);
-            out.queued = queue.size() + event_queue.size();
-            out.completions = completion_queue.size() + completion_event_queue.size();
-            out.capacity = queue_capacity;
+            out.queued = queued_size;
+            out.completions = completion_size;
+            out.capacity = queue_capacity.load(std::memory_order_relaxed);
             out.max_events = pump_max_events_.load(std::memory_order_relaxed);
             out.max_tasks = pump_max_tasks_.load(std::memory_order_relaxed);
-            out.overflow = overflow_mode;
+            out.overflow = overflow_mode.load(std::memory_order_relaxed);
         }
         out.dropped = dropped.load();
         out.last_error_queue_full = last_error_queue_full.load();
@@ -1319,13 +1354,17 @@ namespace selenite
         }
         if (accepted)
         {
-            queue_cv.notify_all();
+            queue_cv.notify_one();
         }
         return accepted;
     }
 
     std::vector<CallbackError> Runtime::take_errors()
     {
+        if (errors_pending.load(std::memory_order_acquire) == 0)
+        {
+            return {};
+        }
         std::lock_guard<std::mutex> lock(errors_mutex);
         std::vector<CallbackError> out;
         out.swap(errors);

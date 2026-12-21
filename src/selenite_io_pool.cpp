@@ -861,8 +861,7 @@ namespace selenite
 
     std::size_t RuntimeIoPool::worker_count() const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return shards_.size();
+        return worker_count_.load(std::memory_order_acquire);
     }
 
     std::size_t RuntimeIoPool::cpu_budget() const
@@ -1071,6 +1070,7 @@ namespace selenite
                     shards_.push_back(std::move(entry));
                 }
             }
+            worker_count_.store(shards_.size(), std::memory_order_release);
             next_shard.store(0);
         }
 

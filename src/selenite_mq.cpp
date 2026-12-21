@@ -106,6 +106,7 @@ namespace selenite
             int on_error_ref = LUA_NOREF;
             int on_reconnect_ref = LUA_NOREF;
             std::vector<std::shared_ptr<MqSubscription>> subscriptions;
+            std::vector<std::shared_ptr<MqSubscription>> dispatch_snapshot;
 
             std::atomic<bool> connected{ false };
             std::atomic<bool> io_closed{ false };
@@ -365,8 +366,8 @@ namespace selenite
             }
             if (auto* event = std::get_if<MqMessageEvent>(&payload))
             {
-                std::vector<std::shared_ptr<MqSubscription>> snapshot = client->subscriptions;
-                for (auto& sub : snapshot)
+                client->dispatch_snapshot.assign(client->subscriptions.begin(), client->subscriptions.end());
+                for (auto& sub : client->dispatch_snapshot)
                 {
                     if (!sub || !sub->active || sub->self_ref == LUA_NOREF)
                     {

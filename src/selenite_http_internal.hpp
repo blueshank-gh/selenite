@@ -26,6 +26,7 @@ namespace selenite
 
     namespace http_detail
     {
+        std::uint64_t timeout_deadline_ns(long ms);
         std::string to_lower(std::string value);
         std::string trim_ows(const std::string& value);
         std::vector<std::string> split_tokens(const std::string& value);
@@ -155,7 +156,7 @@ namespace selenite
             std::function<void()> drain_callback;
             bool drain_pending = false;
             asio::io_context* stream_io = nullptr;
-            std::unique_ptr<asio::steady_timer> handler_timer;
+            std::atomic<std::uint64_t> handler_deadline_ns{ 0 };
             std::shared_ptr<StreamCompressionPipeline> compression_pipeline;
             std::mutex cpu_mutex;
             std::shared_ptr<RuntimeCpuCancel> cpu_cancel;
@@ -185,10 +186,11 @@ namespace selenite
             void notify_close();
             void notify_timeout();
             virtual void notify_drain();
+            virtual void handle_handler_timeout() = 0;
             void assert_on_io() const;
             std::shared_ptr<HttpConnection> lock_connection() const;
             std::shared_ptr<HttpServerCore> lock_server() const;
-            void arm_handler_timer(long ms, std::function<void()> on_timeout);
+            void arm_handler_timer(long ms);
             void cancel_handler_timer();
             void set_cpu_cancel(const std::shared_ptr<RuntimeCpuCancel>& cancel);
             void clear_cpu_cancel();
@@ -291,7 +293,7 @@ namespace selenite
             void exchange_send_internal(HttpConnection& conn, int status, const HttpHeaderList& headers, const std::string& body);
             void send_simple_error(HttpConnection& conn, int status, const std::string& body);
             void send_informational(int status);
-            void handle_handler_timeout();
+            void handle_handler_timeout() override;
             void notify_request_dispatched(HttpConnection& conn);
 
         protected:
@@ -361,6 +363,7 @@ namespace selenite
             asio::io_context& io_context;
             std::atomic<std::uint64_t> phase_deadline_ns{ 0 };
             std::atomic<std::uint64_t> write_deadline_ns{ 0 };
+            std::atomic<std::uint64_t> handler_deadline_ns{ 0 };
 
             std::vector<std::string> write_chunks;
             std::string active_write;
@@ -400,6 +403,8 @@ namespace selenite
             bool is_stream_active(const HttpStream* raw) const;
             std::vector<std::shared_ptr<HttpStream>> take_active_streams();
             void snapshot_active_streams(std::shared_ptr<HttpStream>& single, std::vector<std::shared_ptr<HttpStream>>& streams) const;
+            void note_handler_deadline(std::uint64_t deadline);
+            void process_handler_timeouts();
 
             bool can_buffer_bytes(std::size_t bytes);
             void append_output(std::string data);

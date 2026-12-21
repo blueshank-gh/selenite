@@ -128,7 +128,7 @@ namespace selenite
 
             void dispatch_request();
             void complete_request_decode(RequestDecodeOutcome outcome, std::string& decoded, std::size_t compressed_size) override;
-            void handle_handler_timeout();
+            void handle_handler_timeout() override;
             void reset_outbound();
             void release_outbound_bytes();
 

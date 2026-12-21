@@ -151,12 +151,6 @@ namespace selenite
             bool dispatch_event(Runtime& runtime, const std::shared_ptr<AuxHandle>& self, EventPayload& payload, lua_State* L) override;
         };
 
-        struct RpcMethodEntry
-        {
-            std::string name;
-            int ref = LUA_NOREF;
-        };
-
         struct RpcServerState;
         struct RpcRequestState;
 
@@ -166,7 +160,7 @@ namespace selenite
         {
             std::shared_ptr<HttpServer> server;
             std::atomic<bool> closing{ false };
-            std::vector<RpcMethodEntry> methods;
+            std::unordered_map<std::string, int> methods;
             std::string path = "/";
             long max_body_bytes = k_default_max_body_bytes;
             long handler_timeout_ms = k_handler_wait_ms;
@@ -193,7 +187,7 @@ namespace selenite
                 unref_self_reference(L, self_ref);
                 for (auto& entry : methods)
                 {
-                    unref_ref(L, entry.ref);
+                    unref_ref(L, entry.second);
                 }
                 methods.clear();
             }

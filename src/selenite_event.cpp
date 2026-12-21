@@ -234,7 +234,7 @@ namespace selenite
                 }
                 else
                 {
-                    const EventTarget target = event_target(event.payload);
+                    const EventTarget& target = payload.target;
                     if (target.kind == EventTargetKind::aux_handle)
                     {
                         std::shared_ptr<AuxHandle> aux = resolve_aux_event(runtime, target);

@@ -34,46 +34,31 @@ namespace selenite
     {
         int find_rpc_method(const RpcServerState& state, const std::string& name)
         {
-            for (const auto& entry : state.methods)
-            {
-                if (entry.name == name)
-                {
-                    return entry.ref;
-                }
-            }
-            return LUA_NOREF;
+            const auto it = state.methods.find(name);
+            return it == state.methods.end() ? LUA_NOREF : it->second;
         }
 
         bool add_rpc_method(lua_State* L, RpcServerState& state, const std::string& name, int ref)
         {
-            for (auto& entry : state.methods)
+            auto [it, inserted] = state.methods.emplace(name, ref);
+            if (!inserted)
             {
-                if (entry.name == name)
-                {
-                    unref_ref(L, entry.ref);
-                    entry.ref = ref;
-                    return true;
-                }
+                unref_ref(L, it->second);
+                it->second = ref;
             }
-            RpcMethodEntry entry;
-            entry.name = name;
-            entry.ref = ref;
-            state.methods.push_back(std::move(entry));
             return true;
         }
 
         bool remove_rpc_method(lua_State* L, RpcServerState& state, const std::string& name)
         {
-            for (auto it = state.methods.begin(); it != state.methods.end(); ++it)
+            const auto it = state.methods.find(name);
+            if (it == state.methods.end())
             {
-                if (it->name == name)
-                {
-                    unref_ref(L, it->ref);
-                    state.methods.erase(it);
-                    return true;
-                }
+                return false;
             }
-            return false;
+            unref_ref(L, it->second);
+            state.methods.erase(it);
+            return true;
         }
 
         bool load_rpc_methods(lua_State* L, int index, RpcServerState& state)

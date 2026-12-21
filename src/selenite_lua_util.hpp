@@ -430,12 +430,13 @@ namespace selenite
             lua_createtable(L, 0, static_cast<int>(headers.size()));
             for (const auto& entry : headers)
             {
+                lua_pushlstring(L, entry.first.data(), entry.first.size());
                 push_string(L, entry.second);
-                lua_setfield(L, -2, entry.first.c_str());
+                lua_rawset(L, -3);
             }
         }
 
-        inline void call_ref(lua_State* L, int ref, const std::function<int(lua_State*)>& push_args)
+        template<typename PushArgs> inline void call_ref(lua_State* L, int ref, PushArgs&& push_args)
         {
             if (ref == LUA_NOREF || ref == LUA_REFNIL)
             {
@@ -443,12 +444,16 @@ namespace selenite
             }
             int top = lua_gettop(L);
             lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
-            int nargs = push_args ? push_args(L) : 0;
+            int nargs = 0;
+            if constexpr (!std::is_same_v<std::decay_t<PushArgs>, std::nullptr_t>)
+            {
+                nargs = push_args(L);
+            }
             pcall_callback(L, nargs, 0, "callback");
             lua_settop(L, top);
         }
 
-        inline void invoke_aux_self(lua_State* L, const std::shared_ptr<AuxHandle>& h, int ref, const std::function<int(lua_State*)>& push_args)
+        template<typename PushArgs> inline void invoke_aux_self(lua_State* L, const std::shared_ptr<AuxHandle>& h, int ref, PushArgs&& push_args)
         {
             if (h->closed.load() || ref == LUA_NOREF || ref == LUA_REFNIL || h->self_ref == LUA_NOREF)
             {
@@ -461,7 +466,11 @@ namespace selenite
                 lua_settop(L, top);
                 return;
             }
-            int nargs = 1 + (push_args ? push_args(L) : 0);
+            int nargs = 1;
+            if constexpr (!std::is_same_v<std::decay_t<PushArgs>, std::nullptr_t>)
+            {
+                nargs += push_args(L);
+            }
             pcall_callback(L, nargs, 0, "callback");
             lua_settop(L, top);
         }
