@@ -98,6 +98,7 @@ namespace selenite
         std::uint64_t id = 0;
         std::uint64_t generation = 0;
         std::weak_ptr<Runtime> runtime;
+        std::shared_ptr<Runtime> runtime_keepalive;
         std::atomic<bool> closed{ false };
         bool gc_cleanup = true;
         int self_ref = LUA_NOREF;
@@ -123,6 +124,7 @@ namespace selenite
         std::uint64_t id = 0;
         std::uint64_t generation = 0;
         std::weak_ptr<Runtime> runtime;
+        std::shared_ptr<Runtime> runtime_keepalive;
         std::atomic<bool> closed{ false };
 
         // Owner-thread only. Registry references created with luaL_ref.

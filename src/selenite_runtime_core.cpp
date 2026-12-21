@@ -871,6 +871,10 @@ namespace selenite
         {
             h->generation = next_generation.fetch_add(1);
         }
+        if (auto self = weak_from_this().lock())
+        {
+            h->runtime_keepalive = std::move(self);
+        }
         handles[h->id] = h;
     }
 
@@ -918,6 +922,10 @@ namespace selenite
         if (h->generation == 0)
         {
             h->generation = next_generation.fetch_add(1);
+        }
+        if (auto self = weak_from_this().lock())
+        {
+            h->runtime_keepalive = std::move(self);
         }
         aux_handles[h->id] = h;
     }
