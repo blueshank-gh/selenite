@@ -550,9 +550,35 @@ namespace selenite
                 return;
             }
             writing = true;
-            auto data = write_queue.front();
+            constexpr std::size_t kCoalesceLimit = 64 * 1024;
+            std::size_t take_count = 1;
+            std::size_t take_bytes = write_queue.front()->size();
+            while (take_count < write_queue.size())
+            {
+                const std::size_t part_bytes = write_queue[take_count]->size();
+                if (take_bytes + part_bytes > kCoalesceLimit)
+                {
+                    break;
+                }
+                take_bytes += part_bytes;
+                ++take_count;
+            }
+            std::shared_ptr<std::string> data;
+            if (take_count == 1)
+            {
+                data = write_queue.front();
+            }
+            else
+            {
+                data = std::make_shared<std::string>();
+                data->reserve(take_bytes);
+                for (std::size_t index = 0; index < take_count; ++index)
+                {
+                    data->append(*write_queue[index]);
+                }
+            }
             auto self = shared_from_this();
-            stream->async_write(asio::buffer(*data), [self, data](const asio::error_code& ec, std::size_t) {
+            stream->async_write(asio::buffer(*data), [self, data, take_count](const asio::error_code& ec, std::size_t) {
                 if (ec)
                 {
                     if (self->io_closed.load() || self->closed.load())
@@ -566,7 +592,7 @@ namespace selenite
                 {
                     return;
                 }
-                if (!self->write_queue.empty())
+                for (std::size_t index = 0; index < take_count && !self->write_queue.empty(); ++index)
                 {
                     self->write_queue.pop_front();
                 }
@@ -690,6 +716,8 @@ namespace selenite
                                 self->terminate("connect_error", connect_ec.message(), false);
                                 return;
                             }
+                            asio::error_code option_ec;
+                            socket->set_option(asio::ip::tcp::no_delay(true), option_ec);
                             self->after_tcp_connect(std::move(*socket));
                         });
                 });
@@ -1045,9 +1073,35 @@ namespace selenite
                 return;
             }
             writing = true;
-            auto data = write_queue.front();
+            constexpr std::size_t kCoalesceLimit = 64 * 1024;
+            std::size_t take_count = 1;
+            std::size_t take_bytes = write_queue.front()->size();
+            while (take_count < write_queue.size())
+            {
+                const std::size_t part_bytes = write_queue[take_count]->size();
+                if (take_bytes + part_bytes > kCoalesceLimit)
+                {
+                    break;
+                }
+                take_bytes += part_bytes;
+                ++take_count;
+            }
+            std::shared_ptr<std::string> data;
+            if (take_count == 1)
+            {
+                data = write_queue.front();
+            }
+            else
+            {
+                data = std::make_shared<std::string>();
+                data->reserve(take_bytes);
+                for (std::size_t index = 0; index < take_count; ++index)
+                {
+                    data->append(*write_queue[index]);
+                }
+            }
             auto self = shared_from_this();
-            stream->async_write(asio::buffer(*data), [self, data](const asio::error_code& ec, std::size_t) {
+            stream->async_write(asio::buffer(*data), [self, data, take_count](const asio::error_code& ec, std::size_t) {
                 if (ec)
                 {
                     if (self->io_closed.load() || self->closed.load())
@@ -1061,7 +1115,7 @@ namespace selenite
                 {
                     return;
                 }
-                if (!self->write_queue.empty())
+                for (std::size_t index = 0; index < take_count && !self->write_queue.empty(); ++index)
                 {
                     self->write_queue.pop_front();
                 }
@@ -1252,6 +1306,8 @@ namespace selenite
                                 self->terminate("connect_error", connect_ec.message(), false);
                                 return;
                             }
+                            asio::error_code option_ec;
+                            socket->set_option(asio::ip::tcp::no_delay(true), option_ec);
                             self->after_tcp_connect(std::move(*socket));
                         });
                 });

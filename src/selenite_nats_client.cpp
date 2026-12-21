@@ -779,8 +779,34 @@ namespace selenite
                 return;
             }
             auto self = shared_from_this();
-            auto buffer = write_queue.front();
-            async_write_all(asio::buffer(*buffer), [self, buffer](const asio::error_code& ec, std::size_t) {
+            constexpr std::size_t kCoalesceLimit = 64 * 1024;
+            std::size_t take_count = 1;
+            std::size_t take_bytes = write_queue.front()->size();
+            while (take_count < write_queue.size())
+            {
+                const std::size_t part_bytes = write_queue[take_count]->size();
+                if (take_bytes + part_bytes > kCoalesceLimit)
+                {
+                    break;
+                }
+                take_bytes += part_bytes;
+                ++take_count;
+            }
+            std::shared_ptr<std::string> buffer;
+            if (take_count == 1)
+            {
+                buffer = write_queue.front();
+            }
+            else
+            {
+                buffer = std::make_shared<std::string>();
+                buffer->reserve(take_bytes);
+                for (std::size_t index = 0; index < take_count; ++index)
+                {
+                    buffer->append(*write_queue[index]);
+                }
+            }
+            async_write_all(asio::buffer(*buffer), [self, buffer, take_count](const asio::error_code& ec, std::size_t) {
                 if (ec)
                 {
                     if (ec == asio::error::operation_aborted)
@@ -790,7 +816,7 @@ namespace selenite
                     self->terminate("io_error", ec.message(), self->connected.load());
                     return;
                 }
-                if (!self->write_queue.empty())
+                for (std::size_t index = 0; index < take_count && !self->write_queue.empty(); ++index)
                 {
                     self->write_queue.pop_front();
                 }
@@ -1700,6 +1726,8 @@ namespace selenite
                                 self->terminate("connect_error", connect_ec.message(), false);
                                 return;
                             }
+                            asio::error_code option_ec;
+                            self->tcp_socket.set_option(asio::ip::tcp::no_delay(true), option_ec);
                             self->after_tcp_connect();
                         });
                 });

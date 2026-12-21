@@ -359,7 +359,6 @@ namespace selenite
             asio::steady_timer write_timer;
 
             std::vector<std::string> write_chunks;
-            std::size_t write_head = 0;
             std::string active_write;
             std::size_t write_offset = 0;
             bool writing = false;

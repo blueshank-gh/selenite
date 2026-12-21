@@ -613,17 +613,44 @@ namespace selenite
 
     void Handle::do_write()
     {
-        if (write_head >= write_queue.size())
+        if (write_queue.empty())
         {
             writing = false;
             return;
         }
-        active_write = std::move(write_queue[write_head]);
-        ++write_head;
-        if (write_head == write_queue.size())
+        constexpr std::size_t kCoalesceLimit = 64 * 1024;
+        std::size_t take_count = 0;
+        std::size_t take_bytes = 0;
+        while (take_count < write_queue.size())
+        {
+            const std::size_t part_bytes = write_queue[take_count].size();
+            if (take_count > 0 && take_bytes + part_bytes > kCoalesceLimit)
+            {
+                break;
+            }
+            take_bytes += part_bytes;
+            ++take_count;
+        }
+        if (take_count == 1)
+        {
+            active_write = std::move(write_queue.front());
+        }
+        else
+        {
+            active_write.clear();
+            active_write.reserve(take_bytes);
+            for (std::size_t index = 0; index < take_count; ++index)
+            {
+                active_write.append(write_queue[index]);
+            }
+        }
+        if (take_count >= write_queue.size())
         {
             write_queue.clear();
-            write_head = 0;
+        }
+        else
+        {
+            write_queue.erase(write_queue.begin(), write_queue.begin() + static_cast<std::ptrdiff_t>(take_count));
         }
         auto self = shared_from_this();
         if (self->write_timeout_ms > 0)
@@ -649,7 +676,6 @@ namespace selenite
             if (self->write_timed_out.load())
             {
                 self->write_queue.clear();
-                self->write_head = 0;
                 self->active_write = std::string();
                 self->writing = false;
                 return;
@@ -657,7 +683,6 @@ namespace selenite
             if (ec)
             {
                 self->write_queue.clear();
-                self->write_head = 0;
                 self->active_write = std::string();
                 self->writing = false;
                 if (ec != asio::error::operation_aborted)
@@ -670,7 +695,7 @@ namespace selenite
                 }
                 return;
             }
-            if (self->write_head >= self->write_queue.size())
+            if (self->write_queue.empty())
             {
                 self->active_write = std::string();
                 self->writing = false;

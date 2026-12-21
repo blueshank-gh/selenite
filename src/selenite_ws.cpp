@@ -914,7 +914,7 @@ namespace selenite
 
         std::mutex write_mutex;
         std::deque<OutgoingFrame> write_queue;
-        OutgoingFrame active_frame;
+        std::size_t inflight_frames = 0;
 
         Impl(std::shared_ptr<WsTransport> transport, bool client, WsConnectionOptions options, WsCallbacks cbs)
             : io(transport->io())
@@ -1678,41 +1678,86 @@ namespace selenite
             {
                 return;
             }
+            std::shared_ptr<OutgoingFrame> single_frame;
+            std::shared_ptr<std::string> batch;
             {
                 std::lock_guard<std::mutex> lock(write_mutex);
                 if (write_queue.empty())
                 {
                     return;
                 }
-                active_frame = std::move(write_queue.front());
-                write_queue.pop_front();
+                constexpr std::size_t kCoalesceLimit = 64 * 1024;
+                std::size_t take_count = 0;
+                std::size_t take_bytes = 0;
+                while (take_count < write_queue.size())
+                {
+                    const OutgoingFrame& candidate = write_queue[take_count];
+                    const std::size_t frame_bytes = candidate.header.size() + candidate.payload.size();
+                    if (take_count > 0 && take_bytes + frame_bytes > kCoalesceLimit)
+                    {
+                        break;
+                    }
+                    take_bytes += frame_bytes;
+                    ++take_count;
+                }
+                if (take_count == 1)
+                {
+                    single_frame = std::make_shared<OutgoingFrame>(std::move(write_queue.front()));
+                    write_queue.pop_front();
+                }
+                else
+                {
+                    batch = std::make_shared<std::string>();
+                    batch->reserve(take_bytes);
+                    for (std::size_t index = 0; index < take_count; ++index)
+                    {
+                        batch->append(write_queue[index].header);
+                        batch->append(write_queue[index].payload);
+                    }
+                    write_queue.erase(write_queue.begin(), write_queue.begin() + static_cast<std::ptrdiff_t>(take_count));
+                }
+                inflight_frames = take_count;
             }
-            writing = true;
+            writing.store(true);
             auto self = shared_from_this();
-            stream->async_write(
-                std::array<asio::const_buffer, 2>{ asio::buffer(active_frame.header), asio::buffer(active_frame.payload) },
-                [self](const asio::error_code& error, std::size_t) {
-                    self->writing = false;
-                    if (self->closed.load())
+            auto finish = [self](const asio::error_code& error, std::size_t) {
+                {
+                    std::lock_guard<std::mutex> lock(self->write_mutex);
+                    self->inflight_frames = 0;
+                }
+                self->writing.store(false);
+                if (self->closed.load())
+                {
+                    if (self->stream)
                     {
-                        if (self->stream)
-                        {
-                            self->stream->close();
-                        }
-                        self->finish_close(false);
-                        return;
+                        self->stream->close();
                     }
-                    if (error)
+                    self->finish_close(false);
+                    return;
+                }
+                if (error)
+                {
+                    if (self->stream)
                     {
-                        if (self->stream)
-                        {
-                            self->stream->close();
-                        }
-                        self->finish_close(!self->local_close.load());
-                        return;
+                        self->stream->close();
                     }
-                    self->begin_write();
-                });
+                    self->finish_close(!self->local_close.load());
+                    return;
+                }
+                self->begin_write();
+            };
+            if (single_frame)
+            {
+                auto buffers = std::array<asio::const_buffer, 2>{ asio::buffer(single_frame->header), asio::buffer(single_frame->payload) };
+                stream->async_write(
+                    buffers, [single_frame, finish = std::move(finish)](const asio::error_code& error, std::size_t bytes) { finish(error, bytes); });
+            }
+            else
+            {
+                auto buffer = asio::buffer(*batch);
+                stream->async_write(
+                    buffer, [batch, finish = std::move(finish)](const asio::error_code& error, std::size_t bytes) { finish(error, bytes); });
+            }
         }
 
         WsSendResult send(std::string data, bool binary)
@@ -1729,7 +1774,7 @@ namespace selenite
                 {
                     return WsSendResult::closed;
                 }
-                if (write_queue.size() + (writing.load() ? 1 : 0) >= send_queue_capacity)
+                if (write_queue.size() + inflight_frames >= send_queue_capacity)
                 {
                     return WsSendResult::queue_full;
                 }

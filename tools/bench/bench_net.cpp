@@ -1981,8 +1981,8 @@ namespace selenite_bench
 #if defined(SELENITE_ENABLE_ZLIB) && SELENITE_ENABLE_ZLIB
         const std::size_t target = options.smoke ? 40 : 2000;
         const std::size_t body_size = options.body_size > 0 ? options.body_size : 128 * 1024;
-        const std::string body = make_compressible_body(body_size);
-        const int concurrency = options.connections;
+        const std::string body = make_json_request_body(body_size);
+        const int concurrency = options.connections_set ? options.connections : 16;
         selenite::HttpServerOptions server_options;
         server_options.has_tls = false;
         server_options.http2 = false;
@@ -2039,13 +2039,13 @@ namespace selenite_bench
 #if defined(SELENITE_ENABLE_ZLIB) && SELENITE_ENABLE_ZLIB
         const std::size_t target = options.smoke ? 40 : 2000;
         const std::size_t body_size = options.body_size > 0 ? options.body_size : 256 * 1024;
-        const std::string body = make_compressible_body(body_size);
+        const std::string body = make_json_request_body(body_size);
         std::string compressed;
         if (!gzip_compress_payload(body, compressed))
         {
             return skipped_result("http1_gzip_request", "gzip preparation failed");
         }
-        const int concurrency = options.connections;
+        const int concurrency = options.connections_set ? options.connections : 16;
         selenite::HttpServerOptions server_options;
         server_options.has_tls = false;
         server_options.http2 = false;
@@ -2525,7 +2525,7 @@ namespace selenite_bench
             const std::size_t body_size = options.body_size > 0
                 ? options.body_size
                 : (request_compression ? 262144 : 128 * 1024);
-            const std::string response_body = mode == Http2BenchMode::gzip_response ? make_compressible_body(body_size) : (request_compression ? std::string() : std::string("ok"));
+            const std::string response_body = mode == Http2BenchMode::gzip_response ? make_json_request_body(body_size) : (request_compression ? std::string() : std::string("ok"));
             std::shared_ptr<const std::string> compressed_request;
             std::string request_expected_response;
             std::string request_body;

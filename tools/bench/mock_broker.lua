@@ -3,6 +3,7 @@ local REDIS_PORT = tonumber(os.getenv("REDIS_PORT") or "19479")
 local MQ_PORT = tonumber(os.getenv("MQ_PORT") or "19488")
 
 local function listen_with_retry(port, opts, name)
+    opts.nodelay = true
     local last_err = nil
     for attempt = 1, 40 do
         local listener, err = selenite.raw.tcp_listen("127.0.0.1", port, opts)

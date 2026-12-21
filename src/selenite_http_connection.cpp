@@ -338,7 +338,7 @@ namespace selenite
             }
             if (write_offset >= active_write.size())
             {
-                if (write_head >= write_chunks.size())
+                if (write_chunks.empty())
                 {
                     return;
                 }
@@ -347,12 +347,39 @@ namespace selenite
                     close_now(true);
                     return;
                 }
-                active_write = std::move(write_chunks[write_head]);
-                ++write_head;
-                if (write_head == write_chunks.size())
+                constexpr std::size_t kCoalesceLimit = 64 * 1024;
+                std::size_t take_count = 0;
+                std::size_t take_bytes = 0;
+                while (take_count < write_chunks.size())
+                {
+                    const std::size_t part_bytes = write_chunks[take_count].size();
+                    if (take_count > 0 && take_bytes + part_bytes > kCoalesceLimit)
+                    {
+                        break;
+                    }
+                    take_bytes += part_bytes;
+                    ++take_count;
+                }
+                if (take_count == 1)
+                {
+                    active_write = std::move(write_chunks.front());
+                }
+                else
+                {
+                    active_write.clear();
+                    active_write.reserve(take_bytes);
+                    for (std::size_t index = 0; index < take_count; ++index)
+                    {
+                        active_write.append(write_chunks[index]);
+                    }
+                }
+                if (take_count >= write_chunks.size())
                 {
                     write_chunks.clear();
-                    write_head = 0;
+                }
+                else
+                {
+                    write_chunks.erase(write_chunks.begin(), write_chunks.begin() + static_cast<std::ptrdiff_t>(take_count));
                 }
                 write_offset = 0;
             }
@@ -400,7 +427,7 @@ namespace selenite
                 pending_write_bytes.store(0);
             }
             notify_drain_streams();
-            if (write_head < write_chunks.size())
+            if (!write_chunks.empty())
             {
                 start_write();
                 return;
@@ -428,7 +455,7 @@ namespace selenite
 
         void HttpConnection::pending_write_done()
         {
-            if (!writing && write_head >= write_chunks.size())
+            if (!writing && write_chunks.empty())
             {
                 notify_writes_drained();
             }
@@ -659,7 +686,6 @@ namespace selenite
             phase_timer.cancel();
             write_timer.cancel();
             write_chunks.clear();
-            write_head = 0;
             active_write.clear();
             write_offset = 0;
             pending_write_bytes.store(0);

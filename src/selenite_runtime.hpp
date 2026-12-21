@@ -162,7 +162,6 @@ namespace selenite
         std::mutex listener_connections_mutex;
         std::vector<std::weak_ptr<Handle>> listener_connections;
         std::vector<std::string> write_queue;
-        std::size_t write_head = 0;
         std::string active_write;
         bool writing = false;
 

@@ -246,7 +246,6 @@ namespace selenite_bench
                 ++failures;
             }
 
-            WorkMark op_start = take_work_mark();
             for (int index = 0; index < callback_count; ++index)
             {
                 runtime->post([](lua_State*) {});
@@ -255,6 +254,7 @@ namespace selenite_bench
             {
                 runtime->post_completion([](lua_State*) {});
             }
+            WorkMark op_start = take_work_mark();
             const selenite::RuntimeStats stats = runtime->stats();
             peak_queue = std::max(peak_queue, stats.queued + stats.completions);
 

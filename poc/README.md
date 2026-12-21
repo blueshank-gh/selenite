@@ -1,22 +1,24 @@
 # PoC
 
-`poc` serves the Selenite documentation as a self-contained website built on Selenite and LuaJIT.
-
-The server loads the wiki Markdown from `../wiki`, renders every page to HTML on startup, builds a search index with `selenite.codecs.json`, and serves the result through `selenite.http.serve`.\
+`poc` serves the Selenite documentation as a self-contained website built on Selenite and LuaJIT.\
+The server loads wiki Markdown from `../wiki`, renders every page to HTML on startup, builds a search index with `selenite.codecs.json`, and serves the result through `selenite.http.serve`.\
 It uses no web framework, template engine, or static site generator.
 
-## Run
+## Requirements
 
-Install LuaJIT 2.1 and ensure `luajit` is on `PATH`.\
-The repository does not bundle a Lua runtime.
+- LuaJIT 2.1 on `PATH`, because the repository does not bundle a Lua runtime.
+- A built Selenite module matching the host runtime.
+- A wiki checkout at `wiki/` in the repository root, which the main repository ignores.
 
-Clone the wiki checkout into `wiki/` at the repository root because the main repository ignores it:
+Clone the wiki checkout:
 
 ```bash
 git clone https://github.com/blueshank-gh/selenite.wiki.git wiki
 ```
 
-Build the Selenite module on Windows, then start the server:
+Build the module, then start the server.
+
+Windows:
 
 ```powershell
 cmake --preset windows-x64
@@ -24,7 +26,7 @@ cmake --build --preset release --parallel
 luajit poc\server.lua
 ```
 
-Build the Selenite module on Linux, then start the server:
+Linux:
 
 ```bash
 cmake --preset linux-x64
@@ -32,16 +34,17 @@ cmake --build --preset linux-x64-release --parallel
 luajit poc/server.lua
 ```
 
-Use `linux-x64`, `linux-x86`, `linux-arm64`, or `linux-arm` with the matching `*-release` build preset on Linux.
-
+- Use `linux-x64`, `linux-x86`, `linux-arm64`, or `linux-arm` with the matching `*-release` build preset on Linux.
 - The server auto-detects the LuaJIT module under `build/windows-x64`, `build/windows-x86`, `build/linux-x64`, `build/linux-x86`, `build/linux-arm64`, and `build/linux-arm`.
 - Pass `SELENITE_MODULE_PATH` to load a module from another location.
-- The default address is `127.0.0.1:8080`, and the default docs directory is `../wiki` relative to `poc/`.
-- Pass `--docs <path>` to serve another directory containing `_Sidebar.md` and the Markdown pages.
-- Open `http://127.0.0.1:8080/` for the landing page and `http://127.0.0.1:8080/docs/HTTP` for a documentation page.
-- The live WebSocket chat demo appears on the landing page under `#chat`, and `/chat` redirects there.
+
+The default address is `127.0.0.1:8080`, and the default docs directory is `../wiki` relative to `poc/`.\
+Open `http://127.0.0.1:8080/` for the landing page and `http://127.0.0.1:8080/docs/HTTP` for a documentation page.\
+The live WebSocket chat demo appears on the landing page under `#chat`, and `/chat` redirects there.
 
 ## Options
+
+### Flags
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -52,6 +55,11 @@ Use `linux-x64`, `linux-x86`, `linux-arm64`, or `linux-arm` with the matching `*
 | `--tls-key` | path | `POC_TLS_KEY` | PEM private key, enables HTTPS with `--tls-cert` |
 | `--status-file` | path | `.poc-status.json` | Updater status JSON file |
 | `--help` | flag | none | Print usage and exit |
+
+### Environment
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
 | `SELENITE_MODULE_PATH` | path | auto-detected | Shared library for `luaopen_selenite` |
 | `SELENITE_DOCS_DIR` | path | `../wiki` | Docs directory when `--docs` is omitted |
 | `POC_HOST` | string | `127.0.0.1` | Default host when `--host` is omitted |
@@ -66,9 +74,12 @@ Use `linux-x64`, `linux-x86`, `linux-arm64`, or `linux-arm` with the matching `*
 ## Versioning
 
 The site reports the Selenite module version from `selenite.version`.\
-At startup `poc/version.lua` reads the Git tag, commit, branch, and dirty state for the repository.\
-A tagged commit displays the module version as-is.\
-An untagged commit appends `+<short-sha>`, and tracked local changes append `.dirty`.\
+At startup `poc/version.lua` reads the Git tag, commit, branch, and dirty state for the repository.
+
+- A tagged commit displays the module version as-is.
+- An untagged commit appends `+<short-sha>`.
+- Tracked local changes append `.dirty`.
+
 `/api/stats` and `/api/status` include the base version, display version, Git fields, and module source.\
 The footer, the landing page statistics, and the deployment status panel use the display version.
 
@@ -83,18 +94,21 @@ For Cloudflare, create an Origin CA certificate for the hostname, store it on th
 
 `poc/updater.py` watches the configured Git branch, the separate wiki repository checkout, and the GitHub Actions run for each commit.\
 Wiki changes are detected through `git ls-remote` against the wiki remote, fetched into the wiki checkout, and applied with a server restart.\
-The updater writes its state, CI status, and module details to the status file, which `/api/status` and the landing page status panel read.\
-Changes limited to Lua, assets, and docs fast-forward the checkout and restart the service even when CI skips the build jobs.\
-Changes to C++ or build inputs wait for a successful CI run for the matching commit before the server rebuilds the `selenite_vjit` module.\
-A failed or skipped CI run leaves the current module and server untouched, and the status panel reports `CI failed`.\
-After CI succeeds, the updater downloads the `linux-x64-release` CI artifact when a GitHub token is available, and otherwise builds `selenite_vjit` locally on the server.\
+The updater writes its state, CI status, and module details to the status file, which `/api/status` and the landing page status panel read.
+
+- Changes limited to Lua, assets, and docs fast-forward the checkout and restart the service even when CI skips the build jobs.
+- Changes to C++ or build inputs wait for a successful CI run for the matching commit before the server rebuilds the `selenite_vjit` module.
+- A failed or skipped CI run leaves the current module and server untouched, and the status panel reports `CI failed`.
+- After CI succeeds, the updater downloads the `linux-x64-release` CI artifact when a GitHub token is available, and otherwise builds `selenite_vjit` locally on the server.
+
 The updater targets Linux x64 servers.\
-Other architectures run the PoC from a local build.\
+Other architectures run the PoC from a local build.
+
 Pass a token path with `--token-file` or `GITHUB_TOKEN_FILE`, or store it at `/etc/selenite-poc/github-token`.\
 The token stays outside the repository, is read from the file at startup, and is used only for artifact downloads and higher GitHub API rate limits.\
-Keep the token file readable only by the updater user, and never commit it.\
-The updater accepts `--repo`, `--branch`, `--service`, `--status-file`, `--state-file`, `--module-dir`, `--module-env`, `--wiki-dir`, `--health-url`, `--interval`, and `--self-service`.\
-Example command:
+Keep the token file readable only by the updater user, and never commit it.
+
+The updater accepts `--repo`, `--branch`, `--service`, `--status-file`, `--state-file`, `--module-dir`, `--module-env`, `--wiki-dir`, `--health-url`, `--interval`, and `--self-service`.
 
 ```bash
 python3 poc/updater.py \
@@ -133,10 +147,20 @@ python3 poc/updater.py \
 
 The landing page includes a dedicated WebSocket chat section at `/#chat` backed by `server:ws("/ws/chat")` on the same HTTP server and TLS listener.\
 `poc/chat.lua` tracks connected sockets, keeps the last 50 messages in memory, and broadcasts JSON frames to every client.\
-The chat section shows a condensed `server:ws` handler next to the running room.\
-Messages cap at 500 bytes, display names at 24 bytes, connected clients at 100, and each socket is limited to 5 messages per 2 seconds.\
-Frames use `welcome`, `join`, `name`, `message`, `presence`, and `error` types.\
-The browser reconnects with backoff after a server restart, and history clears when the process restarts.
+The chat section shows a condensed `server:ws` handler next to the running room.
+
+- Messages cap at 500 bytes, display names at 24 bytes, and connected clients at 100.
+- Each socket is limited to 5 messages per 2 seconds.
+- Frames use `welcome`, `join`, `name`, `message`, `presence`, and `error` types.
+- The browser reconnects with backoff after a server restart, and history clears when the process restarts.
+
+## Markdown support
+
+- Headings, paragraphs, hard breaks with trailing `\`, horizontal rules, blockquotes, nested ordered and unordered lists, and tables.
+- Fenced code blocks with language labels, copy buttons, and syntax highlighting for `lua`, `json`, `bash`, `powershell`, and `text`.
+- Inline code, links with wiki page resolution, emphasis, and raw HTML blocks.
+- Wiki links such as `[HTTP](HTTP)` and `[Runtime](Runtime)` resolve to `/docs/HTTP` and `/docs/Runtime`.
+- Pages render once at startup, so restart the server after editing files in `../wiki`.
 
 ## Files
 
@@ -154,11 +178,3 @@ The browser reconnects with backoff after a server restart, and history clears w
 | `assets/app.js` | Theme toggle, sidebar, code copy, TOC tracking, search modal, chat client, and status polling |
 | `assets/visitor.ttf` | Visitor TT1 BRK display font for titles and headings |
 | `../wiki/icon.png` | Site icon and favicon served at `/icon.png` |
-
-## Markdown support
-
-- Headings, paragraphs, hard breaks with trailing `\`, horizontal rules, blockquotes, nested ordered and unordered lists, and tables.
-- Fenced code blocks with language labels, copy buttons, and syntax highlighting for `lua`, `json`, `bash`, `powershell`, and `text`.
-- Inline code, links with wiki page resolution, emphasis, and raw HTML blocks.
-- Wiki links such as `[HTTP](HTTP)` and `[Runtime](Runtime)` resolve to `/docs/HTTP` and `/docs/Runtime`.
-- Pages render once at startup, so restart the server after editing files in `../wiki`.
