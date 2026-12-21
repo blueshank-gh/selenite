@@ -53,20 +53,15 @@ namespace selenite
             , phase_timer(io_context)
             , write_timer(io_context)
         {
+            if (auto core = server.lock())
+            {
+                cached_limits = core->snapshot();
+            }
         }
 
         HttpConnection::~HttpConnection()
         {
-            std::vector<std::shared_ptr<HttpStream>> streams;
-            {
-                std::lock_guard<std::mutex> lock(streams_mutex);
-                streams.reserve(active_streams.size());
-                for (const auto& entry : active_streams)
-                {
-                    streams.push_back(entry.second);
-                }
-                active_streams.clear();
-            }
+            std::vector<std::shared_ptr<HttpStream>> streams = take_active_streams();
             for (auto& stream_ptr : streams)
             {
                 if (stream_ptr)
@@ -110,6 +105,7 @@ namespace selenite
                 return;
             }
             post_action([limits](HttpConnection& conn) {
+                conn.cached_limits = limits;
                 if (conn.protocol)
                 {
                     conn.protocol->update_tunables(*limits);
@@ -117,10 +113,9 @@ namespace selenite
             });
         }
 
-        std::shared_ptr<const HttpServerTunables> HttpConnection::current_tunables() const
+        const std::shared_ptr<const HttpServerTunables>& HttpConnection::current_tunables() const
         {
-            auto owner = server.lock();
-            return owner ? owner->snapshot() : nullptr;
+            return cached_limits;
         }
 
         void HttpConnection::start()
@@ -224,6 +219,15 @@ namespace selenite
                 return;
             }
             std::lock_guard<std::mutex> lock(streams_mutex);
+            if (!sole_stream && active_streams.empty())
+            {
+                sole_stream = stream_ptr;
+                return;
+            }
+            if (sole_stream)
+            {
+                active_streams.emplace(sole_stream.get(), std::move(sole_stream));
+            }
             active_streams[stream_ptr.get()] = stream_ptr;
         }
 
@@ -234,6 +238,11 @@ namespace selenite
                 return;
             }
             std::lock_guard<std::mutex> lock(streams_mutex);
+            if (sole_stream && sole_stream.get() == raw)
+            {
+                sole_stream.reset();
+                return;
+            }
             active_streams.erase(raw);
         }
 
@@ -244,15 +253,64 @@ namespace selenite
                 return false;
             }
             std::lock_guard<std::mutex> lock(streams_mutex);
+            if (sole_stream && sole_stream.get() == raw)
+            {
+                return true;
+            }
             return active_streams.find(raw) != active_streams.end();
+        }
+
+        std::vector<std::shared_ptr<HttpStream>> HttpConnection::take_active_streams()
+        {
+            std::vector<std::shared_ptr<HttpStream>> streams;
+            std::lock_guard<std::mutex> lock(streams_mutex);
+            if (sole_stream)
+            {
+                streams.push_back(std::move(sole_stream));
+                sole_stream.reset();
+            }
+            if (!active_streams.empty())
+            {
+                streams.reserve(streams.size() + active_streams.size());
+                for (const auto& entry : active_streams)
+                {
+                    streams.push_back(entry.second);
+                }
+                active_streams.clear();
+            }
+            return streams;
+        }
+
+        void HttpConnection::snapshot_active_streams(std::shared_ptr<HttpStream>& single, std::vector<std::shared_ptr<HttpStream>>& streams) const
+        {
+            std::lock_guard<std::mutex> lock(streams_mutex);
+            if (sole_stream)
+            {
+                single = sole_stream;
+                return;
+            }
+            if (active_streams.size() == 1)
+            {
+                single = active_streams.begin()->second;
+                return;
+            }
+            if (!active_streams.empty())
+            {
+                streams.reserve(active_streams.size());
+                for (const auto& entry : active_streams)
+                {
+                    streams.push_back(entry.second);
+                }
+            }
         }
 
         bool HttpConnection::can_buffer_bytes(std::size_t bytes)
         {
             std::size_t limit = 1024 * 1024;
-            if (auto owner = server.lock())
+            const auto& limits = current_tunables();
+            if (limits)
             {
-                limit = owner->snapshot()->write_high_water;
+                limit = limits->write_high_water;
             }
             return limit == 0 || pending_write_bytes.load() + bytes <= limit;
         }
@@ -306,7 +364,7 @@ namespace selenite
             writing = true;
             arm_write_timer();
             auto self = shared_from_this();
-            stream->async_write(
+            stream->async_write_some(
                 asio::buffer(active_write.data() + write_offset, active_write.size() - write_offset),
                 [self](const asio::error_code& error, std::size_t bytes) { self->on_write_done(error, bytes); });
         }
@@ -356,21 +414,7 @@ namespace selenite
         {
             std::shared_ptr<HttpStream> single;
             std::vector<std::shared_ptr<HttpStream>> streams;
-            {
-                std::lock_guard<std::mutex> lock(streams_mutex);
-                if (active_streams.size() == 1)
-                {
-                    single = active_streams.begin()->second;
-                }
-                else if (!active_streams.empty())
-                {
-                    streams.reserve(active_streams.size());
-                    for (const auto& entry : active_streams)
-                    {
-                        streams.push_back(entry.second);
-                    }
-                }
-            }
+            snapshot_active_streams(single, streams);
             if (single)
             {
                 single->notify_drain();
@@ -450,12 +494,12 @@ namespace selenite
 
         long HttpConnection::cap_idle_timeout(long timeout_ms) const
         {
-            auto owner = server.lock();
-            if (!owner)
+            const auto& limits = current_tunables();
+            if (!limits)
             {
                 return timeout_ms;
             }
-            long idle = owner->snapshot()->idle_timeout_ms;
+            long idle = limits->idle_timeout_ms;
             if (idle <= 0)
             {
                 return timeout_ms;
@@ -469,23 +513,23 @@ namespace selenite
 
         long HttpConnection::max_header_timeout() const
         {
-            auto owner = server.lock();
-            return cap_idle_timeout(owner ? owner->snapshot()->header_timeout_ms : 30000);
+            const auto& limits = current_tunables();
+            return cap_idle_timeout(limits ? limits->header_timeout_ms : 30000);
         }
 
         long HttpConnection::keep_alive_timeout() const
         {
-            auto owner = server.lock();
-            return cap_idle_timeout(owner ? owner->snapshot()->keep_alive_timeout_ms : 60000);
+            const auto& limits = current_tunables();
+            return cap_idle_timeout(limits ? limits->keep_alive_timeout_ms : 60000);
         }
 
         void HttpConnection::arm_write_timer()
         {
             assert_on_io();
             long ms = 30000;
-            if (auto owner = server.lock())
+            if (const auto& limits = current_tunables())
             {
-                ms = owner->snapshot()->write_timeout_ms;
+                ms = limits->write_timeout_ms;
             }
             asio::error_code ec;
             write_timer.cancel();
@@ -529,16 +573,7 @@ namespace selenite
             {
                 stream->close();
             }
-            std::vector<std::shared_ptr<HttpStream>> streams;
-            {
-                std::lock_guard<std::mutex> lock(streams_mutex);
-                streams.reserve(active_streams.size());
-                for (const auto& entry : active_streams)
-                {
-                    streams.push_back(entry.second);
-                }
-                active_streams.clear();
-            }
+            std::vector<std::shared_ptr<HttpStream>> streams = take_active_streams();
             for (auto& stream_ptr : streams)
             {
                 stream_ptr->closed.store(true);
@@ -599,16 +634,7 @@ namespace selenite
             {
                 stream->close();
             }
-            std::vector<std::shared_ptr<HttpStream>> streams;
-            {
-                std::lock_guard<std::mutex> lock(streams_mutex);
-                streams.reserve(active_streams.size());
-                for (const auto& entry : active_streams)
-                {
-                    streams.push_back(entry.second);
-                }
-                active_streams.clear();
-            }
+            std::vector<std::shared_ptr<HttpStream>> streams = take_active_streams();
             for (auto& stream_ptr : streams)
             {
                 stream_ptr->closed.store(true);
@@ -734,9 +760,10 @@ namespace selenite
                 return;
             }
             current_stream = std::make_shared<Http1Stream>(connection, conn->io(), HttpRequest());
-            if (auto owner = conn->lock_server())
+            const auto& limits = conn->current_tunables();
+            if (limits)
             {
-                current_stream->capture_request_limits(*owner->snapshot());
+                current_stream->capture_request_limits(*limits);
             }
             conn->register_stream(current_stream);
         }
@@ -831,9 +858,10 @@ namespace selenite
             current_stream.reset();
         }
 
-        void Http1Connection::handle_read(const std::shared_ptr<HttpConnection>& conn, const asio::error_code& error, std::size_t bytes)
+        void Http1Connection::handle_read(const asio::error_code& error, std::size_t bytes)
         {
             reading = false;
+            auto conn = connection.lock();
             if (!conn || conn->is_closed())
             {
                 return;
@@ -849,9 +877,9 @@ namespace selenite
                 {
                     incoming.append(read_buffer.data(), bytes);
                     std::size_t limit = 65536;
-                    if (auto owner = conn->lock_server())
+                    if (const auto& limits = conn->current_tunables())
                     {
-                        const std::size_t max_header_bytes = owner->snapshot()->max_header_bytes;
+                        const std::size_t max_header_bytes = limits->max_header_bytes;
                         limit = max_header_bytes > 0 ? max_header_bytes * 2 + 65536 : 0;
                     }
                     if (limit > 0 && incoming.size() > limit)
@@ -893,9 +921,14 @@ namespace selenite
             }
             reading = true;
             monitor_read = false;
+            if (!conn->stream)
+            {
+                conn->close_now(true);
+                return;
+            }
             auto self = shared_from_this();
-            conn->async_read_some(
-                asio::buffer(read_buffer), [self, conn](const asio::error_code& error, std::size_t bytes) { self->handle_read(conn, error, bytes); });
+            conn->stream->async_read_some(
+                asio::buffer(read_buffer), [self](const asio::error_code& error, std::size_t bytes) { self->handle_read(error, bytes); });
         }
 
         void Http1Connection::start_wait_read()
@@ -907,9 +940,14 @@ namespace selenite
             }
             reading = true;
             monitor_read = true;
+            if (!conn->stream)
+            {
+                conn->close_now(true);
+                return;
+            }
             auto self = shared_from_this();
-            conn->async_read_some(
-                asio::buffer(read_buffer), [self, conn](const asio::error_code& error, std::size_t bytes) { self->handle_read(conn, error, bytes); });
+            conn->stream->async_read_some(
+                asio::buffer(read_buffer), [self](const asio::error_code& error, std::size_t bytes) { self->handle_read(error, bytes); });
         }
 
         void Http1Connection::process_input()
@@ -1027,9 +1065,10 @@ namespace selenite
                 current_stream.reset();
             }
             current_stream = std::make_shared<Http1Stream>(connection, conn->io(), HttpRequest());
-            if (auto owner = conn->lock_server())
+            const auto& limits = conn->current_tunables();
+            if (limits)
             {
-                current_stream->capture_request_limits(*owner->snapshot());
+                current_stream->capture_request_limits(*limits);
             }
             conn->register_stream(current_stream);
         }

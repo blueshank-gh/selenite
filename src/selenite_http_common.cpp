@@ -206,7 +206,7 @@ namespace selenite
             return false;
         }
 
-        bool decode_path(const std::string& raw, std::string& out)
+        bool decode_path(std::string_view raw, std::string& out)
         {
             out.clear();
             out.reserve(raw.size());

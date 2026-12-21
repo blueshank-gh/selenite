@@ -26,6 +26,25 @@ namespace selenite
 {
     namespace
     {
+        void xor_ws_mask(const char* source, char* dest, std::size_t length, const unsigned char* key)
+        {
+            unsigned char mask_bytes[8] = { key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3] };
+            std::uint64_t mask = 0;
+            std::memcpy(&mask, mask_bytes, sizeof(mask));
+            std::size_t i = 0;
+            for (; i + 8 <= length; i += 8)
+            {
+                std::uint64_t block = 0;
+                std::memcpy(&block, source + i, sizeof(block));
+                block ^= mask;
+                std::memcpy(dest + i, &block, sizeof(block));
+            }
+            for (; i < length; ++i)
+            {
+                dest[i] = static_cast<char>(static_cast<unsigned char>(source[i]) ^ key[i & 3]);
+            }
+        }
+
         std::string to_lower_ascii(std::string value)
         {
             for (char& c : value)
@@ -581,10 +600,7 @@ namespace selenite
                     key[i] = static_cast<unsigned char>((random >> (i * 8)) & 0xFF);
                     out.header.push_back(static_cast<char>(key[i]));
                 }
-                for (std::size_t i = 0; i < out.payload.size(); ++i)
-                {
-                    out.payload[i] = static_cast<char>(static_cast<unsigned char>(out.payload[i]) ^ key[i % 4]);
-                }
+                xor_ws_mask(out.payload.data(), out.payload.data(), out.payload.size(), key);
             }
             return out;
         }
@@ -1431,11 +1447,8 @@ namespace selenite
                     const char* source = read_buffer.data() + offset + header_len;
                     if (masked)
                     {
-                        const unsigned char* key = data + header_len - 4;
-                        for (std::size_t i = 0; i < payload.size(); ++i)
-                        {
-                            payload[i] = static_cast<char>(static_cast<unsigned char>(source[i]) ^ key[i % 4]);
-                        }
+                        const unsigned char* key = reinterpret_cast<const unsigned char*>(data + header_len - 4);
+                        xor_ws_mask(source, payload.data(), payload.size(), key);
                     }
                     else
                     {

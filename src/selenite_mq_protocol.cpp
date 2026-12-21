@@ -15,6 +15,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -273,25 +274,55 @@ namespace selenite
 
         bool mq_topic_matches(const std::string& filter, const std::string& topic)
         {
-            std::vector<std::string> filter_parts = split_topic(filter);
-            std::vector<std::string> topic_parts = split_topic(topic);
-            std::size_t index = 0;
-            for (; index < filter_parts.size(); ++index)
+            const std::string_view filter_view(filter);
+            const std::string_view topic_view(topic);
+            std::size_t filter_pos = 0;
+            std::size_t topic_pos = 0;
+            while (true)
             {
-                if (filter_parts[index] == "#")
+                if (filter_pos > filter_view.size())
+                {
+                    return false;
+                }
+                const std::size_t filter_sep = filter_view.find('/', filter_pos);
+                const std::string_view filter_token = filter_sep == std::string_view::npos ? filter_view.substr(filter_pos)
+                                                                                           : filter_view.substr(filter_pos, filter_sep - filter_pos);
+                if (filter_token == "#")
                 {
                     return true;
                 }
-                if (index >= topic_parts.size())
+                if (topic_pos > topic_view.size())
                 {
                     return false;
                 }
-                if (filter_parts[index] != "+" && filter_parts[index] != topic_parts[index])
+                const std::size_t topic_sep = topic_view.find('/', topic_pos);
+                const std::string_view topic_token = topic_sep == std::string_view::npos ? topic_view.substr(topic_pos)
+                                                                                         : topic_view.substr(topic_pos, topic_sep - topic_pos);
+                if (filter_token != "+" && filter_token != topic_token)
                 {
                     return false;
                 }
+                const bool filter_last = filter_sep == std::string_view::npos;
+                const bool topic_last = topic_sep == std::string_view::npos;
+                if (filter_last && topic_last)
+                {
+                    return true;
+                }
+                if (filter_last)
+                {
+                    return false;
+                }
+                if (topic_last)
+                {
+                    const std::size_t next_pos = filter_sep + 1;
+                    const std::size_t next_sep = filter_view.find('/', next_pos);
+                    const std::string_view next_token = next_sep == std::string_view::npos ? filter_view.substr(next_pos)
+                                                                                           : filter_view.substr(next_pos, next_sep - next_pos);
+                    return next_token == "#";
+                }
+                filter_pos = filter_sep + 1;
+                topic_pos = topic_sep + 1;
             }
-            return index == topic_parts.size();
         }
 
         std::string mqtt_connack_message(int code)

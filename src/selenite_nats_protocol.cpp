@@ -20,6 +20,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -149,12 +150,40 @@ namespace selenite
             lua_setfield(L, -2, "status");
         }
 
+        namespace
+        {
+            bool equals_ascii_lower(std::string_view left, std::string_view right)
+            {
+                if (left.size() != right.size())
+                {
+                    return false;
+                }
+                for (std::size_t i = 0; i < left.size(); ++i)
+                {
+                    char a = left[i];
+                    char b = right[i];
+                    if (a >= 'A' && a <= 'Z')
+                    {
+                        a = static_cast<char>(a - 'A' + 'a');
+                    }
+                    if (b >= 'A' && b <= 'Z')
+                    {
+                        b = static_cast<char>(b - 'A' + 'a');
+                    }
+                    if (a != b)
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        } // namespace
+
         std::string header_value(const std::vector<std::pair<std::string, std::string>>& headers, const std::string& name)
         {
-            std::string wanted = ascii_lower(name);
             for (const auto& entry : headers)
             {
-                if (ascii_lower(entry.first) == wanted)
+                if (equals_ascii_lower(entry.first, name))
                 {
                     return entry.second;
                 }
@@ -164,10 +193,9 @@ namespace selenite
 
         bool header_present(const std::vector<std::pair<std::string, std::string>>& headers, const std::string& name)
         {
-            std::string wanted = ascii_lower(name);
             for (const auto& entry : headers)
             {
-                if (ascii_lower(entry.first) == wanted)
+                if (equals_ascii_lower(entry.first, name))
                 {
                     return true;
                 }
@@ -734,18 +762,35 @@ namespace selenite
 
         std::string random_token()
         {
-            unsigned char bytes[16] = {};
-            if (!fill_secure_random(bytes, sizeof(bytes)))
-            {
-                return std::string();
-            }
             static const char* hex = "0123456789ABCDEF";
-            std::string out;
-            out.reserve(sizeof(bytes) * 2);
-            for (unsigned char byte : bytes)
+            static std::atomic<std::uint64_t> counter{ 0 };
+            thread_local std::uint64_t state = 0;
+            if (state == 0)
             {
-                out.push_back(hex[byte >> 4]);
-                out.push_back(hex[byte & 0x0F]);
+                std::uint64_t seed = 0;
+                if (!fill_secure_random(reinterpret_cast<unsigned char*>(&seed), sizeof(seed)) || seed == 0)
+                {
+                    return std::string();
+                }
+                state = seed;
+            }
+            auto next = [&]() {
+                state += 0x9E3779B97F4A7C15ull;
+                std::uint64_t value = state;
+                value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ull;
+                value = (value ^ (value >> 27)) * 0x94D049BB133111EBull;
+                return value ^ (value >> 31);
+            };
+            const std::uint64_t high = next() ^ counter.fetch_add(1, std::memory_order_relaxed);
+            const std::uint64_t low = next();
+            unsigned char bytes[16];
+            std::memcpy(bytes, &high, 8);
+            std::memcpy(bytes + 8, &low, 8);
+            std::string out(32, '\0');
+            for (std::size_t i = 0; i < sizeof(bytes); ++i)
+            {
+                out[i * 2] = hex[bytes[i] >> 4];
+                out[i * 2 + 1] = hex[bytes[i] & 0x0F];
             }
             return out;
         }

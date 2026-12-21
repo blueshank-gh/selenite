@@ -41,6 +41,7 @@ namespace selenite
 
         std::string header(const std::string& name) const;
         bool has_header(const std::string& name) const;
+        const std::string* find_header(const std::string& name) const;
     };
 
     struct HttpServerTunables

@@ -12,6 +12,7 @@ namespace selenite_bench
         bool smoke = false;
         int workers = 1;
         int connections = 1;
+        bool connections_set = false;
         int cpu_budget = 0;
         std::string cpu_pool = "off";
         std::string cert_path;

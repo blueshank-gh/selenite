@@ -790,84 +790,13 @@ namespace selenite
                 return 1;
             }
 
-            const char* key = lua_tolstring(L, 2, nullptr);
-            lua_CFunction fn = nullptr;
-            if (key != nullptr)
+            if (lua_type(L, 2) == LUA_TSTRING)
             {
-                if (std::strcmp(key, "write_u8") == 0)
-                    fn = &buffer_write_u8;
-                else if (std::strcmp(key, "write_i8") == 0)
-                    fn = &buffer_write_i8;
-                else if (std::strcmp(key, "write_u16") == 0)
-                    fn = &buffer_write_u16;
-                else if (std::strcmp(key, "write_i16") == 0)
-                    fn = &buffer_write_i16;
-                else if (std::strcmp(key, "write_u32") == 0)
-                    fn = &buffer_write_u32;
-                else if (std::strcmp(key, "write_i32") == 0)
-                    fn = &buffer_write_i32;
-                else if (std::strcmp(key, "write_u64") == 0)
-                    fn = &buffer_write_u64;
-                else if (std::strcmp(key, "write_i64") == 0)
-                    fn = &buffer_write_i64;
-                else if (std::strcmp(key, "write_f32") == 0)
-                    fn = &buffer_write_f32;
-                else if (std::strcmp(key, "write_f64") == 0)
-                    fn = &buffer_write_f64;
-                else if (std::strcmp(key, "write_string") == 0)
-                    fn = &buffer_write_string;
-                else if (std::strcmp(key, "write_bytes") == 0)
-                    fn = &buffer_write_bytes;
-                else if (std::strcmp(key, "read_u8") == 0)
-                    fn = &buffer_read_u8;
-                else if (std::strcmp(key, "read_i8") == 0)
-                    fn = &buffer_read_i8;
-                else if (std::strcmp(key, "read_u16") == 0)
-                    fn = &buffer_read_u16;
-                else if (std::strcmp(key, "read_i16") == 0)
-                    fn = &buffer_read_i16;
-                else if (std::strcmp(key, "read_u32") == 0)
-                    fn = &buffer_read_u32;
-                else if (std::strcmp(key, "read_i32") == 0)
-                    fn = &buffer_read_i32;
-                else if (std::strcmp(key, "read_u64") == 0)
-                    fn = &buffer_read_u64;
-                else if (std::strcmp(key, "read_i64") == 0)
-                    fn = &buffer_read_i64;
-                else if (std::strcmp(key, "read_f32") == 0)
-                    fn = &buffer_read_f32;
-                else if (std::strcmp(key, "read_f64") == 0)
-                    fn = &buffer_read_f64;
-                else if (std::strcmp(key, "read_string") == 0)
-                    fn = &buffer_read_string;
-                else if (std::strcmp(key, "read_bytes") == 0)
-                    fn = &buffer_read_bytes;
-                else if (std::strcmp(key, "seek") == 0)
-                    fn = &buffer_seek;
-                else if (std::strcmp(key, "tell") == 0)
-                    fn = &buffer_tell;
-                else if (std::strcmp(key, "len") == 0)
-                    fn = &buffer_len;
-                else if (std::strcmp(key, "remaining") == 0)
-                    fn = &buffer_remaining;
-                else if (std::strcmp(key, "sub") == 0)
-                    fn = &buffer_sub;
-                else if (std::strcmp(key, "hex") == 0)
-                    fn = &buffer_hex;
-                else if (std::strcmp(key, "base64") == 0)
-                    fn = &buffer_base64;
-                else if (std::strcmp(key, "tostring") == 0)
-                    fn = &buffer_tostring;
+                lua_pushvalue(L, 2);
+                lua_rawget(L, lua_upvalueindex(1));
+                return 1;
             }
-
-            if (fn != nullptr)
-            {
-                lua_pushcclosure(L, fn, 0);
-            }
-            else
-            {
-                lua_pushnil(L);
-            }
+            lua_pushnil(L);
             return 1;
         }
 
@@ -938,7 +867,53 @@ namespace selenite
     {
         if (luaL_newmetatable(L, k_buffer_metatable) != 0)
         {
-            lua_pushcclosure(L, &buffer_index, 0);
+            lua_newtable(L);
+
+            const struct
+            {
+                const char* name;
+                lua_CFunction fn;
+            } methods[] = {
+                { "write_u8", &buffer_write_u8 },
+                { "write_i8", &buffer_write_i8 },
+                { "write_u16", &buffer_write_u16 },
+                { "write_i16", &buffer_write_i16 },
+                { "write_u32", &buffer_write_u32 },
+                { "write_i32", &buffer_write_i32 },
+                { "write_u64", &buffer_write_u64 },
+                { "write_i64", &buffer_write_i64 },
+                { "write_f32", &buffer_write_f32 },
+                { "write_f64", &buffer_write_f64 },
+                { "write_string", &buffer_write_string },
+                { "write_bytes", &buffer_write_bytes },
+                { "read_u8", &buffer_read_u8 },
+                { "read_i8", &buffer_read_i8 },
+                { "read_u16", &buffer_read_u16 },
+                { "read_i16", &buffer_read_i16 },
+                { "read_u32", &buffer_read_u32 },
+                { "read_i32", &buffer_read_i32 },
+                { "read_u64", &buffer_read_u64 },
+                { "read_i64", &buffer_read_i64 },
+                { "read_f32", &buffer_read_f32 },
+                { "read_f64", &buffer_read_f64 },
+                { "read_string", &buffer_read_string },
+                { "read_bytes", &buffer_read_bytes },
+                { "seek", &buffer_seek },
+                { "tell", &buffer_tell },
+                { "len", &buffer_len },
+                { "remaining", &buffer_remaining },
+                { "sub", &buffer_sub },
+                { "hex", &buffer_hex },
+                { "base64", &buffer_base64 },
+                { "tostring", &buffer_tostring },
+            };
+
+            for (const auto& method : methods)
+            {
+                lua_pushcfunction(L, method.fn);
+                lua_setfield(L, -2, method.name);
+            }
+            lua_pushcclosure(L, &buffer_index, 1);
             lua_setfield(L, -2, "__index");
             lua_pushcclosure(L, &buffer_newindex, 0);
             lua_setfield(L, -2, "__newindex");

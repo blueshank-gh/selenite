@@ -9,6 +9,12 @@
 #include <limits>
 #include <utility>
 
+#if defined(SELENITE_ENABLE_ZLIB) && SELENITE_ENABLE_ZLIB
+    #define SELENITE_HTTP_HAS_ZLIB 1
+#else
+    #define SELENITE_HTTP_HAS_ZLIB 0
+#endif
+
 namespace selenite
 {
     namespace http_detail
@@ -853,25 +859,25 @@ namespace selenite
             {
                 request_data.headers.emplace_back("host", authority_value);
             }
-            request_data.target = path_value;
-            std::string path_raw = path_value;
-            if (path_raw.rfind("http://", 0) == 0 || path_raw.rfind("https://", 0) == 0)
+            request_data.target = std::move(path_value);
+            std::string_view path_view(request_data.target);
+            if (path_view.rfind("http://", 0) == 0 || path_view.rfind("https://", 0) == 0)
             {
-                std::size_t scheme_pos = path_raw.find("://") + 3;
-                std::size_t slash = path_raw.find('/', scheme_pos);
-                path_raw = slash == std::string::npos ? "/" : path_raw.substr(slash);
+                std::size_t scheme_pos = path_view.find("://") + 3;
+                std::size_t slash = path_view.find('/', scheme_pos);
+                path_view = slash == std::string_view::npos ? std::string_view("/") : path_view.substr(slash);
             }
-            std::size_t question = path_raw.find('?');
-            if (question != std::string::npos)
+            std::size_t question = path_view.find('?');
+            if (question != std::string_view::npos)
             {
-                request_data.query = path_raw.substr(question + 1);
-                path_raw.erase(question);
+                request_data.query.assign(path_view.substr(question + 1));
+                path_view = path_view.substr(0, question);
             }
-            if (path_raw.empty())
+            if (path_view.empty())
             {
-                path_raw = "/";
+                path_view = "/";
             }
-            if (!decode_path(path_raw, request_data.path))
+            if (!decode_path(path_view, request_data.path))
             {
                 reject_set = true;
                 reject_status = 400;
@@ -2615,8 +2621,8 @@ namespace selenite
                     const std::size_t job_bytes = estimate_request_decode_job_bytes(stream.request_data.body, gzip, stream.limits.max_body_bytes);
                     if (pool->admit_job(job_bytes, core->options.effective_io_workers, pool->cpu_budget(), core->options.cpu_decode_offload_min_bytes)
                         && submit_request_decode_job(
-                            stream.shared_from_this(), stream.request_data, plan.action == RequestDecodeAction::gzip, stream.limits.max_body_bytes,
-                            *pool))
+                            std::static_pointer_cast<HttpStream>(stream.shared_from_this()), stream.request_data,
+                            plan.action == RequestDecodeAction::gzip, stream.limits.max_body_bytes, *pool))
                     {
                         stream.dispatched = true;
                         return;
@@ -2649,8 +2655,8 @@ namespace selenite
         void Http2Connection::dispatch_stream_handler(Http2Stream& stream, const std::shared_ptr<HttpServerCore>& core)
         {
             stream.dispatched = true;
-            auto self = std::static_pointer_cast<Http2Stream>(stream.shared_from_this());
-            stream.arm_handler_timer(core->snapshot()->handler_timeout_ms, [self]() { self->handle_handler_timeout(); });
+            const long timeout_ms = stream.limits.handler_timeout_ms;
+            const auto dispatched_at = std::chrono::steady_clock::now();
             try
             {
                 core->handler(stream.shared_from_this());
@@ -2664,6 +2670,20 @@ namespace selenite
                 else if (!stream.started.load())
                 {
                     stream.send(500, {}, "internal server error");
+                }
+            }
+            if (!stream.finished.load() && !stream.closed.load() && timeout_ms > 0)
+            {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - dispatched_at).count();
+                const long remaining = timeout_ms - static_cast<long>(elapsed);
+                auto self = std::static_pointer_cast<Http2Stream>(stream.shared_from_this());
+                if (remaining <= 0)
+                {
+                    self->handle_handler_timeout();
+                }
+                else
+                {
+                    stream.arm_handler_timer(remaining, [self]() { self->handle_handler_timeout(); });
                 }
             }
         }

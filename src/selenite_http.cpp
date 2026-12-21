@@ -640,6 +640,7 @@ namespace selenite
         std::mutex shutdown_mutex;
         std::vector<Command> commands;
         std::unordered_map<std::uint64_t, std::unique_ptr<Active>> active;
+        std::vector<CURL*> easy_pool;
         std::atomic<bool> stopping{ false };
         std::atomic<bool> started{ false };
 
@@ -788,7 +789,15 @@ namespace selenite
                 curl_multi_remove_handle(multi, a.easy);
             }
             a.attached = false;
-            curl_easy_cleanup(a.easy);
+            curl_easy_reset(a.easy);
+            if (easy_pool.size() < 32)
+            {
+                easy_pool.push_back(a.easy);
+            }
+            else
+            {
+                curl_easy_cleanup(a.easy);
+            }
             a.easy = nullptr;
         }
         if (a.headers != nullptr)
@@ -832,7 +841,16 @@ namespace selenite
         a.timeout_ms = options.timeout_ms;
         a.last_activity = std::chrono::steady_clock::now();
 
-        CURL* easy = curl_easy_init();
+        CURL* easy = nullptr;
+        if (!easy_pool.empty())
+        {
+            easy = easy_pool.back();
+            easy_pool.pop_back();
+        }
+        else
+        {
+            easy = curl_easy_init();
+        }
         if (easy == nullptr)
         {
             finish(a, error_result("http_error", "failed to create curl handle"));
@@ -907,9 +925,15 @@ namespace selenite
         {
             std::string line = entry.first + ": " + entry.second;
             a.headers = curl_slist_append(a.headers, line.c_str());
-            if (lowercase_ascii(entry.first) == "expect")
+            if (entry.first.size() == 6)
             {
-                has_expect = true;
+                const char* name = entry.first.c_str();
+                has_expect = (name[0] | 0x20) == 'e' && (name[1] | 0x20) == 'x' && (name[2] | 0x20) == 'p' && (name[3] | 0x20) == 'e'
+                    && (name[4] | 0x20) == 'c' && (name[5] | 0x20) == 't';
+            }
+            if (has_expect)
+            {
+                break;
             }
         }
         if (!has_expect)
@@ -1184,6 +1208,11 @@ namespace selenite
             detach_active(*entry.second);
         }
         active.clear();
+        for (CURL* easy : easy_pool)
+        {
+            curl_easy_cleanup(easy);
+        }
+        easy_pool.clear();
         std::lock_guard<std::mutex> lock(mutex);
         commands.clear();
     }

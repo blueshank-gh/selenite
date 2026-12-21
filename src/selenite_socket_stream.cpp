@@ -367,8 +367,12 @@ namespace selenite
         return socket_;
     }
 
-    std::string SocketStream::peer_address() const
+    void SocketStream::ensure_peer_cached() const
     {
+        if (peer_cached_)
+        {
+            return;
+        }
         asio::error_code ec;
         const asio::ip::tcp::socket& layer = [&]() -> const asio::ip::tcp::socket& {
 #if SELENITE_ENABLE_TLS
@@ -382,29 +386,23 @@ namespace selenite
         auto endpoint = layer.remote_endpoint(ec);
         if (ec)
         {
-            return std::string();
+            return;
         }
-        return endpoint.address().to_string();
+        peer_address_ = endpoint.address().to_string();
+        peer_port_ = endpoint.port();
+        peer_cached_ = true;
+    }
+
+    std::string SocketStream::peer_address() const
+    {
+        ensure_peer_cached();
+        return peer_address_;
     }
 
     uint16_t SocketStream::peer_port() const
     {
-        asio::error_code ec;
-        const asio::ip::tcp::socket& layer = [&]() -> const asio::ip::tcp::socket& {
-#if SELENITE_ENABLE_TLS
-            if (tls_stream_)
-            {
-                return tls_stream_->next_layer();
-            }
-#endif
-            return socket_;
-        }();
-        auto endpoint = layer.remote_endpoint(ec);
-        if (ec)
-        {
-            return 0;
-        }
-        return endpoint.port();
+        ensure_peer_cached();
+        return peer_port_;
     }
 
     void SocketStream::async_handshake(std::function<void(const asio::error_code&)> handler)

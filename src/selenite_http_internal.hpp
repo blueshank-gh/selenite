@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -31,7 +32,7 @@ namespace selenite
         bool has_token(const std::string& value, const char* wanted);
         const char* reason_phrase(int status);
         bool hex_value(char c, int& out);
-        bool decode_path(const std::string& raw, std::string& out);
+        bool decode_path(std::string_view raw, std::string& out);
         bool valid_host_header(const std::string& value);
         bool parse_content_length(const std::string& value, std::uint64_t& out);
         bool header_name_is(const std::string& name, const char* lower);
@@ -330,7 +331,7 @@ namespace selenite
 
             bool is_waiting_response() const;
             void ensure_stream();
-            void handle_read(const std::shared_ptr<HttpConnection>& conn, const asio::error_code& error, std::size_t bytes);
+            void handle_read(const asio::error_code& error, std::size_t bytes);
             void start_read();
             void start_wait_read();
             void process_input();
@@ -371,9 +372,11 @@ namespace selenite
             std::vector<ConnectionAction> actions;
 
             mutable std::mutex streams_mutex;
+            std::shared_ptr<HttpStream> sole_stream;
             std::unordered_map<const HttpStream*, std::shared_ptr<HttpStream>> active_streams;
 
             std::shared_ptr<HttpProtocol> protocol;
+            mutable std::shared_ptr<const HttpServerTunables> cached_limits;
 
             HttpConnection(std::weak_ptr<HttpServerCore> owner, std::shared_ptr<SocketStream> socket_stream);
             ~HttpConnection();
@@ -386,11 +389,13 @@ namespace selenite
             std::shared_ptr<HttpServerCore> lock_server() const;
             bool is_closed() const;
             void apply_tunables(const std::shared_ptr<const HttpServerTunables>& limits);
-            std::shared_ptr<const HttpServerTunables> current_tunables() const;
+            const std::shared_ptr<const HttpServerTunables>& current_tunables() const;
 
             void register_stream(const std::shared_ptr<HttpStream>& stream_ptr);
             void unregister_stream(const HttpStream* raw);
             bool is_stream_active(const HttpStream* raw) const;
+            std::vector<std::shared_ptr<HttpStream>> take_active_streams();
+            void snapshot_active_streams(std::shared_ptr<HttpStream>& single, std::vector<std::shared_ptr<HttpStream>>& streams) const;
 
             bool can_buffer_bytes(std::size_t bytes);
             void append_output(std::string data);

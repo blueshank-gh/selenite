@@ -146,7 +146,7 @@ namespace selenite
         }
     }
 
-    std::string HttpRequest::header(const std::string& name) const
+    const std::string* HttpRequest::find_header(const std::string& name) const
     {
         for (const auto& entry : headers)
         {
@@ -173,45 +173,22 @@ namespace selenite
                 }
                 if (match)
                 {
-                    return entry.second;
+                    return &entry.second;
                 }
             }
         }
-        return std::string();
+        return nullptr;
+    }
+
+    std::string HttpRequest::header(const std::string& name) const
+    {
+        const std::string* found = find_header(name);
+        return found != nullptr ? *found : std::string();
     }
 
     bool HttpRequest::has_header(const std::string& name) const
     {
-        for (const auto& entry : headers)
-        {
-            if (entry.first.size() == name.size())
-            {
-                bool match = true;
-                for (std::size_t i = 0; i < name.size(); ++i)
-                {
-                    char a = entry.first[i];
-                    char b = name[i];
-                    if (a >= 'A' && a <= 'Z')
-                    {
-                        a = static_cast<char>(a - 'A' + 'a');
-                    }
-                    if (b >= 'A' && b <= 'Z')
-                    {
-                        b = static_cast<char>(b - 'A' + 'a');
-                    }
-                    if (a != b)
-                    {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match)
-                {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return find_header(name) != nullptr;
     }
 
     struct HttpServer::Impl : std::enable_shared_from_this<HttpServer::Impl>

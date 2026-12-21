@@ -2,6 +2,7 @@
 
 #include <sodium.h>
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <mutex>
@@ -139,6 +140,12 @@ namespace selenite
 
         int push_random(lua_State* L, std::size_t length)
         {
+            if (length <= 256)
+            {
+                unsigned char buffer[256];
+                randombytes_buf(buffer, length);
+                return push_bytes(L, buffer, length);
+            }
             std::vector<unsigned char> buffer(length);
             randombytes_buf(buffer.data(), buffer.size());
             return push_bytes(L, buffer.data(), buffer.size());
@@ -159,12 +166,12 @@ namespace selenite
             {
                 return fail(L, "invalid_argument", "key has an invalid length");
             }
-            std::vector<unsigned char> tag(TagBytes);
+            std::array<unsigned char, TagBytes> tag;
             if (Fn(tag.data(), data, static_cast<unsigned long long>(data_length), key) != 0)
             {
                 return fail(L, "internal", "hmac failed");
             }
-            return push_bytes(L, tag.data(), tag.size());
+            return push_bytes(L, tag.data(), TagBytes);
         }
 
         enum class aead_algorithm
@@ -333,25 +340,27 @@ namespace selenite
                 return fail(L, "invalid_argument", "salt must be a string");
             }
 
-            std::vector<unsigned char> key(Traits::key_bytes);
+            std::array<unsigned char, Traits::key_bytes> key;
             if (!has_base && !has_salt)
             {
                 randombytes_buf(key.data(), key.size());
             }
             else
             {
-                std::vector<unsigned char> material;
-                material.reserve((has_salt ? salt_length : 0) + (has_base ? base_length : 0));
-                if (has_salt)
+                crypto_generichash_state hash_state;
+                if (crypto_generichash_init(&hash_state, nullptr, 0, key.size()) != 0)
                 {
-                    material.insert(material.end(), salt, salt + salt_length);
+                    return fail(L, "internal", "key derivation failed");
                 }
-                if (has_base)
+                if (has_salt && salt_length > 0 && crypto_generichash_update(&hash_state, salt, salt_length) != 0)
                 {
-                    material.insert(material.end(), base, base + base_length);
+                    return fail(L, "internal", "key derivation failed");
                 }
-                const unsigned char* input = material.empty() ? reinterpret_cast<const unsigned char*>("") : material.data();
-                if (crypto_generichash(key.data(), key.size(), input, material.size(), nullptr, 0) != 0)
+                if (has_base && base_length > 0 && crypto_generichash_update(&hash_state, base, base_length) != 0)
+                {
+                    return fail(L, "internal", "key derivation failed");
+                }
+                if (crypto_generichash_final(&hash_state, key.data(), key.size()) != 0)
                 {
                     return fail(L, "internal", "key derivation failed");
                 }
@@ -552,12 +561,12 @@ namespace selenite
                 return fail(L, "internal", "libsodium initialization failed");
             }
 
-            std::vector<unsigned char> digest(out_length);
-            if (crypto_generichash(digest.data(), digest.size(), message, message_length, nullptr, 0) != 0)
+            std::array<unsigned char, crypto_generichash_BYTES_MAX> digest;
+            if (crypto_generichash(digest.data(), out_length, message, message_length, nullptr, 0) != 0)
             {
                 return fail(L, "internal", "generichash failed");
             }
-            return push_bytes(L, digest.data(), digest.size());
+            return push_bytes(L, digest.data(), out_length);
         });
     }
 
@@ -574,7 +583,7 @@ namespace selenite
             {
                 return fail(L, "internal", "libsodium initialization failed");
             }
-            std::vector<unsigned char> digest(crypto_hash_sha256_BYTES);
+            std::array<unsigned char, crypto_hash_sha256_BYTES> digest;
             if (crypto_hash_sha256(digest.data(), message, static_cast<unsigned long long>(message_length)) != 0)
             {
                 return fail(L, "internal", "sha256 failed");
@@ -596,7 +605,7 @@ namespace selenite
             {
                 return fail(L, "internal", "libsodium initialization failed");
             }
-            std::vector<unsigned char> digest(crypto_hash_sha512_BYTES);
+            std::array<unsigned char, crypto_hash_sha512_BYTES> digest;
             if (crypto_hash_sha512(digest.data(), message, static_cast<unsigned long long>(message_length)) != 0)
             {
                 return fail(L, "internal", "sha512 failed");
@@ -678,8 +687,8 @@ namespace selenite
             {
                 return fail(L, "internal", "libsodium initialization failed");
             }
-            std::vector<unsigned char> public_key(crypto_sign_PUBLICKEYBYTES);
-            std::vector<unsigned char> secret_key(crypto_sign_SECRETKEYBYTES);
+            std::array<unsigned char, crypto_sign_PUBLICKEYBYTES> public_key;
+            std::array<unsigned char, crypto_sign_SECRETKEYBYTES> secret_key;
             if (crypto_sign_keypair(public_key.data(), secret_key.data()) != 0)
             {
                 return fail(L, "internal", "sign keypair generation failed");
@@ -711,7 +720,7 @@ namespace selenite
                 return fail(L, "internal", "libsodium initialization failed");
             }
 
-            std::vector<unsigned char> signature(crypto_sign_BYTES);
+            std::array<unsigned char, crypto_sign_BYTES> signature;
             unsigned long long signature_length = 0;
             if (crypto_sign_detached(signature.data(), &signature_length, message, message_length, secret) != 0)
             {
@@ -927,8 +936,8 @@ namespace selenite
             {
                 return fail(L, "internal", "libsodium initialization failed");
             }
-            std::vector<unsigned char> public_key(crypto_box_PUBLICKEYBYTES);
-            std::vector<unsigned char> secret_key(crypto_box_SECRETKEYBYTES);
+            std::array<unsigned char, crypto_box_PUBLICKEYBYTES> public_key;
+            std::array<unsigned char, crypto_box_SECRETKEYBYTES> secret_key;
             if (crypto_box_keypair(public_key.data(), secret_key.data()) != 0)
             {
                 return fail(L, "internal", "box keypair generation failed");

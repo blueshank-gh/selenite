@@ -121,6 +121,7 @@ int main(int argc, char** argv)
         else if (std::strcmp(argument, "--connections") == 0 && index + 1 < argc)
         {
             options.connections = std::atoi(argv[++index]);
+            options.connections_set = true;
             if (options.connections < 1 || options.connections > 64)
             {
                 std::fprintf(stderr, "invalid connections value: %d (expected 1 to 64)\n", options.connections);
@@ -272,8 +273,10 @@ int main(int argc, char** argv)
 
     maybe_run("raw_tcp_small", [&]() { return selenite_bench::run_raw_tcp(options, 64, "raw_tcp_small"); });
     maybe_run("raw_tcp_64k", [&]() { return selenite_bench::run_raw_tcp(options, 64 * 1024, "raw_tcp_64k"); });
-    maybe_run("http1_low", [&]() { return selenite_bench::run_http1(options, 4, "http1_low"); });
-    maybe_run("http1_medium", [&]() { return selenite_bench::run_http1(options, 32, "http1_medium"); });
+    const int http1_low_concurrency = options.connections_set ? options.connections : 4;
+    const int http1_medium_concurrency = options.connections_set ? options.connections : 32;
+    maybe_run("http1_low", [&]() { return selenite_bench::run_http1(options, http1_low_concurrency, "http1_low"); });
+    maybe_run("http1_medium", [&]() { return selenite_bench::run_http1(options, http1_medium_concurrency, "http1_medium"); });
     maybe_run("http1_large_response", [&]() { return selenite_bench::run_http1_large_response(options); });
     maybe_run("http1_gzip_response", [&]() { return selenite_bench::run_http1_gzip_response(options); });
     maybe_run("http1_large_request", [&]() { return selenite_bench::run_http1_large_request(options); });

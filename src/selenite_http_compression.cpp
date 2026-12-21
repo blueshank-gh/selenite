@@ -725,9 +725,62 @@ namespace selenite
             }
         }
 
+#if SELENITE_HTTP_HAS_ZLIB
+        struct ReusableDeflate
+        {
+            z_stream stream{};
+            int window_bits = 0;
+            bool initialized = false;
+
+            ~ReusableDeflate()
+            {
+                if (initialized)
+                {
+                    deflateEnd(&stream);
+                }
+            }
+        };
+#endif
+
         bool compress_buffer(CompressionCodec codec, const std::string& input, std::string& out, const std::shared_ptr<RuntimeCpuCancel>& cancel)
         {
             out.clear();
+#if SELENITE_HTTP_HAS_ZLIB
+            if (codec == CompressionCodec::gzip || codec == CompressionCodec::deflate)
+            {
+                thread_local ReusableDeflate cache;
+                const int window_bits = codec == CompressionCodec::gzip ? (15 + 16) : 15;
+                if (!cache.initialized || cache.window_bits != window_bits)
+                {
+                    if (cache.initialized)
+                    {
+                        deflateEnd(&cache.stream);
+                        cache.initialized = false;
+                    }
+                    std::memset(&cache.stream, 0, sizeof(cache.stream));
+                    if (deflateInit2(&cache.stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, window_bits, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+                    {
+                        return false;
+                    }
+                    cache.window_bits = window_bits;
+                    cache.initialized = true;
+                }
+                else if (deflateReset(&cache.stream) != Z_OK)
+                {
+                    return false;
+                }
+                cache.stream.next_in = nullptr;
+                cache.stream.avail_in = 0;
+                cache.stream.next_out = nullptr;
+                cache.stream.avail_out = 0;
+                bool ok = run_deflate(cache.stream, input, Z_FINISH, out, cancel);
+                if (!ok)
+                {
+                    out.clear();
+                }
+                return ok;
+            }
+#endif
             HttpCompressionState state;
             if (!init_compression_state(state, codec))
             {
@@ -750,15 +803,72 @@ namespace selenite
             cancelled
         };
 
+        struct ReusableInflate
+        {
+            z_stream stream{};
+            int window_bits = 0;
+            bool initialized = false;
+
+            ~ReusableInflate()
+            {
+                if (initialized)
+                {
+                    inflateEnd(&stream);
+                }
+            }
+        };
+
         InflateResult inflate_buffer(
             const std::string& input, bool gzip, std::size_t cap, std::string& out, const std::shared_ptr<RuntimeCpuCancel>& cancel = nullptr)
         {
             out.clear();
-            z_stream stream{};
-            int window_bits = gzip ? (15 + 16) : 15;
-            if (inflateInit2(&stream, window_bits) != Z_OK)
+            thread_local ReusableInflate cache;
+            const int window_bits = gzip ? (15 + 16) : 15;
+            if (!cache.initialized || cache.window_bits != window_bits)
+            {
+                if (cache.initialized)
+                {
+                    inflateEnd(&cache.stream);
+                    cache.initialized = false;
+                }
+                std::memset(&cache.stream, 0, sizeof(cache.stream));
+                if (inflateInit2(&cache.stream, window_bits) != Z_OK)
+                {
+                    return InflateResult::malformed;
+                }
+                cache.window_bits = window_bits;
+                cache.initialized = true;
+            }
+            else if (inflateReset(&cache.stream) != Z_OK)
             {
                 return InflateResult::malformed;
+            }
+            z_stream& stream = cache.stream;
+            stream.next_in = nullptr;
+            stream.avail_in = 0;
+            stream.next_out = nullptr;
+            stream.avail_out = 0;
+            if (gzip && input.size() >= 4)
+            {
+                const unsigned char* tail = reinterpret_cast<const unsigned char*>(input.data() + input.size() - 4);
+                const std::size_t isize = static_cast<std::size_t>(tail[0]) | (static_cast<std::size_t>(tail[1]) << 8)
+                    | (static_cast<std::size_t>(tail[2]) << 16) | (static_cast<std::size_t>(tail[3]) << 24);
+                std::size_t hint = isize;
+                if (cap > 0 && hint > cap)
+                {
+                    hint = cap;
+                }
+                const std::size_t ratio_limit = input.size() <= (std::numeric_limits<std::size_t>::max() - 1024) / 1024
+                    ? input.size() * 1024 + 1024
+                    : std::numeric_limits<std::size_t>::max();
+                if (hint > ratio_limit)
+                {
+                    hint = ratio_limit;
+                }
+                if (hint > 0)
+                {
+                    out.reserve(hint);
+                }
             }
             std::size_t offset = 0;
             const std::size_t total = input.size();
@@ -768,7 +878,6 @@ namespace selenite
             {
                 if (cancel && cancel->is_cancelled())
                 {
-                    inflateEnd(&stream);
                     return InflateResult::cancelled;
                 }
                 if (stream.avail_in == 0 && offset < total)
@@ -783,7 +892,6 @@ namespace selenite
                 int rc = inflate(&stream, Z_NO_FLUSH);
                 if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR)
                 {
-                    inflateEnd(&stream);
                     return InflateResult::malformed;
                 }
                 std::size_t produced = sizeof(buffer) - stream.avail_out;
@@ -791,7 +899,6 @@ namespace selenite
                 {
                     if (cap > 0 && (out.size() >= cap || produced > cap - out.size()))
                     {
-                        inflateEnd(&stream);
                         return InflateResult::too_large;
                     }
                     out.append(reinterpret_cast<char*>(buffer), produced);
@@ -802,12 +909,10 @@ namespace selenite
                     {
                         if (!gzip)
                         {
-                            inflateEnd(&stream);
                             return InflateResult::malformed;
                         }
                         if (inflateReset(&stream) != Z_OK)
                         {
-                            inflateEnd(&stream);
                             return InflateResult::malformed;
                         }
                         continue;
@@ -817,16 +922,13 @@ namespace selenite
                 }
                 if (rc == Z_BUF_ERROR)
                 {
-                    inflateEnd(&stream);
                     return InflateResult::malformed;
                 }
                 if (stream.avail_in == 0 && offset >= total && produced < sizeof(buffer))
                 {
-                    inflateEnd(&stream);
                     return InflateResult::malformed;
                 }
             }
-            inflateEnd(&stream);
             if (!finished)
             {
                 out.clear();

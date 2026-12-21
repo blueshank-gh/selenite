@@ -238,18 +238,22 @@ namespace selenite
                     return HPE_USER;
                 }
             }
-            std::string expect = trim_ows(request_data.header("expect"));
-            if (!expect.empty())
+            const std::string* expect_header = request_data.find_header("expect");
+            if (expect_header != nullptr)
             {
-                if (to_lower(expect) == "100-continue" && parser_ptr->http_major == 1 && parser_ptr->http_minor == 1)
+                std::string expect = trim_ows(*expect_header);
+                if (!expect.empty())
                 {
-                    send_informational(100);
-                }
-                else
-                {
-                    reject_status = 417;
-                    reject_body = "expectation failed";
-                    return HPE_USER;
+                    if (to_lower(expect) == "100-continue" && parser_ptr->http_major == 1 && parser_ptr->http_minor == 1)
+                    {
+                        send_informational(100);
+                    }
+                    else
+                    {
+                        reject_status = 417;
+                        reject_body = "expectation failed";
+                        return HPE_USER;
+                    }
                 }
             }
             body_expected = has_transfer_encoding || content_length_value > 0;
@@ -258,7 +262,7 @@ namespace selenite
                 auto conn = lock_connection();
                 if (conn)
                 {
-                    auto limits = conn->current_tunables();
+                    const auto& limits = conn->current_tunables();
                     long ms = limits ? limits->body_timeout_ms : 30000;
                     ms = conn->cap_idle_timeout(ms);
                     conn->arm_phase_close_timer(ms);
@@ -274,7 +278,8 @@ namespace selenite
                 keep_alive = connection_keep_alive && !connection_close;
             }
             request_data.keep_alive = keep_alive;
-            request_data.upgrade = has_upgrade && has_token(request_data.header("connection"), "upgrade");
+            const std::string* connection_header = request_data.find_header("connection");
+            request_data.upgrade = has_upgrade && connection_header != nullptr && has_token(*connection_header, "upgrade");
             return 0;
         }
 
@@ -298,25 +303,25 @@ namespace selenite
             request_data.http_version.push_back(static_cast<char>('0' + (parser_ptr->http_major % 10)));
             request_data.http_version.push_back('.');
             request_data.http_version.push_back(static_cast<char>('0' + (parser_ptr->http_minor % 10)));
-            request_data.target = raw_url;
-            std::string path_raw = raw_url;
-            if (path_raw.rfind("http://", 0) == 0 || path_raw.rfind("https://", 0) == 0)
+            request_data.target = std::move(raw_url);
+            std::string_view path_view(request_data.target);
+            if (path_view.rfind("http://", 0) == 0 || path_view.rfind("https://", 0) == 0)
             {
-                std::size_t scheme = path_raw.find("://") + 3;
-                std::size_t slash = path_raw.find('/', scheme);
-                path_raw = slash == std::string::npos ? "/" : path_raw.substr(slash);
+                std::size_t scheme = path_view.find("://") + 3;
+                std::size_t slash = path_view.find('/', scheme);
+                path_view = slash == std::string_view::npos ? std::string_view("/") : path_view.substr(slash);
             }
-            std::size_t question = path_raw.find('?');
-            if (question != std::string::npos)
+            std::size_t question = path_view.find('?');
+            if (question != std::string_view::npos)
             {
-                request_data.query = path_raw.substr(question + 1);
-                path_raw.erase(question);
+                request_data.query.assign(path_view.substr(question + 1));
+                path_view = path_view.substr(0, question);
             }
-            if (path_raw.empty())
+            if (path_view.empty())
             {
-                path_raw = "/";
+                path_view = "/";
             }
-            if (!decode_path(path_raw, request_data.path))
+            if (!decode_path(path_view, request_data.path))
             {
                 reject_status = 400;
                 reject_body = "invalid request target";
@@ -398,8 +403,9 @@ namespace selenite
             waiting_response = true;
             response_started = false;
             response_finished = false;
-            auto self = std::static_pointer_cast<Http1Stream>(shared_from_this());
-            arm_handler_timer(core->snapshot()->handler_timeout_ms, [self]() { self->handle_handler_timeout(); });
+            const auto& limits = conn.current_tunables();
+            const long timeout_ms = limits ? limits->handler_timeout_ms : 30000;
+            const auto dispatched_at = std::chrono::steady_clock::now();
             try
             {
                 core->handler(std::static_pointer_cast<HttpExchange>(shared_from_this()));
@@ -411,6 +417,20 @@ namespace selenite
             catch (...)
             {
                 exchange_send_internal(conn, 500, {}, "internal server error");
+            }
+            if (!finished.load() && !closed.load() && timeout_ms > 0)
+            {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - dispatched_at).count();
+                const long remaining = timeout_ms - static_cast<long>(elapsed);
+                auto self = std::static_pointer_cast<Http1Stream>(shared_from_this());
+                if (remaining <= 0)
+                {
+                    self->handle_handler_timeout();
+                }
+                else
+                {
+                    arm_handler_timer(remaining, [self]() { self->handle_handler_timeout(); });
+                }
             }
             notify_request_dispatched(conn);
         }

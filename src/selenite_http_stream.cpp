@@ -42,25 +42,30 @@ namespace selenite
             {
                 return false;
             }
-            bool compression_enabled = false;
-            if (response_compression_available())
+            auto conn = connection.lock();
+            if (!conn)
             {
-                if (auto core = lock_server())
-                {
-                    compression_enabled = core->snapshot()->compression;
-                }
+                closed.store(true);
+                return false;
             }
+            const bool on_io = conn->io_context.get_executor().running_in_this_thread();
+            std::shared_ptr<const HttpServerTunables> limits_holder;
+            const HttpServerTunables* limits = nullptr;
+            if (on_io)
+            {
+                limits = conn->current_tunables().get();
+            }
+            else if (auto core = lock_server())
+            {
+                limits_holder = core->snapshot();
+                limits = limits_holder.get();
+            }
+            const bool compression_enabled = response_compression_available() && limits && limits->compression;
             if (!compression_enabled)
             {
                 started.store(true);
                 finished.store(true);
-                auto conn = connection.lock();
-                if (!conn)
-                {
-                    closed.store(true);
-                    return false;
-                }
-                if (conn->io_context.get_executor().running_in_this_thread())
+                if (on_io)
                 {
                     handle_send_action(*conn, status, headers, body);
                     return true;
@@ -76,8 +81,7 @@ namespace selenite
             std::string final_body = body;
             if (auto core = lock_server())
             {
-                const std::shared_ptr<const HttpServerTunables> limits = core->snapshot();
-                if (limits->compression)
+                if (limits && limits->compression)
                 {
                     CompressionPlan plan = plan_response_compression(request_data, final_status, final_headers, *limits, false, final_body.size());
                     if (plan.action == CompressionAction::reject_406)
@@ -130,12 +134,6 @@ namespace selenite
             }
             started.store(true);
             finished.store(true);
-            auto conn = connection.lock();
-            if (!conn)
-            {
-                closed.store(true);
-                return false;
-            }
             auto self = std::static_pointer_cast<HttpStream>(shared_from_this());
             conn->post_action([self, final_status, final_headers = std::move(final_headers), final_body = std::move(final_body)](
                                   HttpConnection& c) mutable { self->handle_send_action(c, final_status, final_headers, final_body); });
@@ -148,13 +146,29 @@ namespace selenite
             {
                 return false;
             }
+            auto conn = connection.lock();
+            if (!conn)
+            {
+                closed.store(true);
+                return false;
+            }
             int final_status = status;
             HttpHeaderList final_headers = headers;
             bool send_406 = false;
-            if (auto core = lock_server())
+            std::shared_ptr<const HttpServerTunables> limits_holder;
+            const HttpServerTunables* limits = nullptr;
+            if (conn->io_context.get_executor().running_in_this_thread())
             {
-                const std::shared_ptr<const HttpServerTunables> limits = core->snapshot();
-                if (limits->compression)
+                limits = conn->current_tunables().get();
+            }
+            else if (auto core = lock_server())
+            {
+                limits_holder = core->snapshot();
+                limits = limits_holder.get();
+            }
+            if (response_compression_available() && limits && limits->compression)
+            {
+                if (auto core = lock_server())
                 {
                     CompressionPlan plan = plan_response_compression(request_data, final_status, final_headers, *limits, true, 0);
                     if (plan.action == CompressionAction::reject_406)
@@ -179,12 +193,6 @@ namespace selenite
                 final_headers = plain_error_headers();
                 started.store(true);
                 finished.store(true);
-                auto conn = connection.lock();
-                if (!conn)
-                {
-                    closed.store(true);
-                    return false;
-                }
                 auto self = std::static_pointer_cast<HttpStream>(shared_from_this());
                 std::string body = plain_406_body();
                 conn->post_action([self, final_status, final_headers = std::move(final_headers), body = std::move(body)](HttpConnection& c) mutable {
@@ -193,12 +201,6 @@ namespace selenite
                 return true;
             }
             started.store(true);
-            auto conn = connection.lock();
-            if (!conn)
-            {
-                closed.store(true);
-                return false;
-            }
             auto self = std::static_pointer_cast<HttpStream>(shared_from_this());
             conn->post_action([self, final_status, final_headers = std::move(final_headers)](HttpConnection& c) mutable {
                 self->handle_start_stream_action(c, final_status, final_headers);
@@ -513,17 +515,15 @@ namespace selenite
             if (handler_timer)
             {
                 handler_timer->cancel();
-                handler_timer.reset();
             }
-            if (ms <= 0)
+            if (ms <= 0 || stream_io == nullptr)
             {
                 return;
             }
-            if (stream_io == nullptr)
+            if (!handler_timer)
             {
-                return;
+                handler_timer = std::make_unique<asio::steady_timer>(*stream_io);
             }
-            handler_timer = std::make_unique<asio::steady_timer>(*stream_io);
             handler_timer->expires_after(std::chrono::milliseconds(ms));
             auto self = std::static_pointer_cast<HttpStream>(shared_from_this());
             handler_timer->async_wait([self, cb = std::move(on_timeout)](const asio::error_code& error) {
@@ -539,7 +539,6 @@ namespace selenite
             if (handler_timer)
             {
                 handler_timer->cancel();
-                handler_timer.reset();
             }
         }
 

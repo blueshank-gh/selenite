@@ -8,7 +8,9 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <array>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -254,7 +256,7 @@ namespace selenite
             }
             if (value.is_string())
             {
-                const std::string text = value.get<std::string>();
+                const std::string& text = value.get_ref<const std::string&>();
                 lua_pushlstring(L, text.data(), text.size());
                 return true;
             }
@@ -311,7 +313,7 @@ namespace selenite
             return value;
         }
 
-        bool json_depth_within_limit(const std::string& source, int limit)
+        bool json_depth_within_limit(std::string_view source, int limit)
         {
             int depth = 0;
             bool in_string = false;
@@ -1204,11 +1206,42 @@ namespace selenite
 
             out.clear();
             out.reserve((data_length * 3) / 4 + 3);
+            static const std::array<std::int8_t, 256> table = []() {
+                std::array<std::int8_t, 256> values{};
+                values.fill(static_cast<std::int8_t>(-1));
+                for (int i = 0; i < 256; ++i)
+                {
+                    const int value = base64_value(static_cast<unsigned char>(i));
+                    if (value >= 0)
+                    {
+                        values[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(value);
+                    }
+                }
+                return values;
+            }();
+            std::size_t i = 0;
+            for (; i + 3 < data_length; i += 4)
+            {
+                const int v0 = table[static_cast<unsigned char>(text[i])];
+                const int v1 = table[static_cast<unsigned char>(text[i + 1])];
+                const int v2 = table[static_cast<unsigned char>(text[i + 2])];
+                const int v3 = table[static_cast<unsigned char>(text[i + 3])];
+                if ((v0 | v1 | v2 | v3) < 0)
+                {
+                    error = "base64 string contains an invalid character";
+                    return false;
+                }
+                const unsigned int block = (static_cast<unsigned int>(v0) << 18) | (static_cast<unsigned int>(v1) << 12)
+                    | (static_cast<unsigned int>(v2) << 6) | static_cast<unsigned int>(v3);
+                out.push_back(static_cast<char>((block >> 16) & 0xFFu));
+                out.push_back(static_cast<char>((block >> 8) & 0xFFu));
+                out.push_back(static_cast<char>(block & 0xFFu));
+            }
             unsigned int buffer = 0;
             int bits = 0;
-            for (std::size_t i = 0; i < data_length; ++i)
+            for (; i < data_length; ++i)
             {
-                const int value = base64_value(static_cast<unsigned char>(text[i]));
+                const int value = table[static_cast<unsigned char>(text[i])];
                 if (value < 0)
                 {
                     error = "base64 string contains an invalid character";
@@ -1822,7 +1855,7 @@ namespace selenite
             return fail(L, "json_error", "json input exceeds the size limit (" + std::to_string(max_input) + " bytes)");
         }
 
-        std::string source(text != nullptr ? text : "", length);
+        const std::string_view source(text != nullptr ? text : "", length);
         if (!json_depth_within_limit(source, max_depth))
         {
             return fail(L, "json_error", "json nesting exceeds the depth limit (" + std::to_string(max_depth) + ")");
@@ -1830,7 +1863,7 @@ namespace selenite
 
         try
         {
-            const json value = json::parse(source);
+            const json value = json::parse(source.begin(), source.end());
             std::string error;
             if (!json_to_lua(L, value, 0, max_depth, error))
             {

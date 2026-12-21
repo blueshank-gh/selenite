@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace selenite
@@ -53,14 +54,68 @@ namespace selenite
         void async_write(asio::const_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler) override;
         void async_write(
             const std::array<asio::const_buffer, 2>& buffers, std::function<void(const asio::error_code&, std::size_t)> handler) override;
+
+        template<typename Handler> void async_read_some(asio::mutable_buffer buffer, Handler&& handler)
+        {
+#if SELENITE_ENABLE_TLS
+            if (tls_stream_)
+            {
+                tls_stream_->async_read_some(buffer, std::forward<Handler>(handler));
+                return;
+            }
+#endif
+            socket_.async_read_some(buffer, std::forward<Handler>(handler));
+        }
+
+        template<typename Handler> void async_write_some(asio::const_buffer buffer, Handler&& handler)
+        {
+#if SELENITE_ENABLE_TLS
+            if (tls_stream_)
+            {
+                tls_stream_->async_write_some(buffer, std::forward<Handler>(handler));
+                return;
+            }
+#endif
+            socket_.async_write_some(buffer, std::forward<Handler>(handler));
+        }
+
+        template<typename Handler> void async_write(asio::const_buffer buffer, Handler&& handler)
+        {
+#if SELENITE_ENABLE_TLS
+            if (tls_stream_)
+            {
+                asio::async_write(*tls_stream_, buffer, std::forward<Handler>(handler));
+                return;
+            }
+#endif
+            asio::async_write(socket_, buffer, std::forward<Handler>(handler));
+        }
+
+        template<typename Handler> void async_write(const std::array<asio::const_buffer, 2>& buffers, Handler&& handler)
+        {
+#if SELENITE_ENABLE_TLS
+            if (tls_stream_)
+            {
+                asio::async_write(*tls_stream_, buffers, std::forward<Handler>(handler));
+                return;
+            }
+#endif
+            asio::async_write(socket_, buffers, std::forward<Handler>(handler));
+        }
+
         void close() override;
 
     private:
+        void ensure_peer_cached() const;
+
         asio::ip::tcp::socket socket_;
         bool is_client_ = false;
         bool verify_tls_ = true;
         std::string server_name_;
         std::string alpn_protocol_;
+        mutable bool peer_cached_ = false;
+        mutable std::string peer_address_;
+        mutable uint16_t peer_port_ = 0;
 #if SELENITE_ENABLE_TLS
         std::shared_ptr<asio::ssl::context> tls_context_;
         std::unique_ptr<asio::ssl::stream<asio::ip::tcp::socket>> tls_stream_;
