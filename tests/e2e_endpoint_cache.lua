@@ -32,12 +32,19 @@ assert(tostring(http_a) == tostring(http_b), "duplicate HTTP server userdata dif
 http_a:get("/replaced", function(_, res) res:send("stale") end)
 http_b:get("/replaced", function(_, res) res:send("fresh") end)
 local route_response = nil
+local route_error = nil
 local route_url = "http://127.0.0.1:" .. tostring(http_port) .. "/replaced"
-assert(selenite.http.get(route_url, function(response) route_response = response end) ~= nil,
-    "HTTP route replacement request returned nil")
-assert(pump_until(function() return route_response ~= nil end, 20.0), "HTTP route replacement timed out")
+local route_request = assert(selenite.http.get(route_url, function(response)
+    route_response = response
+end, {
+    on_error = function(_, err) route_error = err end,
+}), "HTTP route replacement request returned nil")
+assert(pump_until(function() return route_response ~= nil or route_error ~= nil end, 20.0),
+    "HTTP route replacement timed out")
+assert(route_error == nil, "HTTP route replacement error: " .. tostring(route_error and route_error.code))
 assert(route_response.status == 200 and route_response.body == "fresh",
     "HTTP duplicate route did not replace handler: " .. tostring(route_response.body))
+route_request:close()
 http_a:close()
 local http_c = assert(selenite.http.serve("127.0.0.1", http_port, {}))
 assert(http_c ~= http_a, "closed HTTP endpoint was reused")
@@ -53,12 +60,19 @@ collectgarbage("collect")
 selenite.runtime()
 local recovered = assert(selenite.http.serve("127.0.0.1", persist_port, {}))
 local persist_response = nil
+local persist_error = nil
 local persist_url = "http://127.0.0.1:" .. tostring(persist_port) .. "/persist"
-assert(selenite.http.get(persist_url, function(response) persist_response = response end) ~= nil,
-    "persistent endpoint request returned nil")
-assert(pump_until(function() return persist_response ~= nil end, 20.0), "persistent endpoint request timed out")
+local persist_request = assert(selenite.http.get(persist_url, function(response)
+    persist_response = response
+end, {
+    on_error = function(_, err) persist_error = err end,
+}), "persistent endpoint request returned nil")
+assert(pump_until(function() return persist_response ~= nil or persist_error ~= nil end, 20.0),
+    "persistent endpoint request timed out")
+assert(persist_error == nil, "persistent endpoint error: " .. tostring(persist_error and persist_error.code))
 assert(persist_response.status == 200 and persist_response.body == "persist",
     "persistent endpoint did not survive GC: " .. tostring(persist_response.body))
+persist_request:close()
 recovered:close()
 
 local http_ephemeral_a = assert(selenite.http.serve({ port = 0 }))
