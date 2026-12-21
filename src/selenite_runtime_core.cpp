@@ -634,22 +634,29 @@ namespace selenite
 
     bool Runtime::post(RuntimeCallback fn)
     {
-        std::lock_guard<std::mutex> lock(queue_mutex);
-        if (closed.load())
+        bool notify = false;
         {
-            return false;
-        }
-        if (queue.size() + event_queue.size() >= queue_capacity)
-        {
-            ++dropped;
-            if (overflow_mode == queue_overflow_mode::error)
+            std::lock_guard<std::mutex> lock(queue_mutex);
+            if (closed.load())
             {
-                last_error_queue_full.store(true);
+                return false;
             }
-            return false;
+            if (queue.size() + event_queue.size() >= queue_capacity)
+            {
+                ++dropped;
+                if (overflow_mode == queue_overflow_mode::error)
+                {
+                    last_error_queue_full.store(true);
+                }
+                return false;
+            }
+            queue.push_back(std::move(fn));
+            notify = queue_waiters != 0;
         }
-        queue.push_back(std::move(fn));
-        queue_cv.notify_all();
+        if (notify)
+        {
+            queue_cv.notify_all();
+        }
         return true;
     }
 
@@ -660,34 +667,48 @@ namespace selenite
 
     bool Runtime::post_event(StabilizedEvent event)
     {
-        std::lock_guard<std::mutex> lock(queue_mutex);
-        if (closed.load())
+        bool notify = false;
         {
-            return false;
-        }
-        if (queue.size() + event_queue.size() >= queue_capacity)
-        {
-            ++dropped;
-            if (overflow_mode == queue_overflow_mode::error)
+            std::lock_guard<std::mutex> lock(queue_mutex);
+            if (closed.load())
             {
-                last_error_queue_full.store(true);
+                return false;
             }
-            return false;
+            if (queue.size() + event_queue.size() >= queue_capacity)
+            {
+                ++dropped;
+                if (overflow_mode == queue_overflow_mode::error)
+                {
+                    last_error_queue_full.store(true);
+                }
+                return false;
+            }
+            event_queue.push_back(std::move(event));
+            notify = queue_waiters != 0;
         }
-        event_queue.push_back(std::move(event));
-        queue_cv.notify_all();
+        if (notify)
+        {
+            queue_cv.notify_all();
+        }
         return true;
     }
 
     bool Runtime::post_completion(RuntimeCallback fn)
     {
-        std::lock_guard<std::mutex> lock(queue_mutex);
-        if (closed.load())
+        bool notify = false;
         {
-            return false;
+            std::lock_guard<std::mutex> lock(queue_mutex);
+            if (closed.load())
+            {
+                return false;
+            }
+            completion_queue.push_back(std::move(fn));
+            notify = queue_waiters != 0;
         }
-        completion_queue.push_back(std::move(fn));
-        queue_cv.notify_all();
+        if (notify)
+        {
+            queue_cv.notify_all();
+        }
         return true;
     }
 
@@ -698,13 +719,20 @@ namespace selenite
 
     bool Runtime::post_completion_event(StabilizedEvent event)
     {
-        std::lock_guard<std::mutex> lock(queue_mutex);
-        if (closed.load())
+        bool notify = false;
         {
-            return false;
+            std::lock_guard<std::mutex> lock(queue_mutex);
+            if (closed.load())
+            {
+                return false;
+            }
+            completion_event_queue.push_back(std::move(event));
+            notify = queue_waiters != 0;
         }
-        completion_event_queue.push_back(std::move(event));
-        queue_cv.notify_all();
+        if (notify)
+        {
+            queue_cv.notify_all();
+        }
         return true;
     }
 
@@ -1203,6 +1231,7 @@ namespace selenite
             return true;
         }
         auto ready = [&]() { return closed.load() || has_work(); };
+        ++queue_waiters;
         if (has_timeout)
         {
             queue_cv.wait_until(lock, deadline, ready);
@@ -1211,6 +1240,7 @@ namespace selenite
         {
             queue_cv.wait(lock, ready);
         }
+        --queue_waiters;
         return !closed.load() && has_work();
     }
 

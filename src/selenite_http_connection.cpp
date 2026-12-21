@@ -491,10 +491,10 @@ namespace selenite
         void HttpConnection::arm_phase_timer(long ms, std::function<void()> on_timeout)
         {
             assert_on_io();
-            asio::error_code ec;
-            phase_timer.cancel();
             if (ms <= 0)
             {
+                asio::error_code ec;
+                phase_timer.cancel();
                 return;
             }
             phase_timer.expires_after(std::chrono::milliseconds(ms));
@@ -558,10 +558,10 @@ namespace selenite
             {
                 ms = limits->write_timeout_ms;
             }
-            asio::error_code ec;
-            write_timer.cancel();
             if (ms <= 0)
             {
+                asio::error_code ec;
+                write_timer.cancel();
                 return;
             }
             write_timer.expires_after(std::chrono::milliseconds(ms));

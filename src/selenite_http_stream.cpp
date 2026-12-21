@@ -512,12 +512,12 @@ namespace selenite
         void HttpStream::arm_handler_timer(long ms, std::function<void()> on_timeout)
         {
             assert_on_io();
-            if (handler_timer)
-            {
-                handler_timer->cancel();
-            }
             if (ms <= 0 || stream_io == nullptr)
             {
+                if (handler_timer)
+                {
+                    handler_timer->cancel();
+                }
                 return;
             }
             if (!handler_timer)

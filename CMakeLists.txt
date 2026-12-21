@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(selenite VERSION 0.7.1 LANGUAGES C CXX)
-set(SELENITE_VERSION "0.7.1-pre")
+project(selenite VERSION 0.7.2 LANGUAGES C CXX)
+set(SELENITE_VERSION "0.7.2-pre")
 
 option(SELENITE_ENABLE_TLS "Enable TLS support. http/https and ws/wss remain runtime scheme choices; OpenSSL is linked only when this is ON. Default ON; disabled with a warning if OpenSSL is not found." ON)
 option(SELENITE_ENABLE_SODIUM "Enable selenite.sodium backed by libsodium. When ON, libsodium is located and linked; when OFF, the module is absent. Default ON; disabled with a warning if libsodium is not found." ON)

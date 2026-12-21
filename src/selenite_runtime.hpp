@@ -266,6 +266,7 @@ namespace selenite
         std::atomic<std::size_t> errors_dropped{ 0 };
         std::atomic<std::size_t> errors_total{ 0 };
         std::condition_variable queue_cv;
+        std::size_t queue_waiters = 0;
         int on_error_ref = LUA_NOREF;
 
         std::mutex handles_mutex;
