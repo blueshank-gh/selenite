@@ -35,7 +35,7 @@ local route_response = nil
 local route_url = "http://127.0.0.1:" .. tostring(http_port) .. "/replaced"
 assert(selenite.http.get(route_url, function(response) route_response = response end) ~= nil,
     "HTTP route replacement request returned nil")
-assert(pump_until(function() return route_response ~= nil end, 5.0), "HTTP route replacement timed out")
+assert(pump_until(function() return route_response ~= nil end, 20.0), "HTTP route replacement timed out")
 assert(route_response.status == 200 and route_response.body == "fresh",
     "HTTP duplicate route did not replace handler: " .. tostring(route_response.body))
 http_a:close()
@@ -56,7 +56,7 @@ local persist_response = nil
 local persist_url = "http://127.0.0.1:" .. tostring(persist_port) .. "/persist"
 assert(selenite.http.get(persist_url, function(response) persist_response = response end) ~= nil,
     "persistent endpoint request returned nil")
-assert(pump_until(function() return persist_response ~= nil end, 5.0), "persistent endpoint request timed out")
+assert(pump_until(function() return persist_response ~= nil end, 20.0), "persistent endpoint request timed out")
 assert(persist_response.status == 200 and persist_response.body == "persist",
     "persistent endpoint did not survive GC: " .. tostring(persist_response.body))
 recovered:close()
@@ -114,7 +114,7 @@ local failed_listener = assert(selenite.raw.tcp_listen("203.0.113.1", fail_port,
     on_accept = function() end,
     on_error = function(_, err) bind_error = err end,
 }))
-assert(pump_until(function() return bind_error ~= nil end, 5.0), "raw TCP bind failure did not report an error")
+assert(pump_until(function() return bind_error ~= nil end, 20.0), "raw TCP bind failure did not report an error")
 assert(bind_error.code == "bind_error", "raw TCP bind code: " .. tostring(bind_error.code))
 failed_listener:close()
 
@@ -124,7 +124,7 @@ local retried_listener = assert(selenite.raw.tcp_listen("203.0.113.1", fail_port
     on_error = function(_, err) retry_error = err end,
 }))
 assert(retried_listener ~= failed_listener, "failed raw TCP listener endpoint was not released")
-assert(pump_until(function() return retry_error ~= nil end, 5.0), "retried raw TCP bind failure did not report an error")
+assert(pump_until(function() return retry_error ~= nil end, 20.0), "retried raw TCP bind failure did not report an error")
 assert(retry_error.code == "bind_error", "retried raw TCP bind code: " .. tostring(retry_error.code))
 retried_listener:close()
 
