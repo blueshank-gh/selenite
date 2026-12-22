@@ -285,6 +285,7 @@ namespace selenite
 
             Http1Stream(std::weak_ptr<HttpConnection> conn, asio::io_context& io, HttpRequest req);
 
+            void reset_for_request(HttpConnection& conn);
             void capture_request_limits(const HttpServerTunables& limits);
             void on_message_begin();
             bool on_url(const char* at, std::size_t len);
@@ -334,6 +335,7 @@ namespace selenite
             std::string incoming;
             std::array<char, 16384> read_buffer{};
             std::shared_ptr<Http1Stream> current_stream;
+            std::shared_ptr<Http1Stream> spare_stream;
             bool reading = false;
             bool monitor_read = false;
             bool upgraded = false;
@@ -348,6 +350,7 @@ namespace selenite
             void on_connection_closed() override;
 
             bool is_waiting_response() const;
+            std::shared_ptr<Http1Stream> acquire_stream(HttpConnection& conn);
             void ensure_stream();
             void handle_read(const asio::error_code& error, std::size_t bytes);
             void start_read();

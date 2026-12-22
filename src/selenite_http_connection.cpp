@@ -949,6 +949,27 @@ namespace selenite
             return current_stream && current_stream->waiting_response;
         }
 
+        std::shared_ptr<Http1Stream> Http1Connection::acquire_stream(HttpConnection& conn)
+        {
+            std::shared_ptr<Http1Stream> stream;
+            if (spare_stream && spare_stream.use_count() == 1)
+            {
+                stream = std::move(spare_stream);
+                stream->reset_for_request(conn);
+            }
+            else
+            {
+                stream = std::make_shared<Http1Stream>(connection, conn.io(), HttpRequest());
+                const auto& limits = conn.current_tunables();
+                if (limits)
+                {
+                    stream->capture_request_limits(*limits);
+                }
+            }
+            conn.register_stream(stream);
+            return stream;
+        }
+
         void Http1Connection::ensure_stream()
         {
             if (current_stream)
@@ -966,13 +987,7 @@ namespace selenite
             {
                 return;
             }
-            current_stream = std::make_shared<Http1Stream>(connection, conn->io(), HttpRequest());
-            const auto& limits = conn->current_tunables();
-            if (limits)
-            {
-                current_stream->capture_request_limits(*limits);
-            }
-            conn->register_stream(current_stream);
+            current_stream = acquire_stream(*conn);
         }
 
         void Http1Connection::start()
@@ -1044,6 +1059,7 @@ namespace selenite
                 conn.close_now(true);
                 return;
             }
+            spare_stream = std::move(stream_ptr);
             parsing_paused = false;
             llhttp_resume(&parser);
             if (!incoming.empty())
@@ -1179,17 +1195,20 @@ namespace selenite
             {
                 HttpConnection*& slot;
                 HttpConnection* previous;
+
                 ActiveScope(HttpConnection*& slot, HttpConnection& value)
                     : slot(slot)
                     , previous(slot)
                 {
                     slot = &value;
                 }
+
                 ~ActiveScope()
                 {
                     slot = previous;
                 }
             } active_scope(active_connection, conn);
+
             if (conn.is_closed() || is_waiting_response() || upgraded)
             {
                 return;
@@ -1301,13 +1320,7 @@ namespace selenite
                 conn->unregister_stream(current_stream.get());
                 current_stream.reset();
             }
-            current_stream = std::make_shared<Http1Stream>(connection, conn->io(), HttpRequest());
-            const auto& limits = conn->current_tunables();
-            if (limits)
-            {
-                current_stream->capture_request_limits(*limits);
-            }
-            conn->register_stream(current_stream);
+            current_stream = acquire_stream(*conn);
         }
 
         bool Http1Connection::on_url(const char* at, std::size_t len)
