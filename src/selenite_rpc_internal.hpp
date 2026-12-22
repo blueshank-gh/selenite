@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -58,26 +59,38 @@ namespace selenite
         constexpr long k_default_response_bytes = 8 * 1024 * 1024;
         constexpr const char* k_loopback_host = "127.0.0.1";
 
-        struct RpcCallState : AuxHandle
+        struct RpcClientConfig
         {
-            std::shared_ptr<HttpClient> http_client;
-
-            int on_response_ref = LUA_NOREF;
-            int on_error_ref = LUA_NOREF;
-
             std::string url;
-            std::string method;
-            json params;
-            bool has_params = false;
-            bool batch = false;
-            json batch_requests;
+            std::shared_ptr<const ParsedHttpUrl> parsed_url;
+            std::string canonical_url;
             std::vector<std::pair<std::string, std::string>> headers;
+            std::shared_ptr<const std::vector<std::pair<std::string, std::string>>> default_headers;
             long timeout_ms = k_default_timeout_ms;
             bool verify_tls = true;
             long max_response_bytes = k_default_response_bytes;
             std::string http_version;
             std::string proxy;
             std::string ca_pem;
+        };
+
+        struct RpcCallState : AuxHandle
+        {
+            std::shared_ptr<HttpClient> http_client;
+            std::shared_ptr<const RpcClientConfig> config;
+
+            int on_response_ref = LUA_NOREF;
+            int on_error_ref = LUA_NOREF;
+
+            std::string method;
+            json params;
+            bool has_params = false;
+            bool batch = false;
+            json batch_requests;
+            std::vector<std::pair<std::string, std::string>> headers;
+            bool has_header_overrides = false;
+            long timeout_ms = k_default_timeout_ms;
+            long max_response_bytes = k_default_response_bytes;
             std::uint64_t rpc_id = 0;
 
             std::mutex completion_mutex;
@@ -104,14 +117,7 @@ namespace selenite
 
         struct RpcClientState : AuxHandle
         {
-            std::string url;
-            std::vector<std::pair<std::string, std::string>> headers;
-            long timeout_ms = k_default_timeout_ms;
-            bool verify_tls = true;
-            long max_response_bytes = k_default_response_bytes;
-            std::string http_version;
-            std::string proxy;
-            std::string ca_pem;
+            std::shared_ptr<const RpcClientConfig> config;
 
             void stop_transport() override
             {
@@ -126,14 +132,11 @@ namespace selenite
         struct RpcNotifyState : AuxHandle
         {
             std::shared_ptr<HttpClient> http_client;
-            std::string url;
+            std::shared_ptr<const RpcClientConfig> config;
             std::string body;
             long timeout_ms = k_default_timeout_ms;
-            bool verify_tls = true;
-            std::string http_version;
-            std::string proxy;
-            std::string ca_pem;
             std::vector<std::pair<std::string, std::string>> headers;
+            bool has_header_overrides = false;
 
             void stop_transport() override
             {
@@ -164,6 +167,7 @@ namespace selenite
             std::string path = "/";
             long max_body_bytes = k_default_max_body_bytes;
             long handler_timeout_ms = k_handler_wait_ms;
+            std::size_t batch_concurrency = 1;
             bool expose_errors = false;
             int bound_port = 0;
             std::size_t io_workers = 1;
@@ -196,6 +200,8 @@ namespace selenite
         struct RpcHandlerResponse
         {
             int status = 200;
+            bool has_response = false;
+            json response;
             std::string body;
         };
 
@@ -221,9 +227,16 @@ namespace selenite
         {
             bool precomputed = false;
             bool has_id = false;
+            bool settled = false;
+            bool running = false;
+            bool has_response = false;
+            bool has_raw_response = false;
+            int raw_status = 200;
             json id;
             json response;
+            std::string raw_body;
             std::shared_ptr<RpcRequestData> data;
+            std::weak_ptr<TaskState> task;
         };
 
         struct RpcRequestState : std::enable_shared_from_this<RpcRequestState>, EventTargetBase
@@ -235,16 +248,16 @@ namespace selenite
             bool batch = false;
             bool finished = false;
             bool cancelled = false;
+            bool advancing = false;
             std::vector<RpcPendingItem> items;
             std::size_t next_item = 0;
-            json responses = json::array();
-            std::weak_ptr<TaskState> current_task;
+            std::size_t in_flight = 0;
 
             bool dispatch_event(Runtime& runtime, const std::shared_ptr<EventTargetBase>& self, EventPayload& payload, lua_State* L) override;
         };
 
         bool read_io_workers_option(lua_State* L, int index, std::string& out);
-        bool valid_utf8(const std::string& value);
+        bool valid_utf8(std::string_view value);
         std::string json_dump_safe(const json& value);
         using UrlParts = ParsedHttpUrl;
         bool parse_url_parts(const std::string& url, UrlParts& out);
@@ -257,7 +270,7 @@ namespace selenite
         bool json_to_lua(lua_State* L, const json& value, int depth);
         bool json_to_lua(lua_State* L, const json& value);
         json make_rpc_error(const json& id, long code, const std::string& message, const json* data);
-        json make_rpc_result(const json& id, const json& result);
+        json make_rpc_result(const json& id, json result);
         long rpc_code_from_string(const std::string& code);
         void read_handler_error(lua_State* L, int index, long& code, std::string& message, json& data, bool& has_data);
         bool load_rpc_methods(lua_State* L, int index, RpcServerState& state);

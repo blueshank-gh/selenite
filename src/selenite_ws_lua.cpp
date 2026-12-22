@@ -1141,7 +1141,14 @@ namespace selenite
         rt->add_aux_handle(state);
         push_state_userdata(L, state, "selenite.ws.socket");
 
-        auto client = std::make_shared<WsClient>(rt->io, std::move(client_options));
+        RuntimeIoBinding ws_binding = rt->io_pool.choose_binding();
+        auto client = std::make_shared<WsClient>(
+            std::move(ws_binding), std::move(client_options)
+#if SELENITE_ENABLE_TLS
+                                       ,
+            rt->tls_context_cache
+#endif
+        );
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             state->connector = client;

@@ -139,9 +139,10 @@ namespace selenite
 
         struct RedisSubscription : AuxHandle, std::enable_shared_from_this<RedisSubscription>
         {
-            explicit RedisSubscription(asio::io_context& io)
-                : connect_timer(io)
-                , reconnect_timer(io)
+            explicit RedisSubscription(RuntimeIoBinding io_binding)
+                : binding(std::move(io_binding))
+                , connect_timer(binding.io())
+                , reconnect_timer(binding.io())
             {
             }
 
@@ -180,18 +181,20 @@ namespace selenite
             std::atomic<std::uint64_t> connect_generation{ 0 };
             std::atomic<int> link_status{ 0 };
 
+            RuntimeIoBinding binding;
             std::shared_ptr<SocketStream> stream;
             asio::steady_timer connect_timer;
             asio::steady_timer reconnect_timer;
             std::array<char, k_redis_read_buffer> read_buffer{};
-            std::string incoming;
-            std::deque<std::shared_ptr<std::string>> write_queue;
-            bool writing = false;
+            InboundBuffer inbound;
+            RespFrameScanner scanner;
+            OutboundBuffer outbound;
             bool handshake_complete = false;
             bool subscribed = false;
             RedisHandshake handshake;
 #if SELENITE_ENABLE_TLS
             std::shared_ptr<asio::ssl::context> tls_context;
+            std::shared_ptr<ClientTlsSession> tls_session = std::make_shared<ClientTlsSession>();
 #endif
 
             void start_connect();
@@ -203,7 +206,7 @@ namespace selenite
             void do_read();
             bool process_incoming();
             bool handle_value(RespValue& value);
-            void queue_raw(std::shared_ptr<std::string> data);
+            void queue_raw(std::string data);
             void do_write();
             void close_socket();
             void shutdown_on_io();
@@ -220,10 +223,11 @@ namespace selenite
 
         struct RedisClientState : AuxHandle, std::enable_shared_from_this<RedisClientState>
         {
-            explicit RedisClientState(asio::io_context& io)
-                : connect_timer(io)
-                , reconnect_timer(io)
-                , command_timer(io)
+            explicit RedisClientState(RuntimeIoBinding io_binding)
+                : binding(std::move(io_binding))
+                , connect_timer(binding.io())
+                , reconnect_timer(binding.io())
+                , command_timer(binding.io())
             {
             }
 
@@ -232,8 +236,9 @@ namespace selenite
                 io_closed.store(true);
                 close_socket();
                 command_timer.cancel();
-                write_queue.clear();
-                incoming.clear();
+                outbound.discard_all();
+                inbound.clear();
+                scanner.reset();
                 pending_requests.clear();
             }
 
@@ -271,19 +276,21 @@ namespace selenite
 
             bool handshake_complete = false;
             RedisHandshake handshake;
+            RuntimeIoBinding binding;
             std::shared_ptr<SocketStream> stream;
             asio::steady_timer connect_timer;
             asio::steady_timer reconnect_timer;
             asio::steady_timer command_timer;
             std::uint64_t command_timer_deadline_ns = 0;
             std::array<char, k_redis_read_buffer> read_buffer{};
-            std::string incoming;
-            std::deque<std::shared_ptr<std::string>> write_queue;
-            bool writing = false;
+            InboundBuffer inbound;
+            RespFrameScanner scanner;
+            OutboundBuffer outbound;
             std::deque<std::weak_ptr<RedisRequest>> pending_requests;
             std::vector<std::weak_ptr<RedisSubscription>> subscriptions;
 #if SELENITE_ENABLE_TLS
             std::shared_ptr<asio::ssl::context> tls_context;
+            std::shared_ptr<ClientTlsSession> tls_session = std::make_shared<ClientTlsSession>();
 #endif
 
             void start_connect();
@@ -295,7 +302,7 @@ namespace selenite
             void do_read();
             bool process_incoming();
             bool handle_value(RespValue& value);
-            void queue_raw(std::shared_ptr<std::string> data);
+            void queue_raw(std::string data);
             void do_write();
             void close_socket();
             void shutdown_on_io();
@@ -569,14 +576,14 @@ namespace selenite
             }
         }
 
-        void RedisClientState::queue_raw(std::shared_ptr<std::string> data)
+        void RedisClientState::queue_raw(std::string data)
         {
-            if (io_closed.load() || closed.load() || !stream)
+            if (io_closed.load() || closed.load() || !stream || data.empty())
             {
                 return;
             }
-            write_queue.push_back(std::move(data));
-            if (!writing)
+            outbound.append_owned(std::move(data));
+            if (!outbound.in_flight())
             {
                 do_write();
             }
@@ -584,43 +591,32 @@ namespace selenite
 
         void RedisClientState::do_write()
         {
-            if (write_queue.empty() || io_closed.load() || closed.load() || !stream)
+            if (io_closed.load() || closed.load() || !stream || !outbound.begin_write())
             {
-                writing = false;
                 return;
             }
-            writing = true;
             constexpr std::size_t kCoalesceLimit = 64 * 1024;
-            std::size_t take_count = 1;
-            std::size_t take_bytes = write_queue.front()->size();
-            while (take_count < write_queue.size())
-            {
-                const std::size_t part_bytes = write_queue[take_count]->size();
-                if (take_bytes + part_bytes > kCoalesceLimit)
-                {
-                    break;
-                }
-                take_bytes += part_bytes;
-                ++take_count;
-            }
-            std::shared_ptr<std::string> data;
-            if (take_count == 1)
-            {
-                data = write_queue.front();
-            }
-            else
-            {
-                data = std::make_shared<std::string>();
-                data->reserve(take_bytes);
-                for (std::size_t index = 0; index < take_count; ++index)
-                {
-                    data->append(*write_queue[index]);
-                }
-            }
+            const std::size_t slice = outbound.next_slice_size(kCoalesceLimit);
+            const std::uint64_t generation = outbound.generation();
             auto self = shared_from_this();
-            stream->async_write(asio::buffer(*data), [self, data, take_count](const asio::error_code& ec, std::size_t) {
+            stream->async_write(asio::buffer(outbound.active_data(), slice), [self, generation](const asio::error_code& ec, std::size_t n) {
+                if (generation != self->outbound.generation())
+                {
+                    self->outbound.complete_write(n, generation);
+                    if (!self->io_closed.load() && !self->closed.load() && self->stream && self->outbound.has_pending())
+                    {
+                        self->do_write();
+                    }
+                    return;
+                }
                 if (ec)
                 {
+                    if (ec == asio::error::operation_aborted)
+                    {
+                        self->outbound.complete_write(0, generation);
+                        return;
+                    }
+                    self->outbound.discard_all();
                     if (self->io_closed.load() || self->closed.load())
                     {
                         return;
@@ -630,18 +626,13 @@ namespace selenite
                 }
                 if (self->io_closed.load() || self->closed.load())
                 {
+                    self->outbound.complete_write(n, generation);
                     return;
                 }
-                for (std::size_t index = 0; index < take_count && !self->write_queue.empty(); ++index)
+                if (self->outbound.complete_write(n, generation))
                 {
-                    self->write_queue.pop_front();
+                    self->do_write();
                 }
-                if (self->write_queue.empty())
-                {
-                    self->writing = false;
-                    return;
-                }
-                self->do_write();
             });
         }
 
@@ -664,9 +655,9 @@ namespace selenite
             link_status.store(2);
             close_socket();
             fail_pending_requests("connection_closed", "client closed");
-            write_queue.clear();
-            writing = false;
-            incoming.clear();
+            outbound.reset_generation();
+            inbound.clear();
+            scanner.reset();
             handshake_complete = false;
         }
 
@@ -676,12 +667,12 @@ namespace selenite
             std::shared_ptr<Runtime> rt = runtime.lock();
             if (rt)
             {
-                if (rt->io.stopped())
+                if (binding.io().stopped())
                 {
                     shutdown_on_io();
                     return;
                 }
-                asio::post(rt->io, [self]() { self->shutdown_on_io(); });
+                asio::post(binding.io(), [self]() { self->shutdown_on_io(); });
                 return;
             }
             shutdown_on_io();
@@ -730,8 +721,8 @@ namespace selenite
                     self->terminate("timeout", "connect timeout", false);
                 });
             }
-            auto socket = std::make_shared<asio::ip::tcp::socket>(rt->io);
-            auto resolver = std::make_shared<asio::ip::tcp::resolver>(rt->io);
+            auto socket = std::make_shared<asio::ip::tcp::socket>(binding.io());
+            auto resolver = std::make_shared<asio::ip::tcp::resolver>(binding.io());
             std::string host_value = host;
             std::string service = std::to_string(port);
             resolver->async_resolve(
@@ -775,7 +766,8 @@ namespace selenite
                 terminate("tls_config", "TLS context is unavailable", false, false);
                 return;
             }
-            stream = std::make_shared<SocketStream>(std::move(socket), tls ? tls_context : nullptr, true, verify_tls, server_name);
+            stream = std::make_shared<SocketStream>(
+                std::move(socket), tls ? tls_context : nullptr, true, verify_tls, server_name, tls ? tls_session : nullptr);
 #else
             if (tls)
             {
@@ -815,7 +807,7 @@ namespace selenite
             std::string encoded;
             if (handshake.next_command(encoded))
             {
-                queue_raw(std::make_shared<std::string>(std::move(encoded)));
+                queue_raw(std::move(encoded));
                 return;
             }
             handshake_complete = true;
@@ -864,7 +856,7 @@ namespace selenite
                 {
                     return;
                 }
-                self->incoming.append(self->read_buffer.data(), n);
+                self->inbound.append(self->read_buffer.data(), n);
                 if (!self->process_incoming())
                 {
                     return;
@@ -883,50 +875,57 @@ namespace selenite
 
         bool RedisClientState::process_incoming()
         {
-            std::size_t offset = 0;
-            while (offset < incoming.size())
+            for (;;)
             {
-                const std::size_t start = offset;
-                std::size_t parse_pos = offset;
-                RespValue value;
-                std::string error;
+                const std::string_view window = inbound.view();
+                if (window.empty())
+                {
+                    break;
+                }
                 RespParseLimits limits;
                 limits.max_bulk_bytes = max_bulk_bytes;
                 limits.max_array_length = max_array_length;
                 limits.max_depth = k_redis_max_depth;
-                RespParseState state;
-                const RespParseStatus status = parse_resp_value(incoming, parse_pos, limits, 0, state, value, error);
-                if (status == RespParseStatus::incomplete)
+                std::size_t frame_size = 0;
+                std::string error;
+                const RespParseStatus scan = scan_resp_frame(window, limits, scanner, frame_size, error);
+                if (scan == RespParseStatus::incomplete)
                 {
-                    if (incoming.size() - start > max_reply_bytes)
+                    if (window.size() > max_reply_bytes)
                     {
                         terminate("protocol_error", "reply exceeds max_reply_bytes", true, false);
                         return false;
                     }
-                    offset = start;
                     break;
                 }
-                if (status == RespParseStatus::error)
+                if (scan == RespParseStatus::error)
                 {
                     terminate("protocol_error", error.empty() ? "malformed reply" : error, true, false);
                     return false;
                 }
-                const std::size_t consumed = parse_pos - start;
-                if (consumed > max_reply_bytes)
+                if (frame_size == 0 || frame_size > max_reply_bytes)
                 {
                     terminate("protocol_error", "reply exceeds max_reply_bytes", true, false);
                     return false;
                 }
-                offset = parse_pos;
+                std::size_t parse_pos = 0;
+                RespValue value;
+                std::string parse_error;
+                RespParseState state;
+                const RespParseStatus status = parse_resp_value(window.substr(0, frame_size), parse_pos, limits, 0, state, value, parse_error);
+                if (status != RespParseStatus::ok || parse_pos != frame_size)
+                {
+                    terminate("protocol_error", parse_error.empty() ? "malformed reply" : parse_error, true, false);
+                    return false;
+                }
+                scanner.reset();
+                inbound.consume(frame_size);
                 if (!handle_value(value))
                 {
                     return false;
                 }
             }
-            if (offset > 0 && !incoming.empty())
-            {
-                incoming.erase(0, offset);
-            }
+            inbound.compact();
             return true;
         }
 
@@ -1038,9 +1037,9 @@ namespace selenite
             io_closed.store(false);
             connected.store(false);
             handshake_complete = false;
-            incoming.clear();
-            write_queue.clear();
-            writing = false;
+            inbound.clear();
+            scanner.reset();
+            outbound.reset_generation();
             connect_timer.cancel();
             if (stream)
             {
@@ -1065,9 +1064,9 @@ namespace selenite
             io_closed.store(true);
             close_socket();
             fail_pending_requests("connection_closed", message.empty() ? "connection closed" : message);
-            write_queue.clear();
-            writing = false;
-            incoming.clear();
+            outbound.reset_generation();
+            inbound.clear();
+            scanner.reset();
             handshake_complete = false;
             if (closed.load())
             {
@@ -1092,14 +1091,14 @@ namespace selenite
             }
         }
 
-        void RedisSubscription::queue_raw(std::shared_ptr<std::string> data)
+        void RedisSubscription::queue_raw(std::string data)
         {
-            if (io_closed.load() || closed.load() || !stream)
+            if (io_closed.load() || closed.load() || !stream || data.empty())
             {
                 return;
             }
-            write_queue.push_back(std::move(data));
-            if (!writing)
+            outbound.append_owned(std::move(data));
+            if (!outbound.in_flight())
             {
                 do_write();
             }
@@ -1107,43 +1106,32 @@ namespace selenite
 
         void RedisSubscription::do_write()
         {
-            if (write_queue.empty() || io_closed.load() || closed.load() || !stream)
+            if (io_closed.load() || closed.load() || !stream || !outbound.begin_write())
             {
-                writing = false;
                 return;
             }
-            writing = true;
             constexpr std::size_t kCoalesceLimit = 64 * 1024;
-            std::size_t take_count = 1;
-            std::size_t take_bytes = write_queue.front()->size();
-            while (take_count < write_queue.size())
-            {
-                const std::size_t part_bytes = write_queue[take_count]->size();
-                if (take_bytes + part_bytes > kCoalesceLimit)
-                {
-                    break;
-                }
-                take_bytes += part_bytes;
-                ++take_count;
-            }
-            std::shared_ptr<std::string> data;
-            if (take_count == 1)
-            {
-                data = write_queue.front();
-            }
-            else
-            {
-                data = std::make_shared<std::string>();
-                data->reserve(take_bytes);
-                for (std::size_t index = 0; index < take_count; ++index)
-                {
-                    data->append(*write_queue[index]);
-                }
-            }
+            const std::size_t slice = outbound.next_slice_size(kCoalesceLimit);
+            const std::uint64_t generation = outbound.generation();
             auto self = shared_from_this();
-            stream->async_write(asio::buffer(*data), [self, data, take_count](const asio::error_code& ec, std::size_t) {
+            stream->async_write(asio::buffer(outbound.active_data(), slice), [self, generation](const asio::error_code& ec, std::size_t n) {
+                if (generation != self->outbound.generation())
+                {
+                    self->outbound.complete_write(n, generation);
+                    if (!self->io_closed.load() && !self->closed.load() && self->stream && self->outbound.has_pending())
+                    {
+                        self->do_write();
+                    }
+                    return;
+                }
                 if (ec)
                 {
+                    if (ec == asio::error::operation_aborted)
+                    {
+                        self->outbound.complete_write(0, generation);
+                        return;
+                    }
+                    self->outbound.discard_all();
                     if (self->io_closed.load() || self->closed.load())
                     {
                         return;
@@ -1153,18 +1141,13 @@ namespace selenite
                 }
                 if (self->io_closed.load() || self->closed.load())
                 {
+                    self->outbound.complete_write(n, generation);
                     return;
                 }
-                for (std::size_t index = 0; index < take_count && !self->write_queue.empty(); ++index)
+                if (self->outbound.complete_write(n, generation))
                 {
-                    self->write_queue.pop_front();
+                    self->do_write();
                 }
-                if (self->write_queue.empty())
-                {
-                    self->writing = false;
-                    return;
-                }
-                self->do_write();
             });
         }
 
@@ -1186,9 +1169,9 @@ namespace selenite
             connected.store(false);
             link_status.store(2);
             close_socket();
-            write_queue.clear();
-            writing = false;
-            incoming.clear();
+            outbound.reset_generation();
+            inbound.clear();
+            scanner.reset();
             handshake_complete = false;
             subscribed = false;
         }
@@ -1199,12 +1182,12 @@ namespace selenite
             std::shared_ptr<Runtime> rt = runtime.lock();
             if (rt)
             {
-                if (rt->io.stopped())
+                if (binding.io().stopped())
                 {
                     shutdown_on_io();
                     return;
                 }
-                asio::post(rt->io, [self]() { self->shutdown_on_io(); });
+                asio::post(binding.io(), [self]() { self->shutdown_on_io(); });
                 return;
             }
             shutdown_on_io();
@@ -1320,8 +1303,8 @@ namespace selenite
                     self->terminate("timeout", "connect timeout", false);
                 });
             }
-            auto socket = std::make_shared<asio::ip::tcp::socket>(rt->io);
-            auto resolver = std::make_shared<asio::ip::tcp::resolver>(rt->io);
+            auto socket = std::make_shared<asio::ip::tcp::socket>(binding.io());
+            auto resolver = std::make_shared<asio::ip::tcp::resolver>(binding.io());
             std::string host_value = host;
             std::string service = std::to_string(port);
             resolver->async_resolve(
@@ -1365,7 +1348,8 @@ namespace selenite
                 terminate("tls_config", "TLS context is unavailable", true, false);
                 return;
             }
-            stream = std::make_shared<SocketStream>(std::move(socket), tls ? tls_context : nullptr, true, verify_tls, server_name);
+            stream = std::make_shared<SocketStream>(
+                std::move(socket), tls ? tls_context : nullptr, true, verify_tls, server_name, tls ? tls_session : nullptr);
 #else
             if (tls)
             {
@@ -1405,7 +1389,7 @@ namespace selenite
             std::string encoded;
             if (handshake.next_command(encoded))
             {
-                queue_raw(std::make_shared<std::string>(std::move(encoded)));
+                queue_raw(std::move(encoded));
                 return;
             }
             handshake_complete = true;
@@ -1427,7 +1411,7 @@ namespace selenite
             std::string encoded;
             append_resp_command(encoded, args);
             subscribed = true;
-            queue_raw(std::make_shared<std::string>(std::move(encoded)));
+            queue_raw(std::move(encoded));
         }
 
         void RedisSubscription::start_read()
@@ -1451,7 +1435,7 @@ namespace selenite
                 {
                     return;
                 }
-                self->incoming.append(self->read_buffer.data(), n);
+                self->inbound.append(self->read_buffer.data(), n);
                 if (!self->process_incoming())
                 {
                     return;
@@ -1470,50 +1454,57 @@ namespace selenite
 
         bool RedisSubscription::process_incoming()
         {
-            std::size_t offset = 0;
-            while (offset < incoming.size())
+            for (;;)
             {
-                const std::size_t start = offset;
-                std::size_t parse_pos = offset;
-                RespValue value;
-                std::string error;
+                const std::string_view window = inbound.view();
+                if (window.empty())
+                {
+                    break;
+                }
                 RespParseLimits limits;
                 limits.max_bulk_bytes = max_bulk_bytes;
                 limits.max_array_length = max_array_length;
                 limits.max_depth = k_redis_max_depth;
-                RespParseState state;
-                const RespParseStatus status = parse_resp_value(incoming, parse_pos, limits, 0, state, value, error);
-                if (status == RespParseStatus::incomplete)
+                std::size_t frame_size = 0;
+                std::string error;
+                const RespParseStatus scan = scan_resp_frame(window, limits, scanner, frame_size, error);
+                if (scan == RespParseStatus::incomplete)
                 {
-                    if (incoming.size() - start > max_reply_bytes)
+                    if (window.size() > max_reply_bytes)
                     {
                         terminate("protocol_error", "reply exceeds max_reply_bytes", false, false);
                         return false;
                     }
-                    offset = start;
                     break;
                 }
-                if (status == RespParseStatus::error)
+                if (scan == RespParseStatus::error)
                 {
                     terminate("protocol_error", error.empty() ? "malformed reply" : error, true, false);
                     return false;
                 }
-                const std::size_t consumed = parse_pos - start;
-                if (consumed > max_reply_bytes)
+                if (frame_size == 0 || frame_size > max_reply_bytes)
                 {
                     terminate("protocol_error", "reply exceeds max_reply_bytes", true, false);
                     return false;
                 }
-                offset = parse_pos;
+                std::size_t parse_pos = 0;
+                RespValue value;
+                std::string parse_error;
+                RespParseState state;
+                const RespParseStatus status = parse_resp_value(window.substr(0, frame_size), parse_pos, limits, 0, state, value, parse_error);
+                if (status != RespParseStatus::ok || parse_pos != frame_size)
+                {
+                    terminate("protocol_error", parse_error.empty() ? "malformed reply" : parse_error, true, false);
+                    return false;
+                }
+                scanner.reset();
+                inbound.consume(frame_size);
                 if (!handle_value(value))
                 {
                     return false;
                 }
             }
-            if (offset > 0 && !incoming.empty())
-            {
-                incoming.erase(0, offset);
-            }
+            inbound.compact();
             return true;
         }
 
@@ -1641,9 +1632,9 @@ namespace selenite
             connected.store(false);
             handshake_complete = false;
             subscribed = false;
-            incoming.clear();
-            write_queue.clear();
-            writing = false;
+            inbound.clear();
+            scanner.reset();
+            outbound.reset_generation();
             connect_timer.cancel();
             if (stream)
             {
@@ -1667,9 +1658,9 @@ namespace selenite
             }
             io_closed.store(true);
             close_socket();
-            write_queue.clear();
-            writing = false;
-            incoming.clear();
+            outbound.reset_generation();
+            inbound.clear();
+            scanner.reset();
             handshake_complete = false;
             subscribed = false;
             if (closed.load())
@@ -2099,7 +2090,7 @@ namespace selenite
             }
             rt->add_aux_handle(request);
             auto self = state;
-            asio::post(rt->io, [self, request, encoded = std::move(encoded), timeout_ms]() mutable {
+            asio::post(state->binding.io(), [self, request, encoded = std::move(encoded), timeout_ms]() mutable {
                 if (self->io_closed.load() || self->closed.load() || !self->connected.load())
                 {
                     self->pending_count.fetch_sub(1, std::memory_order_relaxed);
@@ -2107,7 +2098,7 @@ namespace selenite
                     return;
                 }
                 self->pending_requests.push_back(request);
-                self->queue_raw(std::make_shared<std::string>(std::move(encoded)));
+                self->queue_raw(std::move(encoded));
                 if (timeout_ms > 0)
                 {
                     const std::uint64_t deadline_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2168,7 +2159,7 @@ namespace selenite
                 lua_pushstring(L, "no runtime");
                 return 2;
             }
-            auto sub = std::make_shared<RedisSubscription>(rt->io);
+            auto sub = std::make_shared<RedisSubscription>(rt->io_pool.choose_binding());
             sub->id = rt->next_id.fetch_add(1);
             sub->runtime = rt;
             sub->client = state;
@@ -2200,7 +2191,7 @@ namespace selenite
             rt->add_aux_handle(sub);
             push_subscription_userdata(L, sub);
             state->subscriptions.push_back(sub);
-            asio::post(rt->io, [sub]() { sub->start_connect(); });
+            asio::post(sub->binding.io(), [sub]() { sub->start_connect(); });
             return 1;
         }
 
@@ -2426,7 +2417,7 @@ namespace selenite
             return 2;
         }
 
-        auto state = std::make_shared<RedisClientState>(rt->io);
+        auto state = std::make_shared<RedisClientState>(rt->io_pool.choose_binding());
         state->id = rt->next_id.fetch_add(1);
         state->runtime = rt;
         state->host = parts.host;
@@ -2523,7 +2514,8 @@ namespace selenite
         if (tls)
         {
             std::string tls_error;
-            state->tls_context = make_client_tls_context(state->verify_tls, ca_pem, cert_pem, key_pem, tls_error);
+            state->tls_context = rt->tls_context_cache ? rt->tls_context_cache->get(state->verify_tls, ca_pem, cert_pem, key_pem, tls_error)
+                                                       : make_client_tls_context(state->verify_tls, ca_pem, cert_pem, key_pem, tls_error);
             if (!state->tls_context || !tls_error.empty())
             {
                 lua_pushnil(L);
@@ -2541,7 +2533,7 @@ namespace selenite
         }
         rt->add_aux_handle(state);
         push_state_userdata(L, state, "selenite.redis.client");
-        asio::post(rt->io, [state]() { state->start_connect(); });
+        asio::post(state->binding.io(), [state]() { state->start_connect(); });
         return 1;
     }
 } // namespace selenite

@@ -42,6 +42,9 @@ namespace selenite
         std::string url;
         std::string body;
         std::vector<std::pair<std::string, std::string>> headers;
+        std::shared_ptr<const std::vector<std::pair<std::string, std::string>>> shared_headers;
+        std::shared_ptr<const ParsedHttpUrl> parsed_url;
+        std::string canonical_url;
         long timeout_ms = 30000;
         bool follow_redirects = false;
         bool safe_redirects = true;

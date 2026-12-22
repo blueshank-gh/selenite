@@ -1,10 +1,12 @@
 #include "selenite_socket_stream.hpp"
 
 #include <algorithm>
+#include <ctime>
 #include <utility>
 
 #if SELENITE_ENABLE_TLS
     #include <openssl/err.h>
+    #include <openssl/evp.h>
     #include <openssl/x509.h>
     #ifdef _WIN32
         #ifndef WIN32_LEAN_AND_MEAN
@@ -215,6 +217,11 @@ namespace selenite
     #endif
     }
 
+    namespace
+    {
+        int on_new_session_cb(SSL* ssl, SSL_SESSION* session);
+    }
+
     std::shared_ptr<asio::ssl::context> make_client_tls_context(
         bool verify_tls, const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem, std::string& error_code,
         const std::vector<std::string>& alpn_protocols)
@@ -269,6 +276,8 @@ namespace selenite
                     return nullptr;
                 }
             }
+            SSL_CTX_set_session_cache_mode(context->native_handle(), SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
+            SSL_CTX_sess_set_new_cb(context->native_handle(), &on_new_session_cb);
             return context;
         }
         catch (const std::exception&)
@@ -277,6 +286,242 @@ namespace selenite
             return nullptr;
         }
     }
+
+    namespace
+    {
+        int tls_session_ex_index()
+        {
+            static const int index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+            return index;
+        }
+
+        int on_new_session_cb(SSL* ssl, SSL_SESSION* session)
+        {
+            if (ssl == nullptr || session == nullptr || !SSL_SESSION_is_resumable(session))
+            {
+                return 0;
+            }
+            auto* slot = static_cast<ClientTlsSession*>(SSL_get_ex_data(ssl, tls_session_ex_index()));
+            if (slot == nullptr)
+            {
+                return 0;
+            }
+            SSL_SESSION_up_ref(session);
+            slot->store(session);
+            return 0;
+        }
+
+        std::string client_tls_cache_key(
+            bool verify_tls, const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem,
+            const std::vector<std::string>& alpn_protocols)
+        {
+            unsigned char digest[EVP_MAX_MD_SIZE];
+            unsigned int digest_length = 0;
+            EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+            const char version[] = "selenite-tls-v1";
+            EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr);
+            EVP_DigestUpdate(ctx, version, sizeof(version));
+            const unsigned char verify_byte = verify_tls ? 1 : 0;
+            EVP_DigestUpdate(ctx, &verify_byte, 1);
+            auto feed = [ctx](const std::string& value) {
+                const std::uint32_t length = static_cast<std::uint32_t>(value.size());
+                EVP_DigestUpdate(ctx, &length, sizeof(length));
+                if (length != 0)
+                {
+                    EVP_DigestUpdate(ctx, value.data(), length);
+                }
+            };
+            feed(ca_pem);
+            feed(cert_pem);
+            feed(key_pem);
+            const std::uint32_t alpn_count = static_cast<std::uint32_t>(alpn_protocols.size());
+            EVP_DigestUpdate(ctx, &alpn_count, sizeof(alpn_count));
+            for (const auto& protocol : alpn_protocols)
+            {
+                feed(protocol);
+            }
+            EVP_DigestFinal_ex(ctx, digest, &digest_length);
+            EVP_MD_CTX_free(ctx);
+            static const char hex[] = "0123456789abcdef";
+            std::string out;
+            out.resize(digest_length * 2);
+            for (unsigned int i = 0; i < digest_length; ++i)
+            {
+                out[i * 2] = hex[(digest[i] >> 4) & 0x0F];
+                out[i * 2 + 1] = hex[digest[i] & 0x0F];
+            }
+            return out;
+        }
+    } // namespace
+
+    ClientTlsSession::~ClientTlsSession()
+    {
+        if (session_ != nullptr)
+        {
+            SSL_SESSION_free(session_);
+        }
+    }
+
+    void ClientTlsSession::store(SSL_SESSION* value)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (session_ == value)
+        {
+            return;
+        }
+        if (session_ != nullptr)
+        {
+            SSL_SESSION_free(session_);
+        }
+        session_ = value;
+    }
+
+    SSL_SESSION* ClientTlsSession::take()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        SSL_SESSION* value = session_;
+        session_ = nullptr;
+        if (value != nullptr)
+        {
+            bool usable = SSL_SESSION_is_resumable(value) != 0;
+            const long timeout = SSL_SESSION_get_timeout(value);
+            if (timeout > 0 && static_cast<long>(SSL_SESSION_get_time(value)) + timeout <= static_cast<long>(std::time(nullptr)))
+            {
+                usable = false;
+            }
+            if (!usable)
+            {
+                SSL_SESSION_free(value);
+                return nullptr;
+            }
+        }
+        return value;
+    }
+
+    void attach_client_tls_session(SSL* ssl, const std::shared_ptr<ClientTlsSession>& slot)
+    {
+        if (ssl == nullptr || !slot)
+        {
+            return;
+        }
+        SSL_set_ex_data(ssl, tls_session_ex_index(), slot.get());
+        SSL_SESSION* session = slot->take();
+        if (session != nullptr)
+        {
+            if (SSL_set_session(ssl, session) != 1)
+            {
+                ERR_clear_error();
+            }
+            SSL_SESSION_free(session);
+        }
+    }
+
+    void capture_client_tls_session(SSL* ssl, const std::shared_ptr<ClientTlsSession>& slot)
+    {
+        if (ssl == nullptr || !slot)
+        {
+            return;
+        }
+        SSL_SESSION* session = SSL_get1_session(ssl);
+        if (session == nullptr)
+        {
+            return;
+        }
+        if (SSL_SESSION_is_resumable(session))
+        {
+            slot->store(session);
+        }
+        else
+        {
+            SSL_SESSION_free(session);
+        }
+    }
+
+    std::shared_ptr<asio::ssl::context> ClientTlsContextCache::get(
+        bool verify_tls, const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem, std::string& error_code,
+        const std::vector<std::string>& alpn_protocols)
+    {
+        if (!verify_tls)
+        {
+            return make_client_tls_context(verify_tls, ca_pem, cert_pem, key_pem, error_code, alpn_protocols);
+        }
+        std::size_t input_bytes = ca_pem.size() + cert_pem.size() + key_pem.size();
+        for (const auto& protocol : alpn_protocols)
+        {
+            input_bytes += protocol.size();
+        }
+        constexpr std::size_t kMaxEntryBytes = 512 * 1024;
+        constexpr std::size_t kMaxTotalBytes = 4 * 1024 * 1024;
+        constexpr std::size_t kMaxEntries = 32;
+        if (input_bytes > kMaxEntryBytes)
+        {
+            return make_client_tls_context(verify_tls, ca_pem, cert_pem, key_pem, error_code, alpn_protocols);
+        }
+        const std::string key = client_tls_cache_key(verify_tls, ca_pem, cert_pem, key_pem, alpn_protocols);
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto it = entries_.begin(); it != entries_.end();)
+            {
+                if (it->expires <= now)
+                {
+                    total_bytes_ -= it->bytes;
+                    it = entries_.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+            for (std::size_t i = 0; i < entries_.size(); ++i)
+            {
+                if (entries_[i].key == key)
+                {
+                    Entry found = std::move(entries_[i]);
+                    entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+                    entries_.insert(entries_.begin(), std::move(found));
+                    return entries_.front().context;
+                }
+            }
+        }
+        std::string build_error;
+        auto context = make_client_tls_context(verify_tls, ca_pem, cert_pem, key_pem, build_error, alpn_protocols);
+        if (!context)
+        {
+            error_code = build_error;
+            return nullptr;
+        }
+        const std::size_t cost = input_bytes + 256;
+        const auto expires = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (std::size_t i = 0; i < entries_.size(); ++i)
+        {
+            if (entries_[i].key == key)
+            {
+                return entries_[i].context;
+            }
+        }
+        while (!entries_.empty() && (entries_.size() >= kMaxEntries || total_bytes_ + cost > kMaxTotalBytes))
+        {
+            total_bytes_ -= entries_.back().bytes;
+            entries_.pop_back();
+        }
+        Entry entry;
+        entry.key = key;
+        entry.context = context;
+        entry.bytes = cost;
+        entry.expires = expires;
+        entries_.insert(entries_.begin(), std::move(entry));
+        total_bytes_ += cost;
+        return context;
+    }
+
+    void ClientTlsContextCache::clear()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        entries_.clear();
+        total_bytes_ = 0;
+    }
 #endif
 
     SocketStream::SocketStream(
@@ -284,13 +529,19 @@ namespace selenite
 #if SELENITE_ENABLE_TLS
         std::shared_ptr<asio::ssl::context> tls_context,
 #endif
-        bool is_client, bool verify_tls, std::string server_name)
+        bool is_client, bool verify_tls, std::string server_name
+#if SELENITE_ENABLE_TLS
+        ,
+        std::shared_ptr<ClientTlsSession> tls_session
+#endif
+        )
         : socket_(std::move(socket))
         , is_client_(is_client)
         , verify_tls_(verify_tls)
         , server_name_(std::move(server_name))
 #if SELENITE_ENABLE_TLS
         , tls_context_(std::move(tls_context))
+        , tls_session_(std::move(tls_session))
 #endif
     {
 #if SELENITE_ENABLE_TLS
@@ -315,6 +566,10 @@ namespace selenite
                 else
                 {
                     tls_stream_->set_verify_mode(asio::ssl::verify_none);
+                }
+                if (tls_session_)
+                {
+                    attach_client_tls_session(tls_stream_->native_handle(), tls_session_);
                 }
             }
         }
@@ -424,6 +679,10 @@ namespace selenite
                         if (selected && selected_len > 0)
                         {
                             self->alpn_protocol_.assign(reinterpret_cast<const char*>(selected), selected_len);
+                        }
+                        if (self->is_client_ && self->tls_session_)
+                        {
+                            capture_client_tls_session(self->tls_stream_->native_handle(), self->tls_session_);
                         }
                     }
                     handler(error);

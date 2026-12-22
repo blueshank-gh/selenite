@@ -93,7 +93,7 @@ namespace selenite
             return ok;
         }
 
-        bool valid_utf8(const std::string& value)
+        bool valid_utf8(std::string_view value)
         {
             const unsigned char* data = reinterpret_cast<const unsigned char*>(value.data());
             const std::size_t size = value.size();
@@ -305,13 +305,13 @@ namespace selenite
                 {
                     std::size_t len = 0;
                     const char* value = lua_tolstring(L, index, &len);
-                    std::string text(value != nullptr ? value : "", len);
+                    const std::string_view text(value != nullptr ? value : "", len);
                     if (!valid_utf8(text))
                     {
                         error = "string is not valid utf8";
                         return false;
                     }
-                    out = std::move(text);
+                    out = std::string(text);
                     return true;
                 }
                 case LUA_TTABLE:
@@ -476,7 +476,7 @@ namespace selenite
             }
             if (value.is_string())
             {
-                const std::string text = value.get<std::string>();
+                const std::string& text = value.get_ref<const std::string&>();
                 lua_pushlstring(L, text.data(), text.size());
                 return true;
             }
@@ -537,12 +537,12 @@ namespace selenite
             return object;
         }
 
-        json make_rpc_result(const json& id, const json& result)
+        json make_rpc_result(const json& id, json result)
         {
             json object = json::object();
             object["jsonrpc"] = "2.0";
             object["id"] = id;
-            object["result"] = result;
+            object["result"] = std::move(result);
             return object;
         }
 

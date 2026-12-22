@@ -3,6 +3,7 @@
 #include "dyn_sol/dyn_sol.hpp"
 #include "selenite_event.hpp"
 #include "selenite_inline_callback.hpp"
+#include "selenite_transport_buffer.hpp"
 #include "selenite_io_pool.hpp"
 
 #include <asio.hpp>
@@ -90,6 +91,9 @@ namespace selenite
 
     struct Runtime;
     class HttpClient;
+#if SELENITE_ENABLE_TLS
+    class ClientTlsContextCache;
+#endif
 
     // Non-socket asynchronous handles (HTTP client/server, WebSocket) share the
     // owner-thread registry and lifecycle plumbing with Handle without carrying
@@ -163,9 +167,7 @@ namespace selenite
         asio::ip::udp::endpoint udp_last_peer;
         std::mutex listener_connections_mutex;
         std::vector<std::weak_ptr<Handle>> listener_connections;
-        std::vector<std::string> write_queue;
-        std::string active_write;
-        bool writing = false;
+        OutboundBuffer outbound;
 
         Handle(asio::io_context& io, handle_kind k);
         Handle(RuntimeIoShard& shard, handle_kind k);
@@ -386,6 +388,9 @@ namespace selenite
         std::unordered_map<std::string, EndpointEntry> endpoints;
 
         std::shared_ptr<HttpClient> http_client;
+#if SELENITE_ENABLE_TLS
+        std::shared_ptr<ClientTlsContextCache> tls_context_cache;
+#endif
 
         std::unordered_map<std::uint64_t, std::shared_ptr<TaskState>> tasks;
         std::deque<std::shared_ptr<TaskState>> ready_tasks;

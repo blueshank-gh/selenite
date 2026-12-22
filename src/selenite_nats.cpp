@@ -187,7 +187,7 @@ namespace selenite
             return 2;
         }
 
-        auto state = std::make_shared<NatsClientState>(rt->io);
+        auto state = std::make_shared<NatsClientState>(rt->io_pool.choose_binding());
         state->id = rt->next_id.fetch_add(1);
         state->runtime = rt;
         state->host = parts.host;
@@ -325,7 +325,8 @@ namespace selenite
         if (tls)
         {
             std::string tls_error;
-            state->tls_context = make_client_tls_context(state->verify_tls, ca_pem, cert_pem, key_pem, tls_error);
+            state->tls_context = rt->tls_context_cache ? rt->tls_context_cache->get(state->verify_tls, ca_pem, cert_pem, key_pem, tls_error)
+                                                       : make_client_tls_context(state->verify_tls, ca_pem, cert_pem, key_pem, tls_error);
             if (!state->tls_context || !tls_error.empty())
             {
                 lua_pushnil(L);
@@ -345,7 +346,7 @@ namespace selenite
 
         rt->add_aux_handle(state);
         push_state_userdata(L, state, "selenite.nats.client");
-        asio::post(rt->io, [state]() { state->start_connect(); });
+        asio::post(state->binding.io(), [state]() { state->start_connect(); });
         return 1;
     }
 

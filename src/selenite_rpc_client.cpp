@@ -176,11 +176,12 @@ namespace selenite
                 return true;
             };
 
-            UrlParts parts;
-            if (!parse_url_parts(state->url, parts) || (parts.scheme != "http" && parts.scheme != "https"))
+            if (!state->config)
             {
                 return post_transport_error("invalid_argument", "invalid url");
             }
+            const RpcClientConfig& config = *state->config;
+            const ParsedHttpUrl& parts = *config.parsed_url;
 #if !SELENITE_ENABLE_TLS
             if (parts.scheme == "https")
             {
@@ -217,34 +218,45 @@ namespace selenite
                 return post_transport_error("http_error", "unknown rpc error");
             }
 
-            std::vector<std::pair<std::string, std::string>> headers = state->headers;
-            bool has_content_type = false;
-            for (const auto& entry : headers)
+            std::shared_ptr<const std::vector<std::pair<std::string, std::string>>> headers;
+            if (state->has_header_overrides)
             {
-                if (header_name_equal(entry.first, "content-type"))
+                auto prepared = std::make_shared<std::vector<std::pair<std::string, std::string>>>(state->headers);
+                bool has_content_type = false;
+                for (const auto& entry : *prepared)
                 {
-                    has_content_type = true;
-                    break;
+                    if (header_name_equal(entry.first, "content-type"))
+                    {
+                        has_content_type = true;
+                        break;
+                    }
                 }
+                if (!has_content_type)
+                {
+                    prepared->emplace_back("Content-Type", "application/json");
+                }
+                headers = std::move(prepared);
             }
-            if (!has_content_type)
+            else
             {
-                headers.emplace_back("Content-Type", "application/json");
+                headers = config.default_headers;
             }
 
             auto transfer = std::make_shared<HttpTransfer>();
             transfer->id = state->id;
             transfer->options.method = "POST";
-            transfer->options.url = state->url;
+            transfer->options.url = config.url;
+            transfer->options.parsed_url = config.parsed_url;
+            transfer->options.canonical_url = config.canonical_url;
             transfer->options.body = std::move(body);
-            transfer->options.headers = std::move(headers);
+            transfer->options.shared_headers = std::move(headers);
             transfer->options.timeout_ms = state->timeout_ms;
             transfer->options.follow_redirects = false;
-            transfer->options.verify_tls = state->verify_tls;
+            transfer->options.verify_tls = config.verify_tls;
             transfer->options.max_response_bytes = state->max_response_bytes;
-            transfer->options.http_version = state->http_version;
-            transfer->options.proxy = state->proxy;
-            transfer->options.ca_pem = state->ca_pem;
+            transfer->options.http_version = config.http_version;
+            transfer->options.proxy = config.proxy;
+            transfer->options.ca_pem = config.ca_pem;
             transfer->on_complete = [state](HttpResult result) {
                 if (state->closed.load())
                 {
@@ -311,7 +323,7 @@ namespace selenite
                 {
                     RpcCompletion completion;
                     completion.type = RpcCompletion::kind::rpc_error;
-                    const json& error = parsed["error"];
+                    json& error = parsed["error"];
                     if (error.contains("code") && error["code"].is_number_integer())
                     {
                         completion.rpc_code = static_cast<long>(error["code"].get<long long>());
@@ -335,7 +347,7 @@ namespace selenite
                     if (error.contains("data"))
                     {
                         completion.has_data = true;
-                        completion.data = error["data"];
+                        completion.data = std::move(error["data"]);
                     }
                     finish_rpc_call(state, std::move(completion));
                     return;
@@ -353,7 +365,7 @@ namespace selenite
 
                 RpcCompletion completion;
                 completion.type = RpcCompletion::kind::result;
-                completion.result = parsed["result"];
+                completion.result = std::move(parsed["result"]);
                 finish_rpc_call(state, std::move(completion));
             };
             return state->http_client->submit(transfer);
@@ -376,12 +388,13 @@ namespace selenite
                 rt->post_event(make_stabilized_event(std::move(event)));
             };
 
-            UrlParts parts;
-            if (!parse_url_parts(state->url, parts) || (parts.scheme != "http" && parts.scheme != "https"))
+            if (!state->config)
             {
                 finish();
                 return true;
             }
+            const RpcClientConfig& config = *state->config;
+            const ParsedHttpUrl& parts = *config.parsed_url;
 #if !SELENITE_ENABLE_TLS
             if (parts.scheme == "https")
             {
@@ -390,34 +403,44 @@ namespace selenite
             }
 #endif
 
-            std::vector<std::pair<std::string, std::string>> headers = state->headers;
-            bool has_content_type = false;
-            for (const auto& entry : headers)
+            std::shared_ptr<const std::vector<std::pair<std::string, std::string>>> headers;
+            if (state->has_header_overrides)
             {
-                if (header_name_equal(entry.first, "content-type"))
+                auto prepared = std::make_shared<std::vector<std::pair<std::string, std::string>>>(state->headers);
+                bool has_content_type = false;
+                for (const auto& entry : *prepared)
                 {
-                    has_content_type = true;
-                    break;
+                    if (header_name_equal(entry.first, "content-type"))
+                    {
+                        has_content_type = true;
+                        break;
+                    }
                 }
+                if (!has_content_type)
+                {
+                    prepared->emplace_back("Content-Type", "application/json");
+                }
+                headers = std::move(prepared);
             }
-            if (!has_content_type)
+            else
             {
-                headers.emplace_back("Content-Type", "application/json");
+                headers = config.default_headers;
             }
 
             auto transfer = std::make_shared<HttpTransfer>();
             transfer->id = state->id;
             transfer->options.method = "POST";
-            transfer->options.url = state->url;
-            transfer->options.body = state->body;
-            transfer->options.headers = std::move(headers);
+            transfer->options.url = config.url;
+            transfer->options.parsed_url = config.parsed_url;
+            transfer->options.canonical_url = config.canonical_url;
+            transfer->options.body = std::move(state->body);
+            transfer->options.shared_headers = std::move(headers);
             transfer->options.timeout_ms = state->timeout_ms;
             transfer->options.follow_redirects = false;
-            transfer->options.verify_tls = state->verify_tls;
-            transfer->options.max_response_bytes = 0;
-            transfer->options.http_version = state->http_version;
-            transfer->options.proxy = state->proxy;
-            transfer->options.ca_pem = state->ca_pem;
+            transfer->options.verify_tls = config.verify_tls;
+            transfer->options.http_version = config.http_version;
+            transfer->options.proxy = config.proxy;
+            transfer->options.ca_pem = config.ca_pem;
             transfer->on_body = [](const char*, std::size_t) { return HttpBodyAction::proceed; };
             transfer->on_complete = [finish = std::move(finish)](HttpResult) { finish(); };
             return state->http_client->submit(transfer);
@@ -646,7 +669,7 @@ namespace selenite
 
             std::size_t method_len = 0;
             const char* method = luaL_checklstring(L, 2, &method_len);
-            if (method_len == 0 || !valid_utf8(std::string(method, method_len)))
+            if (method_len == 0 || !valid_utf8(std::string_view(method, method_len)))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
@@ -667,18 +690,19 @@ namespace selenite
                 return 2;
             }
 
+            if (!client->config)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
             auto state = std::make_shared<RpcCallState>();
             state->id = rt->next_id.fetch_add(1);
             state->runtime = rt;
-            state->url = client->url;
+            state->config = client->config;
             state->method.assign(method, method_len);
-            state->timeout_ms = client->timeout_ms;
-            state->verify_tls = client->verify_tls;
-            state->max_response_bytes = client->max_response_bytes;
-            state->http_version = client->http_version;
-            state->proxy = client->proxy;
-            state->ca_pem = client->ca_pem;
-            state->headers = client->headers;
+            state->timeout_ms = client->config->timeout_ms;
+            state->max_response_bytes = client->config->max_response_bytes;
             state->rpc_id = state->id;
 
             if (lua_istable(L, 3))
@@ -703,7 +727,12 @@ namespace selenite
                 }
                 std::vector<std::pair<std::string, std::string>> extra;
                 read_nested_headers(L, 4, extra);
-                apply_headers_override(state->headers, extra);
+                if (!extra.empty())
+                {
+                    state->headers = state->config->headers;
+                    apply_headers_override(state->headers, extra);
+                    state->has_header_overrides = true;
+                }
             }
 
             std::shared_ptr<HttpClient> http_client = ensure_http_client(rt);
@@ -761,17 +790,18 @@ namespace selenite
                 return 2;
             }
 
+            if (!client->config)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
             auto state = std::make_shared<RpcCallState>();
             state->id = rt->next_id.fetch_add(1);
             state->runtime = rt;
-            state->url = client->url;
-            state->timeout_ms = client->timeout_ms;
-            state->verify_tls = client->verify_tls;
-            state->max_response_bytes = client->max_response_bytes;
-            state->http_version = client->http_version;
-            state->proxy = client->proxy;
-            state->ca_pem = client->ca_pem;
-            state->headers = client->headers;
+            state->config = client->config;
+            state->timeout_ms = client->config->timeout_ms;
+            state->max_response_bytes = client->config->max_response_bytes;
             state->batch = true;
 
             json requests = json::array();
@@ -789,9 +819,10 @@ namespace selenite
                 lua_getfield(L, -1, "method");
                 std::size_t method_length = 0;
                 const char* method_data = lua_type(L, -1) == LUA_TSTRING ? lua_tolstring(L, -1, &method_length) : nullptr;
-                std::string method(method_data != nullptr ? method_data : "", method_length);
+                const std::string_view method_view(method_data != nullptr ? method_data : "", method_length);
+                std::string method(method_view);
                 lua_pop(L, 1);
-                if (method.empty() || !valid_utf8(method))
+                if (method_view.empty() || !valid_utf8(method_view))
                 {
                     lua_pop(L, 1);
                     lua_pushnil(L);
@@ -834,7 +865,12 @@ namespace selenite
                 state->timeout_ms = table_integer(L, 3, "timeout_ms", state->timeout_ms);
                 std::vector<std::pair<std::string, std::string>> extra;
                 read_nested_headers(L, 3, extra);
-                apply_headers_override(state->headers, extra);
+                if (!extra.empty())
+                {
+                    state->headers = state->config->headers;
+                    apply_headers_override(state->headers, extra);
+                    state->has_header_overrides = true;
+                }
             }
 
             std::shared_ptr<HttpClient> http_client = ensure_http_client(rt);
@@ -872,7 +908,7 @@ namespace selenite
 
             std::size_t method_length = 0;
             const char* method = luaL_checklstring(L, 2, &method_length);
-            if (method_length == 0 || !valid_utf8(std::string(method, method_length)))
+            if (method_length == 0 || !valid_utf8(std::string_view(method, method_length)))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
@@ -901,23 +937,29 @@ namespace selenite
                 return 2;
             }
 
+            if (!client->config)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
             auto state = std::make_shared<RpcNotifyState>();
             state->id = rt->next_id.fetch_add(1);
             state->runtime = rt;
-            state->url = client->url;
-            state->timeout_ms = client->timeout_ms;
-            state->verify_tls = client->verify_tls;
-            state->http_version = client->http_version;
-            state->proxy = client->proxy;
-            state->ca_pem = client->ca_pem;
-            state->headers = client->headers;
+            state->config = client->config;
+            state->timeout_ms = client->config->timeout_ms;
 
             if (lua_istable(L, 4))
             {
                 state->timeout_ms = table_integer(L, 4, "timeout_ms", state->timeout_ms);
                 std::vector<std::pair<std::string, std::string>> extra;
                 read_nested_headers(L, 4, extra);
-                apply_headers_override(state->headers, extra);
+                if (!extra.empty())
+                {
+                    state->headers = state->config->headers;
+                    apply_headers_override(state->headers, extra);
+                    state->has_header_overrides = true;
+                }
             }
 
             try

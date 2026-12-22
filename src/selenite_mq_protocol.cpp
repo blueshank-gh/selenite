@@ -127,7 +127,7 @@ namespace selenite
             } while (value > 0);
         }
 
-        bool read_varint_at(const std::string& data, std::size_t& pos, std::uint32_t& out)
+        bool read_varint_at(std::string_view data, std::size_t& pos, std::uint32_t& out)
         {
             std::uint32_t value = 0;
             std::uint32_t multiplier = 1;
@@ -149,7 +149,7 @@ namespace selenite
             return false;
         }
 
-        bool skip_mq_properties(const std::string& data, std::size_t& pos)
+        bool skip_mq_properties(std::string_view data, std::size_t& pos)
         {
             std::uint32_t length = 0;
             if (!read_varint_at(data, pos, length))
@@ -194,7 +194,7 @@ namespace selenite
             return out;
         }
 
-        bool read_u16_at(const std::string& data, std::size_t& pos, std::uint16_t& out)
+        bool read_u16_at(std::string_view data, std::size_t& pos, std::uint16_t& out)
         {
             if (pos + 2 > data.size())
             {
@@ -205,7 +205,7 @@ namespace selenite
             return true;
         }
 
-        bool read_mq_string(const std::string& data, std::size_t& pos, std::string& out)
+        bool read_mq_string(std::string_view data, std::size_t& pos, std::string& out)
         {
             std::uint16_t length = 0;
             if (!read_u16_at(data, pos, length))
@@ -217,6 +217,22 @@ namespace selenite
                 return false;
             }
             out.assign(data.data() + pos, length);
+            pos += length;
+            return true;
+        }
+
+        bool read_mq_string_view(std::string_view data, std::size_t& pos, std::string_view& out)
+        {
+            std::uint16_t length = 0;
+            if (!read_u16_at(data, pos, length))
+            {
+                return false;
+            }
+            if (pos + length > data.size())
+            {
+                return false;
+            }
+            out = data.substr(pos, length);
             pos += length;
             return true;
         }

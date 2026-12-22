@@ -64,11 +64,12 @@ namespace selenite
     {
         struct MqClientState : AuxHandle, std::enable_shared_from_this<MqClientState>
         {
-            explicit MqClientState(asio::io_context& io)
-                : tcp_socket(io)
-                , keepalive_timer(io)
-                , connect_timer(io)
-                , reconnect_timer(io)
+            explicit MqClientState(RuntimeIoBinding io_binding)
+                : binding(std::move(io_binding))
+                , tcp_socket(binding.io())
+                , keepalive_timer(binding.io())
+                , connect_timer(binding.io())
+                , reconnect_timer(binding.io())
             {
             }
 
@@ -126,18 +127,19 @@ namespace selenite
             std::mutex subs_mutex;
             std::vector<MqIoSubscription> io_subscriptions;
 
+            RuntimeIoBinding binding;
             asio::ip::tcp::socket tcp_socket;
             asio::steady_timer keepalive_timer;
             asio::steady_timer connect_timer;
             asio::steady_timer reconnect_timer;
             std::array<char, k_mq_read_buffer> read_buffer{};
-            std::string incoming;
-            std::deque<std::shared_ptr<std::string>> write_queue;
-            bool writing = false;
+            InboundBuffer inbound;
+            OutboundBuffer outbound;
             bool awaiting_pingresp = false;
             bool close_after_flush = false;
 #if SELENITE_ENABLE_TLS
             std::shared_ptr<asio::ssl::context> tls_context;
+            std::shared_ptr<ClientTlsSession> tls_session = std::make_shared<ClientTlsSession>();
             std::unique_ptr<asio::ssl::stream<asio::ip::tcp::socket>> tls_stream;
 #endif
 
@@ -147,8 +149,8 @@ namespace selenite
             void start_read();
             void do_read();
             void process_incoming();
-            bool handle_packet(std::uint8_t header, const std::string& body);
-            void queue_packet(std::shared_ptr<std::string> packet);
+            bool handle_packet(std::uint8_t header, std::string_view body);
+            void queue_packet(std::string packet);
             void do_write();
             void async_read_some(asio::mutable_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
             void async_write_all(asio::const_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
@@ -167,7 +169,7 @@ namespace selenite
             void resubscribe_all_on_io();
             void settle_publish(std::uint16_t packet_id, bool success, int reason_code, const char* code, const std::string& message);
             void fail_pending_publishes(const std::string& message);
-            void deliver_publish(const std::string& topic, const std::string& payload, int qos, bool retain, bool dup);
+            void deliver_publish(std::string_view topic, std::string_view payload, int qos, bool retain, bool dup);
             void stop_transport() override;
             void release_refs(lua_State* L) override;
             bool dispatch_event(Runtime& runtime, const std::shared_ptr<AuxHandle>& self, EventPayload& payload, lua_State* L) override;
@@ -544,6 +546,7 @@ namespace selenite
                 ever_connected = true;
             }
             io_closed.store(true);
+            outbound.reset_generation();
             close_socket();
             fail_pending_publishes(message);
             if (closed.load())
@@ -637,9 +640,8 @@ namespace selenite
             awaiting_pingresp = false;
             connect_timer.cancel();
             keepalive_timer.cancel();
-            write_queue.clear();
-            writing = false;
-            incoming.clear();
+            outbound.reset_generation();
+            inbound.clear();
             {
                 std::lock_guard<std::mutex> lock(pending_mutex);
                 pending_subacks.clear();
@@ -661,7 +663,7 @@ namespace selenite
             {
                 tcp_socket.close(ec);
             }
-            tcp_socket = asio::ip::tcp::socket(rt->io);
+            tcp_socket = asio::ip::tcp::socket(binding.io());
             start_connect();
         }
 
@@ -691,20 +693,18 @@ namespace selenite
                 }
                 append_mq_string(body, entry.filter);
                 body.push_back(static_cast<char>(entry.qos));
-                queue_packet(std::make_shared<std::string>(build_packet(0x82, body)));
+                queue_packet(build_packet(0x82, body));
             }
         }
 
-        void MqClientState::queue_packet(std::shared_ptr<std::string> packet)
+        void MqClientState::queue_packet(std::string packet)
         {
-            if (io_closed.load() || !packet || packet->empty())
+            if (io_closed.load() || packet.empty())
             {
                 return;
             }
-            bool idle = !writing;
-            writing = true;
-            write_queue.push_back(std::move(packet));
-            if (idle)
+            outbound.append_owned(std::move(packet));
+            if (!outbound.in_flight())
             {
                 do_write();
             }
@@ -712,61 +712,42 @@ namespace selenite
 
         void MqClientState::do_write()
         {
-            if (write_queue.empty())
+            if (!outbound.begin_write())
             {
-                writing = false;
-                if (close_after_flush)
+                if (close_after_flush && !outbound.in_flight())
                 {
                     io_closed.store(true);
                     close_socket();
                 }
                 return;
             }
-            auto self = shared_from_this();
             constexpr std::size_t kCoalesceLimit = 64 * 1024;
-            std::size_t take_count = 1;
-            std::size_t take_bytes = write_queue.front()->size();
-            while (take_count < write_queue.size())
-            {
-                const std::size_t part_bytes = write_queue[take_count]->size();
-                if (take_bytes + part_bytes > kCoalesceLimit)
+            const std::size_t slice = outbound.next_slice_size(kCoalesceLimit);
+            const std::uint64_t generation = outbound.generation();
+            auto self = shared_from_this();
+            async_write_all(asio::buffer(outbound.active_data(), slice), [self, generation](const asio::error_code& ec, std::size_t n) {
+                if (generation != self->outbound.generation())
                 {
-                    break;
+                    self->outbound.complete_write(n, generation);
+                    if (!self->io_closed.load() && self->connected.load() && self->outbound.has_pending())
+                    {
+                        self->do_write();
+                    }
+                    return;
                 }
-                take_bytes += part_bytes;
-                ++take_count;
-            }
-            std::shared_ptr<std::string> buffer;
-            if (take_count == 1)
-            {
-                buffer = write_queue.front();
-            }
-            else
-            {
-                buffer = std::make_shared<std::string>();
-                buffer->reserve(take_bytes);
-                for (std::size_t index = 0; index < take_count; ++index)
-                {
-                    buffer->append(*write_queue[index]);
-                }
-            }
-            async_write_all(asio::buffer(*buffer), [self, buffer, take_count](const asio::error_code& ec, std::size_t) {
                 if (ec)
                 {
                     if (ec == asio::error::operation_aborted)
                     {
+                        self->outbound.complete_write(0, generation);
                         return;
                     }
+                    self->outbound.discard_all();
                     self->terminate("io_error", ec.message(), self->connected.load());
                     return;
                 }
-                for (std::size_t index = 0; index < take_count && !self->write_queue.empty(); ++index)
+                if (!self->outbound.complete_write(n, generation))
                 {
-                    self->write_queue.pop_front();
-                }
-                if (self->write_queue.empty())
-                {
-                    self->writing = false;
                     if (self->close_after_flush)
                     {
                         self->io_closed.store(true);
@@ -789,13 +770,14 @@ namespace selenite
                     body.push_back(static_cast<char>(0x00));
                     append_varint(body, 0);
                 }
-                queue_packet(std::make_shared<std::string>(build_packet(0xE0, body)));
+                queue_packet(build_packet(0xE0, body));
             }
             else
             {
                 io_closed.store(true);
                 connected.store(false);
                 link_status.store(2);
+                outbound.reset_generation();
                 close_socket();
                 fail_pending_publishes("client closed");
             }
@@ -826,7 +808,7 @@ namespace selenite
                 }
                 if (n > 0)
                 {
-                    self->incoming.append(self->read_buffer.data(), n);
+                    self->inbound.append(self->read_buffer.data(), n);
                     self->process_incoming();
                 }
                 if (!self->io_closed.load())
@@ -836,7 +818,7 @@ namespace selenite
             });
         }
 
-        bool MqClientState::handle_packet(std::uint8_t header, const std::string& body)
+        bool MqClientState::handle_packet(std::uint8_t header, std::string_view body)
         {
             std::uint8_t type = static_cast<std::uint8_t>(header >> 4);
             std::uint8_t flags = static_cast<std::uint8_t>(header & 0x0f);
@@ -910,8 +892,8 @@ namespace selenite
                         return false;
                     }
                     std::size_t pos = 0;
-                    std::string topic;
-                    if (!read_mq_string(body, pos, topic))
+                    std::string_view topic;
+                    if (!read_mq_string_view(body, pos, topic))
                     {
                         terminate("protocol_error", "malformed PUBLISH", true);
                         return false;
@@ -927,7 +909,7 @@ namespace selenite
                         terminate("protocol_error", "malformed PUBLISH properties", true);
                         return false;
                     }
-                    std::string payload = body.substr(pos);
+                    const std::string_view payload = body.substr(pos);
                     if (qos == 1)
                     {
                         std::string ack_body;
@@ -937,7 +919,7 @@ namespace selenite
                             ack_body.push_back(static_cast<char>(0x00));
                             append_varint(ack_body, 0);
                         }
-                        queue_packet(std::make_shared<std::string>(build_packet(0x40, ack_body)));
+                        queue_packet(build_packet(0x40, ack_body));
                         deliver_publish(topic, payload, qos, retain, dup);
                     }
                     else if (qos == 2)
@@ -958,7 +940,7 @@ namespace selenite
                             rec_body.push_back(static_cast<char>(0x00));
                             append_varint(rec_body, 0);
                         }
-                        queue_packet(std::make_shared<std::string>(build_packet(0x50, rec_body)));
+                        queue_packet(build_packet(0x50, rec_body));
                     }
                     else
                     {
@@ -1046,7 +1028,7 @@ namespace selenite
                         rel_body.push_back(static_cast<char>(0x00));
                         append_varint(rel_body, 0);
                     }
-                    queue_packet(std::make_shared<std::string>(build_packet(0x62, rel_body)));
+                    queue_packet(build_packet(0x62, rel_body));
                     return true;
                 }
                 case 6:
@@ -1081,7 +1063,7 @@ namespace selenite
                         comp_body.push_back(static_cast<char>(0x00));
                         append_varint(comp_body, 0);
                     }
-                    queue_packet(std::make_shared<std::string>(build_packet(0x70, comp_body)));
+                    queue_packet(build_packet(0x70, comp_body));
                     return true;
                 }
                 case 7:
@@ -1172,7 +1154,7 @@ namespace selenite
                 }
                 case 12:
                 {
-                    queue_packet(std::make_shared<std::string>(build_packet(0xD0, std::string())));
+                    queue_packet(build_packet(0xD0, std::string()));
                     return true;
                 }
                 case 13:
@@ -1202,27 +1184,26 @@ namespace selenite
 
         void MqClientState::process_incoming()
         {
-            std::size_t offset = 0;
-            const std::size_t size = incoming.size();
-            while (offset < size)
+            for (;;)
             {
-                if (size - offset < 2)
+                const std::string_view window = inbound.view();
+                if (window.size() < 2)
                 {
                     break;
                 }
-                std::uint8_t first = static_cast<std::uint8_t>(incoming[offset]);
-                std::size_t pos = offset + 1;
+                const std::uint8_t first = static_cast<std::uint8_t>(window[0]);
+                std::size_t pos = 1;
                 std::uint32_t remaining = 0;
                 std::uint32_t multiplier = 1;
                 int bytes_read = 0;
                 bool complete = false;
                 while (true)
                 {
-                    if (pos >= size)
+                    if (pos >= window.size())
                     {
                         break;
                     }
-                    std::uint8_t digit = static_cast<std::uint8_t>(incoming[pos++]);
+                    const std::uint8_t digit = static_cast<std::uint8_t>(window[pos++]);
                     remaining += static_cast<std::uint32_t>(digit & 0x7f) * multiplier;
                     ++bytes_read;
                     if ((digit & 0x80) == 0)
@@ -1246,24 +1227,21 @@ namespace selenite
                     terminate("protocol_error", "packet too large", connected.load());
                     return;
                 }
-                if (size - pos < remaining)
+                if (window.size() - pos < remaining)
                 {
                     break;
                 }
-                std::string body = incoming.substr(pos, remaining);
-                offset = pos + remaining;
+                const std::string_view body = window.substr(pos, remaining);
                 if (!handle_packet(first, body))
                 {
                     return;
                 }
+                inbound.consume(pos + remaining);
             }
-            if (offset > 0)
-            {
-                incoming.erase(0, offset);
-            }
+            inbound.compact();
         }
 
-        void MqClientState::deliver_publish(const std::string& topic, const std::string& payload, int qos, bool retain, bool dup)
+        void MqClientState::deliver_publish(std::string_view topic, std::string_view payload, int qos, bool retain, bool dup)
         {
             std::shared_ptr<Runtime> rt = runtime.lock();
             if (!rt || rt->closed.load() || closed.load())
@@ -1272,8 +1250,8 @@ namespace selenite
             }
             MqMessageEvent event;
             event.target = make_event_target(*this);
-            event.topic = topic;
-            event.payload = payload;
+            event.topic.assign(topic.data(), topic.size());
+            event.payload.assign(payload.data(), payload.size());
             event.qos = qos;
             event.retain = retain;
             event.dup = dup;
@@ -1299,7 +1277,7 @@ namespace selenite
                     return;
                 }
                 self->awaiting_pingresp = true;
-                self->queue_packet(std::make_shared<std::string>(build_packet(0xC0, std::string())));
+                self->queue_packet(build_packet(0xC0, std::string()));
                 self->schedule_keepalive();
             });
         }
@@ -1329,6 +1307,7 @@ namespace selenite
                     {
                         stream->set_verify_mode(asio::ssl::verify_none);
                     }
+                    attach_client_tls_session(stream->native_handle(), tls_session);
                     tls_stream = std::move(stream);
                     auto self = shared_from_this();
                     tls_stream->async_handshake(asio::ssl::stream_base::client, [self](const asio::error_code& ec) {
@@ -1337,6 +1316,7 @@ namespace selenite
                             self->terminate("tls_error", ec.message(), false);
                             return;
                         }
+                        capture_client_tls_session(self->tls_stream->native_handle(), self->tls_session);
                         self->begin_mqtt();
                     });
                     return;
@@ -1412,7 +1392,7 @@ namespace selenite
             {
                 append_mq_string(body, password);
             }
-            queue_packet(std::make_shared<std::string>(build_packet(0x10, body)));
+            queue_packet(build_packet(0x10, body));
             start_read();
         }
 
@@ -1441,7 +1421,7 @@ namespace selenite
                     self->terminate("timeout", "CONNACK timeout", false);
                 });
             }
-            auto resolver = std::make_shared<asio::ip::tcp::resolver>(rt->io);
+            auto resolver = std::make_shared<asio::ip::tcp::resolver>(binding.io());
             std::string host_value = host;
             std::string service = std::to_string(port);
             resolver->async_resolve(
@@ -1479,7 +1459,7 @@ namespace selenite
             std::shared_ptr<Runtime> rt = runtime.lock();
             if (rt)
             {
-                if (rt->io.stopped())
+                if (binding.io().stopped())
                 {
                     io_closed.store(true);
                     connected.store(false);
@@ -1488,7 +1468,7 @@ namespace selenite
                     fail_pending_publishes("client closed");
                     return;
                 }
-                asio::post(rt->io, [self]() { self->shutdown_on_io(); });
+                asio::post(binding.io(), [self]() { self->shutdown_on_io(); });
                 return;
             }
             io_closed.store(true);
@@ -1545,6 +1525,7 @@ namespace selenite
         MqClientState::~MqClientState()
         {
             io_closed.store(true);
+            outbound.discard_all();
             close_socket();
         }
 
@@ -1606,9 +1587,7 @@ namespace selenite
                 if (rt)
                 {
                     auto self = state;
-                    asio::post(rt->io, [self, packet = std::move(packet)]() mutable {
-                        self->queue_packet(std::make_shared<std::string>(std::move(packet)));
-                    });
+                    asio::post(state->binding.io(), [self, packet = std::move(packet)]() mutable { self->queue_packet(std::move(packet)); });
                     queued = true;
                 }
             }
@@ -1724,8 +1703,7 @@ namespace selenite
                 return 2;
             }
             auto self = state;
-            asio::post(
-                rt->io, [self, packet = std::move(packet)]() mutable { self->queue_packet(std::make_shared<std::string>(std::move(packet))); });
+            asio::post(state->binding.io(), [self, packet = std::move(packet)]() mutable { self->queue_packet(std::move(packet)); });
             lua_pushboolean(L, 1);
             return 1;
         }
@@ -1821,8 +1799,7 @@ namespace selenite
             body.push_back(static_cast<char>(qos));
             std::string packet = build_packet(0x82, body);
             auto self = state;
-            asio::post(
-                rt->io, [self, packet = std::move(packet)]() mutable { self->queue_packet(std::make_shared<std::string>(std::move(packet))); });
+            asio::post(state->binding.io(), [self, packet = std::move(packet)]() mutable { self->queue_packet(std::move(packet)); });
 
             push_subscription_userdata(L, sub);
             return 1;
@@ -1893,9 +1870,7 @@ namespace selenite
                 if (rt)
                 {
                     auto self = state;
-                    asio::post(rt->io, [self, packet = std::move(packet)]() mutable {
-                        self->queue_packet(std::make_shared<std::string>(std::move(packet)));
-                    });
+                    asio::post(state->binding.io(), [self, packet = std::move(packet)]() mutable { self->queue_packet(std::move(packet)); });
                     lua_pushboolean(L, 1);
                 }
                 else
@@ -2140,7 +2115,7 @@ namespace selenite
             return 2;
         }
 
-        auto state = std::make_shared<MqClientState>(rt->io);
+        auto state = std::make_shared<MqClientState>(rt->io_pool.choose_binding());
         state->id = rt->next_id.fetch_add(1);
         state->runtime = rt;
         state->host = parts.host;
@@ -2285,7 +2260,8 @@ namespace selenite
         if (tls)
         {
             std::string tls_error;
-            state->tls_context = make_client_tls_context(state->verify_tls, ca_pem, cert_pem, key_pem, tls_error);
+            state->tls_context = rt->tls_context_cache ? rt->tls_context_cache->get(state->verify_tls, ca_pem, cert_pem, key_pem, tls_error)
+                                                       : make_client_tls_context(state->verify_tls, ca_pem, cert_pem, key_pem, tls_error);
             if (!state->tls_context || !tls_error.empty())
             {
                 lua_pushnil(L);
@@ -2305,7 +2281,7 @@ namespace selenite
 
         rt->add_aux_handle(state);
         push_state_userdata(L, state, "selenite.mq.client");
-        asio::post(rt->io, [state]() { state->start_connect(); });
+        asio::post(state->binding.io(), [state]() { state->start_connect(); });
         return 1;
     }
 } // namespace selenite

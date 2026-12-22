@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -46,6 +47,52 @@ namespace selenite
 {
     using namespace lua_util;
     using namespace nats_detail;
+
+    namespace
+    {
+        std::size_t split_space_views(std::string_view line, std::string_view* tokens, std::size_t max_tokens)
+        {
+            std::size_t count = 0;
+            std::size_t i = 0;
+            while (i < line.size())
+            {
+                while (i < line.size() && line[i] == ' ')
+                {
+                    ++i;
+                }
+                const std::size_t start = i;
+                while (i < line.size() && line[i] != ' ')
+                {
+                    ++i;
+                }
+                if (i > start)
+                {
+                    if (count >= max_tokens)
+                    {
+                        return max_tokens + 1;
+                    }
+                    tokens[count++] = line.substr(start, i - start);
+                }
+            }
+            return count;
+        }
+
+        bool parse_u64_token(std::string_view token, std::uint64_t& out)
+        {
+            if (token.empty())
+            {
+                return false;
+            }
+            std::uint64_t value = 0;
+            const auto result = std::from_chars(token.data(), token.data() + token.size(), value);
+            if (result.ec != std::errc() || result.ptr != token.data() + token.size())
+            {
+                return false;
+            }
+            out = value;
+            return true;
+        }
+    } // namespace
 
     namespace nats_detail
     {
@@ -200,8 +247,7 @@ namespace selenite
         }
 
         void NatsRequest::settle_response(
-            const std::string& subject, const std::string& reply, const std::string& payload,
-            const std::vector<std::pair<std::string, std::string>>& headers, int status)
+            std::string subject, std::string reply, std::string payload, std::vector<std::pair<std::string, std::string>> headers, int status)
         {
             if (finished.exchange(true))
             {
@@ -215,10 +261,10 @@ namespace selenite
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 completion.type = NatsCompletion::kind::response;
-                completion.subject = subject;
-                completion.reply = reply;
-                completion.payload = payload;
-                completion.headers = headers;
+                completion.subject = std::move(subject);
+                completion.reply = std::move(reply);
+                completion.payload = std::move(payload);
+                completion.headers = std::move(headers);
                 completion.status = status;
             }
             if (auto rt = runtime.lock())
@@ -396,7 +442,7 @@ namespace selenite
             unref_ref(L, on_error_ref);
         }
 
-        void NatsPull::add_message(const Message& message)
+        void NatsPull::add_message(Message message)
         {
             bool complete = false;
             bool is_timeout = false;
@@ -417,7 +463,7 @@ namespace selenite
                 }
                 else
                 {
-                    messages.push_back(message);
+                    messages.push_back(std::move(message));
                     if (messages.size() >= batch)
                     {
                         complete = true;
@@ -448,7 +494,7 @@ namespace selenite
                 if (!owner->io_closed.load())
                 {
                     std::string line = "UNSUB " + std::to_string(sid) + "\r\n";
-                    owner->queue_raw(std::make_shared<std::string>(std::move(line)));
+                    owner->queue_raw(std::move(line));
                 }
             }
             if (auto rt = runtime.lock())
@@ -482,7 +528,7 @@ namespace selenite
                 if (!owner->io_closed.load())
                 {
                     std::string line = "UNSUB " + std::to_string(sid) + "\r\n";
-                    owner->queue_raw(std::make_shared<std::string>(std::move(line)));
+                    owner->queue_raw(std::move(line));
                 }
             }
             if (auto rt = runtime.lock())
@@ -496,36 +542,33 @@ namespace selenite
         void NatsPull::stop_transport()
         {
             finished.store(true);
-            std::shared_ptr<Runtime> rt = runtime.lock();
-            if (rt)
+            std::shared_ptr<NatsClientState> owner = client.lock();
+            if (owner)
             {
-                if (rt->io.stopped())
+                if (owner->binding.io().stopped())
                 {
                     if (timer)
                     {
                         timer->cancel();
                         timer.reset();
                     }
-                    if (auto owner = client.lock())
-                    {
-                        owner->routes.erase(sid);
-                    }
+                    owner->routes.erase(sid);
                     return;
                 }
                 auto self = shared_from_this();
-                asio::post(rt->io, [self]() {
+                asio::post(owner->binding.io(), [self]() {
                     if (self->timer)
                     {
                         self->timer->cancel();
                         self->timer.reset();
                     }
-                    if (auto owner = self->client.lock())
+                    if (auto active_owner = self->client.lock())
                     {
-                        owner->routes.erase(self->sid);
-                        if (!owner->io_closed.load())
+                        active_owner->routes.erase(self->sid);
+                        if (!active_owner->io_closed.load())
                         {
                             std::string line = "UNSUB " + std::to_string(self->sid) + "\r\n";
-                            owner->queue_raw(std::make_shared<std::string>(std::move(line)));
+                            active_owner->queue_raw(std::move(line));
                         }
                     }
                 });
@@ -628,7 +671,7 @@ namespace selenite
                     {
                         if (std::shared_ptr<Runtime> rt = client->runtime.lock())
                         {
-                            asio::post(rt->io, [client, lines = std::move(lines)]() mutable {
+                            asio::post(client->binding.io(), [client, lines = std::move(lines)]() mutable {
                                 if (client->io_closed.load())
                                 {
                                     return;
@@ -638,7 +681,7 @@ namespace selenite
                                     NatsIoRoute route;
                                     route.is_request = false;
                                     client->routes[entry.first] = route;
-                                    client->queue_raw(std::make_shared<std::string>(std::move(entry.second)));
+                                    client->queue_raw(std::move(entry.second));
                                 }
                             });
                         }
@@ -756,16 +799,14 @@ namespace selenite
             }
         }
 
-        void NatsClientState::queue_raw(std::shared_ptr<std::string> data)
+        void NatsClientState::queue_raw(std::string data)
         {
-            if (io_closed.load() || !data || data->empty())
+            if (io_closed.load() || data.empty())
             {
                 return;
             }
-            bool idle = !writing;
-            writing = true;
-            write_queue.push_back(std::move(data));
-            if (idle)
+            outbound.append_owned(std::move(data));
+            if (!outbound.in_flight())
             {
                 do_write();
             }
@@ -773,59 +814,39 @@ namespace selenite
 
         void NatsClientState::do_write()
         {
-            if (write_queue.empty())
+            if (!outbound.begin_write())
             {
-                writing = false;
                 return;
             }
-            auto self = shared_from_this();
             constexpr std::size_t kCoalesceLimit = 64 * 1024;
-            std::size_t take_count = 1;
-            std::size_t take_bytes = write_queue.front()->size();
-            while (take_count < write_queue.size())
-            {
-                const std::size_t part_bytes = write_queue[take_count]->size();
-                if (take_bytes + part_bytes > kCoalesceLimit)
+            const std::size_t slice = outbound.next_slice_size(kCoalesceLimit);
+            const std::uint64_t generation = outbound.generation();
+            auto self = shared_from_this();
+            async_write_all(asio::buffer(outbound.active_data(), slice), [self, generation](const asio::error_code& ec, std::size_t n) {
+                if (generation != self->outbound.generation())
                 {
-                    break;
+                    self->outbound.complete_write(n, generation);
+                    if (self->connect_sent && !self->io_closed.load() && self->outbound.has_pending())
+                    {
+                        self->do_write();
+                    }
+                    return;
                 }
-                take_bytes += part_bytes;
-                ++take_count;
-            }
-            std::shared_ptr<std::string> buffer;
-            if (take_count == 1)
-            {
-                buffer = write_queue.front();
-            }
-            else
-            {
-                buffer = std::make_shared<std::string>();
-                buffer->reserve(take_bytes);
-                for (std::size_t index = 0; index < take_count; ++index)
-                {
-                    buffer->append(*write_queue[index]);
-                }
-            }
-            async_write_all(asio::buffer(*buffer), [self, buffer, take_count](const asio::error_code& ec, std::size_t) {
                 if (ec)
                 {
                     if (ec == asio::error::operation_aborted)
                     {
+                        self->outbound.complete_write(0, generation);
                         return;
                     }
+                    self->outbound.discard_all();
                     self->terminate("io_error", ec.message(), self->connected.load());
                     return;
                 }
-                for (std::size_t index = 0; index < take_count && !self->write_queue.empty(); ++index)
+                if (self->outbound.complete_write(n, generation))
                 {
-                    self->write_queue.pop_front();
+                    self->do_write();
                 }
-                if (self->write_queue.empty())
-                {
-                    self->writing = false;
-                    return;
-                }
-                self->do_write();
             });
         }
 
@@ -864,6 +885,7 @@ namespace selenite
             bool was_connected = connected.load();
             io_closed.store(true);
             connected.store(false);
+            outbound.reset_generation();
             close_socket();
             fail_all_requests("connection_closed", message.empty() ? "connection closed" : message);
             if (closed.load())
@@ -952,7 +974,7 @@ namespace selenite
             io_closed.store(false);
             connected.store(false);
             connect_sent = false;
-            incoming.clear();
+            inbound.clear();
             has_pending_msg = false;
             pending_sid = 0;
             pending_subject.clear();
@@ -960,8 +982,7 @@ namespace selenite
             pending_size = 0;
             pending_header_size = 0;
             pending_has_headers = false;
-            write_queue.clear();
-            writing = false;
+            outbound.reset_generation();
             ping_markers.clear();
             asio::error_code ec;
 #if SELENITE_ENABLE_TLS
@@ -975,7 +996,7 @@ namespace selenite
             {
                 tcp_socket.close(ec);
             }
-            tcp_socket = asio::ip::tcp::socket(rt->io);
+            tcp_socket = asio::ip::tcp::socket(binding.io());
             start_connect();
         }
 
@@ -984,6 +1005,7 @@ namespace selenite
             io_closed.store(true);
             connected.store(false);
             link_status.store(2);
+            outbound.reset_generation();
             close_socket();
             fail_all_requests("connection_closed", "client closed");
             clear_secrets();
@@ -992,19 +1014,12 @@ namespace selenite
         void NatsClientState::stop_transport()
         {
             auto self = shared_from_this();
-            std::shared_ptr<Runtime> rt = runtime.lock();
-            if (rt)
+            if (binding.io().stopped())
             {
-                if (rt->io.stopped())
-                {
-                    self->shutdown_on_io();
-                    return;
-                }
-                asio::post(rt->io, [self]() { self->shutdown_on_io(); });
+                self->shutdown_on_io();
                 return;
             }
-            io_closed.store(true);
-            close_socket();
+            asio::post(binding.io(), [self]() { self->shutdown_on_io(); });
         }
 
         void NatsClientState::release_refs(lua_State* L)
@@ -1041,12 +1056,7 @@ namespace selenite
         {
             request->finished.store(true);
             auto self = shared_from_this();
-            std::shared_ptr<Runtime> rt = runtime.lock();
-            if (!rt)
-            {
-                return;
-            }
-            if (rt->io.stopped())
+            if (binding.io().stopped())
             {
                 if (request->timer)
                 {
@@ -1056,7 +1066,7 @@ namespace selenite
                 routes.erase(request->sid);
                 return;
             }
-            asio::post(rt->io, [self, request]() {
+            asio::post(binding.io(), [self, request]() {
                 if (request->timer)
                 {
                     request->timer->cancel();
@@ -1066,7 +1076,7 @@ namespace selenite
                 if (!self->io_closed.load())
                 {
                     std::string line = "UNSUB " + std::to_string(request->sid) + "\r\n";
-                    self->queue_raw(std::make_shared<std::string>(std::move(line)));
+                    self->queue_raw(std::move(line));
                 }
             });
         }
@@ -1074,12 +1084,7 @@ namespace selenite
         void NatsClientState::post_unsubscribe(std::uint64_t sid, long max_msgs)
         {
             auto self = shared_from_this();
-            std::shared_ptr<Runtime> rt = runtime.lock();
-            if (!rt)
-            {
-                return;
-            }
-            asio::post(rt->io, [self, sid, max_msgs]() {
+            asio::post(binding.io(), [self, sid, max_msgs]() {
                 self->routes.erase(sid);
                 if (self->io_closed.load())
                 {
@@ -1091,7 +1096,7 @@ namespace selenite
                     line += " " + std::to_string(max_msgs);
                 }
                 line += "\r\n";
-                self->queue_raw(std::make_shared<std::string>(std::move(line)));
+                self->queue_raw(std::move(line));
             });
         }
 
@@ -1124,7 +1129,7 @@ namespace selenite
                 }
                 if (n > 0)
                 {
-                    self->incoming.append(self->read_buffer.data(), n);
+                    self->inbound.append(self->read_buffer.data(), n);
                     self->process_incoming();
                 }
                 if (!self->io_closed.load())
@@ -1139,23 +1144,18 @@ namespace selenite
             do_read();
         }
 
-        bool NatsClientState::parse_msg_line(const std::string& line)
+        bool NatsClientState::parse_msg_line(std::string_view line)
         {
-            std::vector<std::string> tokens = split_spaces(line);
-            if (tokens.size() < 4 || tokens.size() > 5)
+            std::string_view tokens[6];
+            const std::size_t count = split_space_views(line, tokens, 6);
+            if (count < 4 || count > 5)
             {
                 terminate("protocol_error", "malformed MSG", connected.load());
                 return false;
             }
-            std::size_t size = 0;
+            std::uint64_t parsed_size = 0;
             std::uint64_t sid = 0;
-            unsigned long long parsed_size = 0;
-            try
-            {
-                parsed_size = std::stoull(tokens.back());
-                sid = static_cast<std::uint64_t>(std::stoull(tokens[2]));
-            }
-            catch (const std::exception&)
+            if (!parse_u64_token(tokens[count - 1], parsed_size) || !parse_u64_token(tokens[2], sid))
             {
                 terminate("protocol_error", "malformed MSG", connected.load());
                 return false;
@@ -1165,47 +1165,54 @@ namespace selenite
                 terminate("protocol_error", "message exceeds max_payload", connected.load());
                 return false;
             }
-            size = static_cast<std::size_t>(parsed_size);
-            pending_subject = tokens[1];
+            pending_subject.assign(tokens[1].data(), tokens[1].size());
             pending_sid = sid;
-            pending_reply = tokens.size() == 5 ? tokens[3] : std::string();
-            pending_size = size;
+            if (count == 5)
+            {
+                pending_reply.assign(tokens[3].data(), tokens[3].size());
+            }
+            else
+            {
+                pending_reply.clear();
+            }
+            pending_size = static_cast<std::size_t>(parsed_size);
             pending_header_size = 0;
             pending_has_headers = false;
             has_pending_msg = true;
             return true;
         }
 
-        bool NatsClientState::parse_hmsg_line(const std::string& line)
+        bool NatsClientState::parse_hmsg_line(std::string_view line)
         {
-            std::vector<std::string> tokens = split_spaces(line);
-            if (tokens.size() < 5 || tokens.size() > 6)
+            std::string_view tokens[7];
+            const std::size_t count = split_space_views(line, tokens, 7);
+            if (count < 5 || count > 6)
             {
                 terminate("protocol_error", "malformed HMSG", connected.load());
                 return false;
             }
-            std::size_t header_size = 0;
-            std::size_t total_size = 0;
+            std::uint64_t parsed_header = 0;
+            std::uint64_t parsed_total = 0;
             std::uint64_t sid = 0;
-            unsigned long long parsed_header = 0;
-            unsigned long long parsed_total = 0;
-            try
+            if (count == 5)
             {
-                if (tokens.size() == 5)
+                pending_reply.clear();
+                if (!parse_u64_token(tokens[3], parsed_header) || !parse_u64_token(tokens[4], parsed_total))
                 {
-                    pending_reply.clear();
-                    parsed_header = std::stoull(tokens[3]);
-                    parsed_total = std::stoull(tokens[4]);
+                    terminate("protocol_error", "malformed HMSG", connected.load());
+                    return false;
                 }
-                else
-                {
-                    pending_reply = tokens[3];
-                    parsed_header = std::stoull(tokens[4]);
-                    parsed_total = std::stoull(tokens[5]);
-                }
-                sid = static_cast<std::uint64_t>(std::stoull(tokens[2]));
             }
-            catch (const std::exception&)
+            else
+            {
+                pending_reply.assign(tokens[3].data(), tokens[3].size());
+                if (!parse_u64_token(tokens[4], parsed_header) || !parse_u64_token(tokens[5], parsed_total))
+                {
+                    terminate("protocol_error", "malformed HMSG", connected.load());
+                    return false;
+                }
+            }
+            if (!parse_u64_token(tokens[2], sid))
             {
                 terminate("protocol_error", "malformed HMSG", connected.load());
                 return false;
@@ -1220,18 +1227,16 @@ namespace selenite
                 terminate("protocol_error", "message exceeds max_payload", connected.load());
                 return false;
             }
-            header_size = static_cast<std::size_t>(parsed_header);
-            total_size = static_cast<std::size_t>(parsed_total);
-            pending_subject = tokens[1];
+            pending_subject.assign(tokens[1].data(), tokens[1].size());
             pending_sid = sid;
-            pending_size = total_size;
-            pending_header_size = header_size;
+            pending_size = static_cast<std::size_t>(parsed_total);
+            pending_header_size = static_cast<std::size_t>(parsed_header);
             pending_has_headers = true;
             has_pending_msg = true;
             return true;
         }
 
-        bool NatsClientState::handle_line(const std::string& line)
+        bool NatsClientState::handle_line(std::string_view line)
         {
             if (line.rfind("HMSG ", 0) == 0)
             {
@@ -1243,7 +1248,7 @@ namespace selenite
             }
             if (line == "PING")
             {
-                queue_raw(std::make_shared<std::string>("PONG\r\n"));
+                queue_raw("PONG\r\n");
                 return true;
             }
             if (line == "PONG")
@@ -1253,7 +1258,7 @@ namespace selenite
             }
             if (line.rfind("-ERR", 0) == 0)
             {
-                std::string message = line.size() > 5 ? line.substr(5) : std::string("server error");
+                std::string message = line.size() > 5 ? std::string(line.substr(5)) : std::string("server error");
                 post_error("nats_error", message);
                 return true;
             }
@@ -1263,7 +1268,7 @@ namespace selenite
             }
             if (line.rfind("INFO", 0) == 0)
             {
-                handle_info(line.size() > 4 ? line.substr(5) : std::string());
+                handle_info(line.size() > 4 ? std::string(line.substr(5)) : std::string());
                 return true;
             }
             return true;
@@ -1358,12 +1363,12 @@ namespace selenite
                 }
             }
             std::string line = "CONNECT " + options.dump() + "\r\n";
-            queue_raw(std::make_shared<std::string>(std::move(line)));
+            queue_raw(std::move(line));
 
             PingMarker marker;
             marker.kind = PingKind::connect;
             ping_markers.push_back(marker);
-            queue_raw(std::make_shared<std::string>("PING\r\n"));
+            queue_raw("PING\r\n");
         }
 
         void NatsClientState::on_pong()
@@ -1407,8 +1412,8 @@ namespace selenite
         }
 
         void NatsClientState::deliver_message(
-            std::uint64_t sid, const std::string& subject, const std::string& reply, const std::string& payload,
-            const std::vector<std::pair<std::string, std::string>>& headers, int status)
+            std::uint64_t sid, std::string subject, std::string reply, std::string payload, std::vector<std::pair<std::string, std::string>> headers,
+            int status)
         {
             if (io_closed.load())
             {
@@ -1421,11 +1426,11 @@ namespace selenite
                 routes.erase(it);
                 if (request)
                 {
-                    request->settle_response(subject, reply, payload, headers, status);
+                    request->settle_response(std::move(subject), std::move(reply), std::move(payload), std::move(headers), status);
                     if (!io_closed.load())
                     {
                         std::string line = "UNSUB " + std::to_string(sid) + "\r\n";
-                        queue_raw(std::make_shared<std::string>(std::move(line)));
+                        queue_raw(std::move(line));
                     }
                 }
                 return;
@@ -1436,12 +1441,12 @@ namespace selenite
                 if (pull)
                 {
                     NatsPull::Message message;
-                    message.subject = subject;
-                    message.reply = reply;
-                    message.payload = payload;
-                    message.headers = headers;
+                    message.subject = std::move(subject);
+                    message.reply = std::move(reply);
+                    message.payload = std::move(payload);
+                    message.headers = std::move(headers);
                     message.status = status;
-                    pull->add_message(message);
+                    pull->add_message(std::move(message));
                     return;
                 }
             }
@@ -1454,10 +1459,10 @@ namespace selenite
             NatsMessageEvent event;
             event.target = make_event_target(*this);
             event.sid = sid;
-            event.subject = subject;
-            event.reply = reply;
-            event.payload = payload;
-            event.headers = headers;
+            event.subject = std::move(subject);
+            event.reply = std::move(reply);
+            event.payload = std::move(payload);
+            event.headers = std::move(headers);
             event.status = status;
             rt->post_event(make_stabilized_event(std::move(event)));
         }
@@ -1552,12 +1557,13 @@ namespace selenite
         void NatsClientState::process_incoming()
         {
             std::size_t offset = 0;
-            const std::size_t size = incoming.size();
+            const std::string_view buffer = inbound.view();
+            const std::size_t size = buffer.size();
             while (true)
             {
                 if (has_pending_msg)
                 {
-                    std::size_t available = size - offset;
+                    const std::size_t available = size - offset;
                     if (available < pending_size || available - pending_size < 2)
                     {
                         break;
@@ -1568,50 +1574,64 @@ namespace selenite
                     std::size_t body_size = pending_size;
                     if (pending_has_headers && pending_header_size > 0)
                     {
-                        if (!parse_raw_headers(incoming.substr(offset, pending_header_size), headers, status))
+                        if (!parse_raw_headers(buffer.substr(offset, pending_header_size), headers, status))
                         {
+                            if (offset > 0)
+                            {
+                                inbound.consume(offset);
+                            }
                             terminate("protocol_error", "malformed header block", connected.load());
                             return;
                         }
                         body_offset += pending_header_size;
                         body_size -= pending_header_size;
                     }
-                    std::string payload = incoming.substr(body_offset, body_size);
+                    std::string payload(buffer.substr(body_offset, body_size));
                     offset += pending_size + 2;
                     has_pending_msg = false;
-                    deliver_message(pending_sid, pending_subject, pending_reply, payload, headers, status);
+                    deliver_message(
+                        pending_sid, std::move(pending_subject), std::move(pending_reply), std::move(payload), std::move(headers), status);
                     if (io_closed.load())
                     {
+                        if (offset > 0)
+                        {
+                            inbound.consume(offset);
+                        }
                         return;
                     }
                     continue;
                 }
 
-                auto crlf = incoming.find("\r\n", offset);
-                if (crlf == std::string::npos)
+                const std::size_t crlf = buffer.find("\r\n", offset);
+                if (crlf == std::string_view::npos)
                 {
                     if (size - offset > k_nats_max_line)
                     {
+                        if (offset > 0)
+                        {
+                            inbound.consume(offset);
+                        }
                         terminate("protocol_error", "control line too long", connected.load());
                         return;
                     }
                     break;
                 }
-                std::string line = incoming.substr(offset, crlf - offset);
+                const std::string_view line = buffer.substr(offset, crlf - offset);
                 offset = crlf + 2;
                 if (!handle_line(line))
                 {
                     if (offset > 0)
                     {
-                        incoming.erase(0, offset);
+                        inbound.consume(offset);
                     }
                     return;
                 }
             }
             if (offset > 0)
             {
-                incoming.erase(0, offset);
+                inbound.consume(offset);
             }
+            inbound.compact();
         }
 
         void NatsClientState::after_tcp_connect()
@@ -1639,6 +1659,7 @@ namespace selenite
                     {
                         stream->set_verify_mode(asio::ssl::verify_none);
                     }
+                    attach_client_tls_session(stream->native_handle(), tls_session);
                     tls_stream = std::move(stream);
                     auto self = shared_from_this();
                     tls_stream->async_handshake(asio::ssl::stream_base::client, [self](const asio::error_code& ec) {
@@ -1647,6 +1668,7 @@ namespace selenite
                             self->terminate("tls_error", ec.message(), false);
                             return;
                         }
+                        capture_client_tls_session(self->tls_stream->native_handle(), self->tls_session);
                         self->begin_protocol();
                     });
                     return;
@@ -1701,7 +1723,7 @@ namespace selenite
                     self->terminate("timeout", "connect timeout", false);
                 });
             }
-            auto resolver = std::make_shared<asio::ip::tcp::resolver>(rt->io);
+            auto resolver = std::make_shared<asio::ip::tcp::resolver>(binding.io());
             std::string host_value = host;
             std::string service = std::to_string(port);
             resolver->async_resolve(
@@ -1834,14 +1856,14 @@ namespace selenite
                 return 2;
             }
             auto self = state;
-            asio::post(rt->io, [self, message = std::move(message), flush]() mutable {
-                self->queue_raw(std::make_shared<std::string>(std::move(message)));
+            asio::post(state->binding.io(), [self, message = std::move(message), flush]() mutable {
+                self->queue_raw(std::move(message));
                 if (flush)
                 {
                     NatsClientState::PingMarker marker;
                     marker.kind = NatsClientState::PingKind::noop;
                     self->ping_markers.push_back(marker);
-                    self->queue_raw(std::make_shared<std::string>("PING\r\n"));
+                    self->queue_raw("PING\r\n");
                 }
             });
             lua_pushboolean(L, 1);
@@ -1872,11 +1894,11 @@ namespace selenite
             line += " " + std::to_string(sub->sid) + "\r\n";
             auto self = state;
             std::uint64_t sid = sub->sid;
-            asio::post(rt->io, [self, sid, line = std::move(line)]() mutable {
+            asio::post(state->binding.io(), [self, sid, line = std::move(line)]() mutable {
                 NatsIoRoute route;
                 route.is_request = false;
                 self->routes[sid] = route;
-                self->queue_raw(std::make_shared<std::string>(std::move(line)));
+                self->queue_raw(std::move(line));
             });
             return sub;
         }
@@ -1977,44 +1999,45 @@ namespace selenite
             }
             auto self = state;
             std::uint64_t sid = request->sid;
-            asio::post(rt->io, [self, request, sid, timeout_ms, sub_line = std::move(sub_line), pub_line = std::move(pub_line)]() mutable {
-                if (self->io_closed.load())
-                {
-                    request->settle_error("connection_closed", "connection closed");
-                    return;
-                }
-                NatsIoRoute route;
-                route.is_request = true;
-                route.request = request;
-                self->routes[sid] = route;
-                self->queue_raw(std::make_shared<std::string>(std::move(sub_line)));
-                self->queue_raw(std::make_shared<std::string>(std::move(pub_line)));
-                if (timeout_ms > 0)
-                {
-                    auto timer = std::make_shared<asio::steady_timer>(self->tcp_socket.get_executor());
-                    timer->expires_after(std::chrono::milliseconds(timeout_ms));
-                    std::weak_ptr<NatsRequest> weak_request = request;
-                    timer->async_wait([self, weak_request, sid](const asio::error_code& ec) {
-                        if (ec || self->io_closed.load())
-                        {
-                            return;
-                        }
-                        auto active = weak_request.lock();
-                        if (!active)
-                        {
-                            return;
-                        }
-                        active->settle_error("timeout", "request timed out");
-                        self->routes.erase(sid);
-                        if (!self->io_closed.load())
-                        {
-                            std::string line = "UNSUB " + std::to_string(sid) + "\r\n";
-                            self->queue_raw(std::make_shared<std::string>(std::move(line)));
-                        }
-                    });
-                    request->timer = timer;
-                }
-            });
+            asio::post(
+                state->binding.io(), [self, request, sid, timeout_ms, sub_line = std::move(sub_line), pub_line = std::move(pub_line)]() mutable {
+                    if (self->io_closed.load())
+                    {
+                        request->settle_error("connection_closed", "connection closed");
+                        return;
+                    }
+                    NatsIoRoute route;
+                    route.is_request = true;
+                    route.request = request;
+                    self->routes[sid] = route;
+                    self->queue_raw(std::move(sub_line));
+                    self->queue_raw(std::move(pub_line));
+                    if (timeout_ms > 0)
+                    {
+                        auto timer = std::make_shared<asio::steady_timer>(self->binding.io());
+                        timer->expires_after(std::chrono::milliseconds(timeout_ms));
+                        std::weak_ptr<NatsRequest> weak_request = request;
+                        timer->async_wait([self, weak_request, sid](const asio::error_code& ec) {
+                            if (ec || self->io_closed.load())
+                            {
+                                return;
+                            }
+                            auto active = weak_request.lock();
+                            if (!active)
+                            {
+                                return;
+                            }
+                            active->settle_error("timeout", "request timed out");
+                            self->routes.erase(sid);
+                            if (!self->io_closed.load())
+                            {
+                                std::string line = "UNSUB " + std::to_string(sid) + "\r\n";
+                                self->queue_raw(std::move(line));
+                            }
+                        });
+                        request->timer = timer;
+                    }
+                });
             return request;
         }
 
@@ -2245,8 +2268,7 @@ namespace selenite
             }
             std::string message = "PUB " + subject + " " + std::to_string(payload.size()) + "\r\n" + payload + "\r\n";
             auto self = state;
-            asio::post(
-                rt->io, [self, message = std::move(message)]() mutable { self->queue_raw(std::make_shared<std::string>(std::move(message))); });
+            asio::post(state->binding.io(), [self, message = std::move(message)]() mutable { self->queue_raw(std::move(message)); });
             return true;
         }
 
@@ -2343,7 +2365,7 @@ namespace selenite
             }
 
             auto self = state;
-            asio::post(rt->io, [self, flush]() {
+            asio::post(state->binding.io(), [self, flush]() {
                 if (self->io_closed.load())
                 {
                     flush->settle_error("closed", "client closed");
@@ -2353,7 +2375,7 @@ namespace selenite
                 marker.kind = NatsClientState::PingKind::flush;
                 marker.flush = flush;
                 self->ping_markers.push_back(marker);
-                self->queue_raw(std::make_shared<std::string>("PING\r\n"));
+                self->queue_raw("PING\r\n");
             });
 
             push_state_userdata(L, flush, "selenite.nats.flush");

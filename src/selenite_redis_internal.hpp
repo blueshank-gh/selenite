@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -84,8 +85,41 @@ namespace selenite
             error
         };
 
+        struct RespScanFrame
+        {
+            std::size_t remaining = 0;
+        };
+
+        struct RespFrameScanner
+        {
+            std::size_t pos = 0;
+            std::size_t line_start = 0;
+            std::size_t line_scan = 0;
+            std::size_t bulk_length = 0;
+            std::size_t bulk_remaining = 0;
+            std::size_t nodes = 0;
+            char prefix = 0;
+            std::uint8_t phase = 0;
+            std::vector<RespScanFrame> stack;
+
+            void reset()
+            {
+                pos = 0;
+                line_start = 0;
+                line_scan = 0;
+                bulk_length = 0;
+                bulk_remaining = 0;
+                nodes = 0;
+                prefix = 0;
+                phase = 0;
+                stack.clear();
+            }
+        };
+
+        RespParseStatus scan_resp_frame(
+            std::string_view data, const RespParseLimits& limits, RespFrameScanner& scanner, std::size_t& consumed, std::string& error);
         RespParseStatus parse_resp_value(
-            const std::string& data, std::size_t& pos, const RespParseLimits& limits, int depth, RespParseState& state, RespValue& out,
+            std::string_view data, std::size_t& pos, const RespParseLimits& limits, int depth, RespParseState& state, RespValue& out,
             std::string& error);
         void append_resp_command(std::string& out, const std::vector<std::string>& args);
         std::string encode_resp_command(const std::vector<std::string>& args);

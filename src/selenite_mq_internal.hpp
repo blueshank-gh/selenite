@@ -91,12 +91,13 @@ namespace selenite
         bool parse_mq_url(const std::string& url, MqUrlParts& out);
         void append_u16(std::string& out, std::uint16_t value);
         void append_varint(std::string& out, std::uint32_t value);
-        bool read_varint_at(const std::string& data, std::size_t& pos, std::uint32_t& out);
-        bool skip_mq_properties(const std::string& data, std::size_t& pos);
+        bool read_varint_at(std::string_view data, std::size_t& pos, std::uint32_t& out);
+        bool skip_mq_properties(std::string_view data, std::size_t& pos);
         void append_mq_string(std::string& out, const std::string& value);
         std::string build_packet(std::uint8_t first, const std::string& body);
-        bool read_u16_at(const std::string& data, std::size_t& pos, std::uint16_t& out);
-        bool read_mq_string(const std::string& data, std::size_t& pos, std::string& out);
+        bool read_u16_at(std::string_view data, std::size_t& pos, std::uint16_t& out);
+        bool read_mq_string(std::string_view data, std::size_t& pos, std::string& out);
+        bool read_mq_string_view(std::string_view data, std::size_t& pos, std::string_view& out);
         std::vector<std::string> split_topic(const std::string& value);
         bool mq_valid_topic_name(const std::string& topic);
         bool mq_valid_topic_filter(const std::string& filter);

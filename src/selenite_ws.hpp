@@ -1,6 +1,7 @@
 #pragma once
 
 #include "selenite_http_server.hpp"
+#include "selenite_io_pool.hpp"
 #include "selenite_socket_stream.hpp"
 
 #include <asio.hpp>
@@ -115,7 +116,13 @@ namespace selenite
     class WsClient : public std::enable_shared_from_this<WsClient>
     {
     public:
-        WsClient(asio::io_context& io, WsClientOptions options);
+        WsClient(
+            RuntimeIoBinding binding, WsClientOptions options
+#if SELENITE_ENABLE_TLS
+            ,
+            std::shared_ptr<ClientTlsContextCache> tls_cache = {}
+#endif
+        );
         ~WsClient();
 
         WsClient(const WsClient&) = delete;

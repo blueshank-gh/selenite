@@ -886,6 +886,17 @@ namespace selenite
         return shards_[index].get();
     }
 
+    RuntimeIoBinding RuntimeIoPool::choose_binding()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shards_.empty())
+        {
+            return RuntimeIoBinding();
+        }
+        const std::size_t index = next_shard.fetch_add(1, std::memory_order_relaxed) % shards_.size();
+        return RuntimeIoBinding(shards_[index].get());
+    }
+
     bool RuntimeIoPool::owns_io(const asio::io_context* io) const
     {
         if (io == nullptr)
@@ -1053,6 +1064,17 @@ namespace selenite
             }
             if (count < shards_.size())
             {
+                for (std::size_t index = count; index < shards_.size(); ++index)
+                {
+                    if (shards_[index] && shards_[index]->bindings.load(std::memory_order_relaxed) != 0)
+                    {
+                        if (error != nullptr)
+                        {
+                            *error = "io_threads cannot be changed while transports reference removed shards";
+                        }
+                        return false;
+                    }
+                }
                 removed.reserve(shards_.size() - count);
                 while (shards_.size() > count)
                 {

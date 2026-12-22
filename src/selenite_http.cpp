@@ -600,6 +600,7 @@ namespace selenite
             std::string method;
             std::string body;
             std::vector<std::pair<std::string, std::string>> request_headers;
+            std::shared_ptr<const std::vector<std::pair<std::string, std::string>>> shared_request_headers;
             long redirects = 0;
             int status = 0;
             std::string reason;
@@ -920,8 +921,9 @@ namespace selenite
             }
         }
 
+        const auto& request_headers = a.shared_request_headers ? *a.shared_request_headers : a.request_headers;
         bool has_expect = false;
-        for (const auto& entry : a.request_headers)
+        for (const auto& entry : request_headers)
         {
             std::string line = entry.first + ": " + entry.second;
             a.headers = curl_slist_append(a.headers, line.c_str());
@@ -973,20 +975,28 @@ namespace selenite
                 }
                 Active candidate;
                 candidate.transfer = transfer;
-                candidate.method = transfer->options.method;
+                candidate.method = std::move(transfer->options.method);
                 if (candidate.method.empty())
                 {
                     candidate.method = "GET";
                 }
-                candidate.body = transfer->options.body;
-                candidate.request_headers = transfer->options.headers;
+                candidate.body = std::move(transfer->options.body);
+                if (transfer->options.shared_headers)
+                {
+                    candidate.shared_request_headers = std::move(transfer->options.shared_headers);
+                }
+                else
+                {
+                    candidate.request_headers = std::move(transfer->options.headers);
+                }
                 if (!valid_http_method(candidate.method))
                 {
                     complete_transfer(transfer, error_result("invalid_argument", "invalid http method"));
                     continue;
                 }
+                const auto& request_headers = candidate.shared_request_headers ? *candidate.shared_request_headers : candidate.request_headers;
                 bool valid_headers = true;
-                for (const auto& entry : candidate.request_headers)
+                for (const auto& entry : request_headers)
                 {
                     if (!valid_http_header_name(entry.first) || !valid_http_header_value(entry.second))
                     {
@@ -1001,7 +1011,16 @@ namespace selenite
                 }
 
                 UrlParts parts;
-                if (!parse_url_parts(transfer->options.url, parts) || (parts.scheme != "http" && parts.scheme != "https"))
+                if (transfer->options.parsed_url)
+                {
+                    parts = *transfer->options.parsed_url;
+                }
+                else if (!parse_url_parts(transfer->options.url, parts))
+                {
+                    complete_transfer(transfer, error_result("invalid_argument", "invalid url"));
+                    continue;
+                }
+                if (parts.scheme != "http" && parts.scheme != "https")
                 {
                     complete_transfer(transfer, error_result("invalid_argument", "invalid url"));
                     continue;
@@ -1014,7 +1033,7 @@ namespace selenite
                 }
 #endif
                 candidate.current = parts;
-                candidate.current_url = url_from_parts(parts);
+                candidate.current_url = transfer->options.canonical_url.empty() ? url_from_parts(parts) : transfer->options.canonical_url;
                 const std::uint64_t id = transfer->id;
                 auto& slot = active[id];
                 slot = std::make_unique<Active>(std::move(candidate));

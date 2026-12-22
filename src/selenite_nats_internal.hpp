@@ -172,8 +172,7 @@ namespace selenite
             std::shared_ptr<asio::steady_timer> timer;
 
             void settle_response(
-                const std::string& subject, const std::string& reply, const std::string& payload,
-                const std::vector<std::pair<std::string, std::string>>& headers, int status);
+                std::string subject, std::string reply, std::string payload, std::vector<std::pair<std::string, std::string>> headers, int status);
             void settle_error(const std::string& code, const std::string& message);
             void stop_transport() override;
             void release_refs(lua_State* L) override;
@@ -222,7 +221,7 @@ namespace selenite
             std::atomic<bool> finished{ false };
             std::shared_ptr<asio::steady_timer> timer;
 
-            void add_message(const Message& message);
+            void add_message(Message message);
             void settle_done(bool from_timeout);
             void settle_error(const std::string& code, const std::string& message);
             void stop_transport() override;
@@ -433,10 +432,11 @@ namespace selenite
 
         struct NatsClientState : AuxHandle, std::enable_shared_from_this<NatsClientState>
         {
-            explicit NatsClientState(asio::io_context& io)
-                : tcp_socket(io)
-                , connect_timer(io)
-                , reconnect_timer(io)
+            explicit NatsClientState(RuntimeIoBinding io_binding)
+                : binding(std::move(io_binding))
+                , tcp_socket(binding.io())
+                , connect_timer(binding.io())
+                , reconnect_timer(binding.io())
             {
             }
 
@@ -498,13 +498,13 @@ namespace selenite
             std::unordered_map<std::uint64_t, std::shared_ptr<NatsSubscription>> subscriptions_by_sid;
             std::unordered_map<std::uint64_t, std::shared_ptr<NatsRequest>> requests_by_sid;
 
+            RuntimeIoBinding binding;
             asio::ip::tcp::socket tcp_socket;
             asio::steady_timer connect_timer;
             asio::steady_timer reconnect_timer;
             std::array<char, k_nats_read_buffer> read_buffer{};
-            std::string incoming;
-            std::deque<std::shared_ptr<std::string>> write_queue;
-            bool writing = false;
+            InboundBuffer inbound;
+            OutboundBuffer outbound;
 
             enum class PingKind
             {
@@ -532,6 +532,7 @@ namespace selenite
 
 #if SELENITE_ENABLE_TLS
             std::shared_ptr<asio::ssl::context> tls_context;
+            std::shared_ptr<ClientTlsSession> tls_session = std::make_shared<ClientTlsSession>();
             std::unique_ptr<asio::ssl::stream<asio::ip::tcp::socket>> tls_stream;
 #endif
 
@@ -541,19 +542,19 @@ namespace selenite
             void start_read();
             void do_read();
             void process_incoming();
-            bool handle_line(const std::string& line);
-            bool parse_msg_line(const std::string& line);
-            bool parse_hmsg_line(const std::string& line);
+            bool handle_line(std::string_view line);
+            bool parse_msg_line(std::string_view line);
+            bool parse_hmsg_line(std::string_view line);
             void handle_info(const std::string& body);
             void send_connect();
             void on_pong();
             void deliver_message(
-                std::uint64_t sid, const std::string& subject, const std::string& reply, const std::string& payload,
-                const std::vector<std::pair<std::string, std::string>>& headers, int status);
+                std::uint64_t sid, std::string subject, std::string reply, std::string payload,
+                std::vector<std::pair<std::string, std::string>> headers, int status);
             void dispatch_subscription_message(
                 lua_State* L, std::uint64_t sid, const std::string& subject, const std::string& reply, const std::string& payload,
                 const std::vector<std::pair<std::string, std::string>>& headers, int status);
-            void queue_raw(std::shared_ptr<std::string> data);
+            void queue_raw(std::string data);
             void do_write();
             void async_read_some(asio::mutable_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
             void async_write_all(asio::const_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
@@ -601,7 +602,7 @@ namespace selenite
         void push_header_table(lua_State* L, const std::vector<std::pair<std::string, std::string>>& headers);
         bool valid_header_name(const char* name, std::size_t length);
         bool valid_header_value(const char* value, std::size_t length);
-        bool parse_raw_headers(const std::string& raw, std::vector<std::pair<std::string, std::string>>& headers, int& status);
+        bool parse_raw_headers(std::string_view raw, std::vector<std::pair<std::string, std::string>>& headers, int& status);
         std::string build_header_block(lua_State* L, int index, bool& ok);
         bool json_lua_to_json(lua_State* L, int index, json& out, int depth, std::string& error);
         bool json_to_lua_value(lua_State* L, const json& value, int depth, std::string& error);

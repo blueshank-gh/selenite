@@ -9,8 +9,10 @@
 #endif
 
 #include <array>
+#include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,6 +27,46 @@ namespace selenite
     std::shared_ptr<asio::ssl::context> make_client_tls_context(
         bool verify_tls, const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem, std::string& error_code,
         const std::vector<std::string>& alpn_protocols = {});
+
+    class ClientTlsContextCache
+    {
+    public:
+        std::shared_ptr<asio::ssl::context> get(
+            bool verify_tls, const std::string& ca_pem, const std::string& cert_pem, const std::string& key_pem, std::string& error_code,
+            const std::vector<std::string>& alpn_protocols = {});
+        void clear();
+
+    private:
+        struct Entry
+        {
+            std::string key;
+            std::shared_ptr<asio::ssl::context> context;
+            std::size_t bytes = 0;
+            std::chrono::steady_clock::time_point expires;
+        };
+
+        std::mutex mutex_;
+        std::vector<Entry> entries_;
+        std::size_t total_bytes_ = 0;
+    };
+
+    struct ClientTlsSession
+    {
+        ClientTlsSession() = default;
+        ClientTlsSession(const ClientTlsSession&) = delete;
+        ClientTlsSession& operator=(const ClientTlsSession&) = delete;
+        ~ClientTlsSession();
+
+        void store(SSL_SESSION* value);
+        SSL_SESSION* take();
+
+    private:
+        std::mutex mutex_;
+        SSL_SESSION* session_ = nullptr;
+    };
+
+    void attach_client_tls_session(SSL* ssl, const std::shared_ptr<ClientTlsSession>& slot);
+    void capture_client_tls_session(SSL* ssl, const std::shared_ptr<ClientTlsSession>& slot);
 #endif
 
     class SocketStream : public WsTransport, public std::enable_shared_from_this<SocketStream>
@@ -35,7 +77,12 @@ namespace selenite
 #if SELENITE_ENABLE_TLS
             std::shared_ptr<asio::ssl::context> tls_context,
 #endif
-            bool is_client, bool verify_tls, std::string server_name);
+            bool is_client, bool verify_tls, std::string server_name
+#if SELENITE_ENABLE_TLS
+            ,
+            std::shared_ptr<ClientTlsSession> tls_session = {}
+#endif
+        );
         ~SocketStream();
 
         SocketStream(const SocketStream&) = delete;
@@ -118,6 +165,7 @@ namespace selenite
         mutable uint16_t peer_port_ = 0;
 #if SELENITE_ENABLE_TLS
         std::shared_ptr<asio::ssl::context> tls_context_;
+        std::shared_ptr<ClientTlsSession> tls_session_;
         std::unique_ptr<asio::ssl::stream<asio::ip::tcp::socket>> tls_stream_;
 #endif
     };

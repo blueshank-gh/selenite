@@ -770,26 +770,26 @@ namespace selenite
             pull->batch = batch;
             if (!valid_literal_token(stream) || !valid_literal_token(consumer))
             {
-                if (rt->io.stopped())
+                if (client->binding.io().stopped())
                 {
                     pull->settle_error("invalid_argument", "invalid stream or consumer");
                 }
                 else
                 {
-                    asio::post(rt->io, [pull]() { pull->settle_error("invalid_argument", "invalid stream or consumer"); });
+                    asio::post(client->binding.io(), [pull]() { pull->settle_error("invalid_argument", "invalid stream or consumer"); });
                 }
                 return pull;
             }
             if (client->closed.load() || !client->connected.load() || client->io_closed.load()
                 || pull->inbox.size() <= client->inbox_prefix.size() + 1)
             {
-                if (rt->io.stopped())
+                if (client->binding.io().stopped())
                 {
                     pull->settle_error("not_connected", "client is not connected");
                 }
                 else
                 {
-                    asio::post(rt->io, [pull]() { pull->settle_error("not_connected", "client is not connected"); });
+                    asio::post(client->binding.io(), [pull]() { pull->settle_error("not_connected", "client is not connected"); });
                 }
                 return pull;
             }
@@ -811,7 +811,7 @@ namespace selenite
             std::string pub_line = "PUB " + api_subject + " " + pull->inbox + " " + std::to_string(payload.size()) + "\r\n" + payload + "\r\n";
 
             auto self = client;
-            asio::post(rt->io, [self, pull, timeout_ms, sub_line = std::move(sub_line), pub_line = std::move(pub_line)]() mutable {
+            asio::post(self->binding.io(), [self, pull, timeout_ms, sub_line = std::move(sub_line), pub_line = std::move(pub_line)]() mutable {
                 if (self->io_closed.load())
                 {
                     pull->settle_error("connection_closed", "connection closed");
@@ -821,11 +821,11 @@ namespace selenite
                 route.is_request = false;
                 route.pull = pull;
                 self->routes[pull->sid] = route;
-                self->queue_raw(std::make_shared<std::string>(std::move(sub_line)));
-                self->queue_raw(std::make_shared<std::string>(std::move(pub_line)));
+                self->queue_raw(std::move(sub_line));
+                self->queue_raw(std::move(pub_line));
                 if (timeout_ms > 0)
                 {
-                    auto timer = std::make_shared<asio::steady_timer>(self->tcp_socket.get_executor());
+                    auto timer = std::make_shared<asio::steady_timer>(self->binding.io());
                     timer->expires_after(std::chrono::milliseconds(timeout_ms));
                     std::weak_ptr<NatsPull> weak_pull = pull;
                     timer->async_wait([self, weak_pull](const asio::error_code& ec) {

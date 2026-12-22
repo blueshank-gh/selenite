@@ -28,15 +28,66 @@ namespace selenite
                 return value;
             }
 
-            bool contains_cr_or_lf(const std::string& value)
+            bool contains_cr_or_lf(std::string_view value)
             {
-                return value.find('\r') != std::string::npos || value.find('\n') != std::string::npos;
+                return value.find('\r') != std::string_view::npos || value.find('\n') != std::string_view::npos;
             }
 
-            RespParseStatus read_line(const std::string& data, std::size_t& pos, std::size_t max_line, std::string& line, std::string& error)
+            bool parse_strict_int64_view(std::string_view text, long long& out)
+            {
+                if (text.empty())
+                {
+                    return false;
+                }
+                std::size_t pos = 0;
+                bool negative = false;
+                if (text[0] == '-')
+                {
+                    negative = true;
+                    pos = 1;
+                }
+                if (pos >= text.size())
+                {
+                    return false;
+                }
+                const unsigned long long limit = negative ? 9223372036854775808ULL : 9223372036854775807ULL;
+                unsigned long long value = 0;
+                for (; pos < text.size(); ++pos)
+                {
+                    const char c = text[pos];
+                    if (c < '0' || c > '9')
+                    {
+                        return false;
+                    }
+                    const unsigned long long digit = static_cast<unsigned long long>(c - '0');
+                    if (value > (limit - digit) / 10)
+                    {
+                        return false;
+                    }
+                    value = value * 10 + digit;
+                }
+                if (negative)
+                {
+                    if (value == 9223372036854775808ULL)
+                    {
+                        out = std::numeric_limits<long long>::min();
+                    }
+                    else
+                    {
+                        out = -static_cast<long long>(value);
+                    }
+                }
+                else
+                {
+                    out = static_cast<long long>(value);
+                }
+                return true;
+            }
+
+            RespParseStatus read_line(std::string_view data, std::size_t& pos, std::size_t max_line, std::string& line, std::string& error)
             {
                 auto crlf = data.find("\r\n", pos);
-                if (crlf == std::string::npos)
+                if (crlf == std::string_view::npos)
                 {
                     if (data.size() - pos > max_line)
                     {
@@ -54,6 +105,303 @@ namespace selenite
                 line.assign(data.data() + pos, length);
                 pos = crlf + 2;
                 return RespParseStatus::ok;
+            }
+
+            RespParseStatus scan_resp_value(
+                std::string_view data, const RespParseLimits& limits, RespFrameScanner& scanner, std::size_t& consumed, std::string& error)
+            {
+                constexpr std::uint8_t kPhaseType = 0;
+                constexpr std::uint8_t kPhaseLine = 1;
+                constexpr std::uint8_t kPhaseBulk = 2;
+                if (scanner.phase == kPhaseType && scanner.pos == 0 && scanner.nodes == 0 && scanner.stack.empty())
+                {
+                    scanner.phase = kPhaseType;
+                }
+                for (;;)
+                {
+                    auto complete_leaf = [&]() -> bool {
+                        while (!scanner.stack.empty())
+                        {
+                            if (--scanner.stack.back().remaining != 0)
+                            {
+                                break;
+                            }
+                            scanner.stack.pop_back();
+                        }
+                        if (scanner.stack.empty())
+                        {
+                            consumed = scanner.pos;
+                            return true;
+                        }
+                        scanner.phase = kPhaseType;
+                        scanner.prefix = 0;
+                        scanner.line_start = scanner.pos;
+                        scanner.line_scan = scanner.pos;
+                        return false;
+                    };
+
+                    if (scanner.phase == kPhaseType)
+                    {
+                        if (scanner.stack.size() > static_cast<std::size_t>(limits.max_depth))
+                        {
+                            error = "reply nesting too deep";
+                            return RespParseStatus::error;
+                        }
+                        if (scanner.pos >= data.size())
+                        {
+                            return RespParseStatus::incomplete;
+                        }
+                        if (++scanner.nodes > limits.max_array_length)
+                        {
+                            error = "reply has too many elements";
+                            return RespParseStatus::error;
+                        }
+                        scanner.prefix = data[scanner.pos++];
+                        switch (scanner.prefix)
+                        {
+                            case '+':
+                            case '-':
+                            case ':':
+                            case '_':
+                            case '#':
+                            case ',':
+                            case '(':
+                            case '$':
+                            case '!':
+                            case '=':
+                            case '*':
+                            case '~':
+                            case '>':
+                            case '%':
+                            case '|':
+                                scanner.phase = kPhaseLine;
+                                scanner.line_start = scanner.pos;
+                                scanner.line_scan = scanner.pos;
+                                break;
+                            default:
+                                error = "unknown RESP type";
+                                return RespParseStatus::error;
+                        }
+                        continue;
+                    }
+
+                    if (scanner.phase == kPhaseLine)
+                    {
+                        const std::size_t search_start = std::max(scanner.line_start, scanner.line_scan);
+                        const std::size_t crlf = data.find("\r\n", search_start);
+                        if (crlf == std::string_view::npos)
+                        {
+                            if (data.size() - scanner.line_start > limits.max_bulk_bytes)
+                            {
+                                error = "line too long";
+                                return RespParseStatus::error;
+                            }
+                            scanner.line_scan = data.size() > scanner.line_start ? data.size() - 1 : scanner.line_start;
+                            return RespParseStatus::incomplete;
+                        }
+                        const std::size_t length = crlf - scanner.line_start;
+                        if (length > limits.max_bulk_bytes)
+                        {
+                            error = "line too long";
+                            return RespParseStatus::error;
+                        }
+                        const std::string_view line = data.substr(scanner.line_start, length);
+                        scanner.pos = crlf + 2;
+                        const char prefix = scanner.prefix;
+                        if (prefix == '+' || prefix == '-' || prefix == ':' || prefix == '_' || prefix == '#' || prefix == ',' || prefix == '(')
+                        {
+                            if (complete_leaf())
+                            {
+                                return RespParseStatus::ok;
+                            }
+                            continue;
+                        }
+                        if (prefix == '$' || prefix == '!' || prefix == '=')
+                        {
+                            if (prefix == '$' && line == "?")
+                            {
+                                error = "streamed strings are not supported";
+                                return RespParseStatus::error;
+                            }
+                            long long bulk_length = 0;
+                            if (prefix == '$')
+                            {
+                                if (!parse_strict_int64_view(line, bulk_length) || bulk_length < -1)
+                                {
+                                    error = "invalid bulk length";
+                                    return RespParseStatus::error;
+                                }
+                                if (bulk_length == -1)
+                                {
+                                    if (complete_leaf())
+                                    {
+                                        return RespParseStatus::ok;
+                                    }
+                                    continue;
+                                }
+                                if (static_cast<unsigned long long>(bulk_length) > static_cast<unsigned long long>(limits.max_bulk_bytes))
+                                {
+                                    error = "bulk reply exceeds max_bulk_bytes";
+                                    return RespParseStatus::error;
+                                }
+                            }
+                            else if (prefix == '!')
+                            {
+                                if (!parse_strict_int64_view(line, bulk_length) || bulk_length < 0)
+                                {
+                                    error = "invalid blob error length";
+                                    return RespParseStatus::error;
+                                }
+                                if (static_cast<unsigned long long>(bulk_length) > static_cast<unsigned long long>(limits.max_bulk_bytes))
+                                {
+                                    error = "blob error exceeds max_bulk_bytes";
+                                    return RespParseStatus::error;
+                                }
+                            }
+                            else
+                            {
+                                if (!parse_strict_int64_view(line, bulk_length) || bulk_length < 4)
+                                {
+                                    error = "invalid verbatim length";
+                                    return RespParseStatus::error;
+                                }
+                                if (static_cast<unsigned long long>(bulk_length) > static_cast<unsigned long long>(limits.max_bulk_bytes))
+                                {
+                                    error = "verbatim string exceeds max_bulk_bytes";
+                                    return RespParseStatus::error;
+                                }
+                            }
+                            if (static_cast<std::size_t>(bulk_length) > std::numeric_limits<std::size_t>::max() - 2)
+                            {
+                                error = "bulk reply exceeds max_bulk_bytes";
+                                return RespParseStatus::error;
+                            }
+                            scanner.bulk_length = static_cast<std::size_t>(bulk_length);
+                            scanner.bulk_remaining = scanner.bulk_length + 2;
+                            scanner.phase = kPhaseBulk;
+                            continue;
+                        }
+                        if (prefix == '*' || prefix == '~' || prefix == '>')
+                        {
+                            if (line == "?")
+                            {
+                                error = "streamed aggregates are not supported";
+                                return RespParseStatus::error;
+                            }
+                            long long count = 0;
+                            if (!parse_strict_int64_view(line, count) || count < -1)
+                            {
+                                error = "invalid aggregate length";
+                                return RespParseStatus::error;
+                            }
+                            if (count == -1)
+                            {
+                                if (complete_leaf())
+                                {
+                                    return RespParseStatus::ok;
+                                }
+                                continue;
+                            }
+                            if (static_cast<unsigned long long>(count) > static_cast<unsigned long long>(limits.max_array_length))
+                            {
+                                error = "aggregate reply exceeds max_array_length";
+                                return RespParseStatus::error;
+                            }
+                            if (count == 0)
+                            {
+                                if (complete_leaf())
+                                {
+                                    return RespParseStatus::ok;
+                                }
+                                continue;
+                            }
+                            scanner.stack.push_back(RespScanFrame{ static_cast<std::size_t>(count) });
+                            scanner.phase = kPhaseType;
+                            scanner.prefix = 0;
+                            continue;
+                        }
+                        if (prefix == '%' || prefix == '|')
+                        {
+                            if (line == "?")
+                            {
+                                error = "streamed aggregates are not supported";
+                                return RespParseStatus::error;
+                            }
+                            long long count = 0;
+                            if (!parse_strict_int64_view(line, count) || count < 0)
+                            {
+                                error = "invalid map length";
+                                return RespParseStatus::error;
+                            }
+                            if (static_cast<unsigned long long>(count) > static_cast<unsigned long long>(limits.max_array_length))
+                            {
+                                error = "map reply exceeds max_array_length";
+                                return RespParseStatus::error;
+                            }
+                            const std::size_t children = static_cast<std::size_t>(count) * 2 + (prefix == '|' ? 1 : 0);
+                            if (children == 0)
+                            {
+                                if (complete_leaf())
+                                {
+                                    return RespParseStatus::ok;
+                                }
+                                continue;
+                            }
+                            if (children > limits.max_array_length)
+                            {
+                                error = "reply has too many elements";
+                                return RespParseStatus::error;
+                            }
+                            scanner.stack.push_back(RespScanFrame{ children });
+                            scanner.phase = kPhaseType;
+                            scanner.prefix = 0;
+                            continue;
+                        }
+                        error = "unknown RESP type";
+                        return RespParseStatus::error;
+                    }
+
+                    if (scanner.phase == kPhaseBulk)
+                    {
+                        if (data.size() - scanner.pos < scanner.bulk_remaining)
+                        {
+                            return RespParseStatus::incomplete;
+                        }
+                        const std::size_t crlf = scanner.pos + scanner.bulk_length;
+                        const char prefix = scanner.prefix;
+                        if (data[crlf] != '\r' || data[crlf + 1] != '\n')
+                        {
+                            if (prefix == '$')
+                            {
+                                error = "bulk reply missing CRLF";
+                            }
+                            else if (prefix == '!')
+                            {
+                                error = "blob error missing CRLF";
+                            }
+                            else
+                            {
+                                error = "verbatim string missing CRLF";
+                            }
+                            return RespParseStatus::error;
+                        }
+                        if (prefix == '=' && data[scanner.pos + 3] != ':')
+                        {
+                            error = "invalid verbatim format";
+                            return RespParseStatus::error;
+                        }
+                        scanner.pos = crlf + 2;
+                        scanner.phase = kPhaseType;
+                        if (complete_leaf())
+                        {
+                            return RespParseStatus::ok;
+                        }
+                        continue;
+                    }
+
+                    error = "malformed reply";
+                    return RespParseStatus::error;
+                }
             }
 
             bool parse_double_line(const std::string& line, double& out)
@@ -247,8 +595,14 @@ namespace selenite
             return true;
         }
 
+        RespParseStatus scan_resp_frame(
+            std::string_view data, const RespParseLimits& limits, RespFrameScanner& scanner, std::size_t& consumed, std::string& error)
+        {
+            return scan_resp_value(data, limits, scanner, consumed, error);
+        }
+
         RespParseStatus parse_resp_value(
-            const std::string& data, std::size_t& pos, const RespParseLimits& limits, int depth, RespParseState& state, RespValue& out,
+            std::string_view data, std::size_t& pos, const RespParseLimits& limits, int depth, RespParseState& state, RespValue& out,
             std::string& error)
         {
             if (depth > limits.max_depth)

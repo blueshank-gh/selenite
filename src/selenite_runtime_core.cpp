@@ -3,6 +3,7 @@
 #include <algorithm>
 #include "selenite_http.hpp"
 #include "selenite_rtc.hpp"
+#include "selenite_socket_stream.hpp"
 
 #include <cassert>
 #include <cerrno>
@@ -53,6 +54,9 @@ namespace selenite
         , io(io_pool.primary_io())
     {
         io_pool.set_cpu_pool(&cpu_pool);
+#if SELENITE_ENABLE_TLS
+        tls_context_cache = std::make_shared<ClientTlsContextCache>();
+#endif
     }
 
     void Runtime::assert_owner_thread() const
@@ -625,6 +629,13 @@ namespace selenite
             http_client->shutdown();
             http_client.reset();
         }
+#if SELENITE_ENABLE_TLS
+        if (tls_context_cache)
+        {
+            tls_context_cache->clear();
+            tls_context_cache.reset();
+        }
+#endif
 
         {
             std::lock_guard<std::mutex> lock(errors_mutex);

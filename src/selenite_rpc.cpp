@@ -90,19 +90,19 @@ namespace selenite
             return 2;
         }
 
-        auto state = std::make_shared<RpcClientState>();
-        state->id = rt->next_id.fetch_add(1);
-        state->runtime = rt;
-        state->url = url_string;
+        auto config = std::make_shared<RpcClientConfig>();
+        config->url = url_string;
+        config->parsed_url = std::make_shared<ParsedHttpUrl>(parts);
+        config->canonical_url = build_http_url(parts);
         if (lua_istable(L, 2))
         {
-            read_nested_headers(L, 2, state->headers);
-            state->timeout_ms = table_integer(L, 2, "timeout_ms", k_default_timeout_ms);
-            state->verify_tls = table_bool(L, 2, "verify_tls", true);
-            state->max_response_bytes = table_integer(L, 2, "max_response_bytes", k_default_response_bytes);
-            if (state->max_response_bytes < 0)
+            read_nested_headers(L, 2, config->headers);
+            config->timeout_ms = table_integer(L, 2, "timeout_ms", k_default_timeout_ms);
+            config->verify_tls = table_bool(L, 2, "verify_tls", true);
+            config->max_response_bytes = table_integer(L, 2, "max_response_bytes", k_default_response_bytes);
+            if (config->max_response_bytes < 0)
             {
-                state->max_response_bytes = k_default_response_bytes;
+                config->max_response_bytes = k_default_response_bytes;
             }
             std::string http_version;
             if (table_string(L, 2, "http_version", http_version))
@@ -113,11 +113,31 @@ namespace selenite
                     lua_pushstring(L, "invalid_argument");
                     return 2;
                 }
-                state->http_version = http_version;
+                config->http_version = http_version;
             }
-            table_string(L, 2, "proxy", state->proxy);
-            table_string(L, 2, "ca_pem", state->ca_pem);
+            table_string(L, 2, "proxy", config->proxy);
+            table_string(L, 2, "ca_pem", config->ca_pem);
         }
+        auto default_headers = std::make_shared<std::vector<std::pair<std::string, std::string>>>(config->headers);
+        bool has_content_type = false;
+        for (const auto& entry : *default_headers)
+        {
+            if (header_name_equal(entry.first, "content-type"))
+            {
+                has_content_type = true;
+                break;
+            }
+        }
+        if (!has_content_type)
+        {
+            default_headers->emplace_back("Content-Type", "application/json");
+        }
+        config->default_headers = std::move(default_headers);
+
+        auto state = std::make_shared<RpcClientState>();
+        state->id = rt->next_id.fetch_add(1);
+        state->runtime = rt;
+        state->config = std::move(config);
 
         rt->add_aux_handle(state);
         push_state_userdata(L, state, "selenite.rpc.client");
@@ -214,6 +234,15 @@ namespace selenite
         {
             state->handler_timeout_ms = k_handler_wait_ms;
         }
+        const long batch_concurrency = table_integer(L, options_index, "batch_concurrency", 1);
+        if (batch_concurrency < 1 || batch_concurrency > 1024)
+        {
+            state->release_refs(L);
+            lua_pushnil(L);
+            lua_pushstring(L, "invalid_argument");
+            return 2;
+        }
+        state->batch_concurrency = static_cast<std::size_t>(batch_concurrency);
 
         bool tls = table_bool(L, options_index, "tls", false);
         std::string cert_pem;

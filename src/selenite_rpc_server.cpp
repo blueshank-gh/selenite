@@ -132,7 +132,8 @@ namespace selenite
         {
             RpcHandlerResponse out;
             out.status = 200;
-            out.body = json_dump_safe(make_rpc_error(id, code, message, data));
+            out.has_response = true;
+            out.response = make_rpc_error(id, code, message, data);
             return out;
         }
 
@@ -155,10 +156,10 @@ namespace selenite
             {
                 req->closed.store(true);
             }
-            req->current_task.reset();
             req->exchange.reset();
             req->items.clear();
-            req->responses.clear();
+            req->next_item = 0;
+            req->in_flight = 0;
         }
 
         void cancel_rpc_request(lua_State* L, const std::shared_ptr<RpcRequestState>& req)
@@ -168,9 +169,18 @@ namespace selenite
                 return;
             }
             req->cancelled = true;
-            if (auto task = req->current_task.lock())
+            for (auto& item : req->items)
             {
-                task_cancel(L, task);
+                if (!item.running)
+                {
+                    continue;
+                }
+                if (auto task = item.task.lock())
+                {
+                    task_cancel(L, task);
+                }
+                item.task.reset();
+                item.running = false;
             }
             cleanup_rpc_request(req);
         }
@@ -199,7 +209,7 @@ namespace selenite
             {
                 HttpHeaderList headers;
                 headers.emplace_back("content-type", "application/json");
-                req->exchange->send(status, headers, body);
+                req->exchange->send(status, std::move(headers), std::move(body));
             }
             cleanup_rpc_request(req);
         }
@@ -208,6 +218,10 @@ namespace selenite
         {
             RpcHandlerResponse out;
             out.status = 200;
+            if (!data.has_id)
+            {
+                return out;
+            }
             int results = lua_gettop(co);
             if (results >= 2 && lua_isnil(co, 1) && !lua_isnil(co, 2))
             {
@@ -216,7 +230,8 @@ namespace selenite
                 json detail;
                 bool has_data = false;
                 read_handler_error(co, 2, code, message, detail, has_data);
-                out.body = json_dump_safe(make_rpc_error(data.id, code, message, has_data ? &detail : nullptr));
+                out.has_response = true;
+                out.response = make_rpc_error(data.id, code, message, has_data ? &detail : nullptr);
                 return out;
             }
 
@@ -226,88 +241,162 @@ namespace selenite
                 std::string error;
                 if (!lua_to_json(co, 1, result, 0, error))
                 {
+                    out.has_response = true;
                     if (state.expose_errors)
                     {
                         json detail = error;
-                        out.body = json_dump_safe(make_rpc_error(data.id, -32603, "result is not serializable", &detail));
+                        out.response = make_rpc_error(data.id, -32603, "result is not serializable", &detail);
                     }
                     else
                     {
-                        out.body = json_dump_safe(make_rpc_error(data.id, -32603, "internal error", nullptr));
+                        out.response = make_rpc_error(data.id, -32603, "internal error", nullptr);
                     }
                     return out;
                 }
             }
-            out.body = json_dump_safe(make_rpc_result(data.id, result));
+            out.has_response = true;
+            out.response = make_rpc_result(data.id, std::move(result));
             return out;
         }
 
-        bool apply_rpc_item_response(const std::shared_ptr<RpcRequestState>& req, const RpcPendingItem& item, RpcHandlerResponse handler_response)
+        void settle_rpc_item(const std::shared_ptr<RpcRequestState>& req, RpcPendingItem& item, RpcHandlerResponse handler_response)
         {
+            item.running = false;
+            item.task.reset();
             if (req->batch)
             {
-                if (!item.has_id)
+                if (item.has_id)
                 {
-                    return false;
+                    if (handler_response.status != 200)
+                    {
+                        item.has_raw_response = true;
+                        item.raw_status = handler_response.status;
+                        item.raw_body = std::move(handler_response.body);
+                    }
+                    else if (handler_response.has_response)
+                    {
+                        item.has_response = true;
+                        item.response = std::move(handler_response.response);
+                    }
                 }
+            }
+            else if (item.has_id)
+            {
                 if (handler_response.status != 200)
                 {
-                    req->responses.push_back(make_rpc_error(item.id, -32603, "handler unavailable", nullptr));
-                    return false;
+                    item.has_raw_response = true;
+                    item.raw_status = handler_response.status;
+                    item.raw_body = std::move(handler_response.body);
                 }
-                json item_response = json::parse(handler_response.body, nullptr, false);
-                if (item_response.is_discarded())
+                else if (handler_response.has_response)
                 {
-                    req->responses.push_back(make_rpc_error(item.id, -32603, "invalid handler response", nullptr));
+                    item.has_response = true;
+                    item.response = std::move(handler_response.response);
                 }
                 else
                 {
-                    req->responses.push_back(std::move(item_response));
+                    item.has_raw_response = true;
+                    item.raw_status = 200;
+                    item.raw_body = std::move(handler_response.body);
                 }
-                return false;
             }
-            if (!item.has_id)
+            item.settled = true;
+            item.data.reset();
+        }
+
+        void finish_rpc_request(const std::shared_ptr<RpcRequestState>& req)
+        {
+            if (!req || req->finished || req->cancelled)
+            {
+                return;
+            }
+            if (!req->batch)
+            {
+                if (req->items.empty() || !req->items[0].has_id)
+                {
+                    send_rpc_http_response(req, 204, std::string());
+                    return;
+                }
+                RpcPendingItem& item = req->items[0];
+                if (item.has_raw_response)
+                {
+                    send_rpc_http_response(req, item.raw_status, std::move(item.raw_body));
+                    return;
+                }
+                if (item.has_response)
+                {
+                    send_rpc_http_response(req, 200, json_dump_safe(item.response));
+                    return;
+                }
+                send_rpc_http_response(req, 200, std::string());
+                return;
+            }
+            json responses = json::array();
+            for (auto& item : req->items)
+            {
+                if (item.precomputed)
+                {
+                    responses.push_back(std::move(item.response));
+                    continue;
+                }
+                if (!item.has_id)
+                {
+                    continue;
+                }
+                if (item.has_raw_response && item.raw_status != 200)
+                {
+                    responses.push_back(make_rpc_error(item.id, -32603, "handler unavailable", nullptr));
+                }
+                else if (!item.has_response)
+                {
+                    responses.push_back(make_rpc_error(item.id, -32603, "invalid handler response", nullptr));
+                }
+                else
+                {
+                    responses.push_back(std::move(item.response));
+                }
+            }
+            if (responses.empty())
             {
                 send_rpc_http_response(req, 204, std::string());
-                return true;
+                return;
             }
-            send_rpc_http_response(req, handler_response.status, std::move(handler_response.body));
-            return true;
+            send_rpc_http_response(req, 200, json_dump_safe(responses));
         }
 
         void continue_rpc_request(lua_State* L, const std::shared_ptr<RpcServerState>& state, const std::shared_ptr<RpcRequestState>& req);
 
         void complete_rpc_handler_success(
-            lua_State* L, lua_State* co, const std::shared_ptr<RpcServerState>& state, const std::shared_ptr<RpcRequestState>& req)
+            lua_State* L, lua_State* co, const std::shared_ptr<RpcServerState>& state, const std::shared_ptr<RpcRequestState>& req, std::size_t index)
         {
-            if (!state || !req || req->finished || req->cancelled || req->next_item >= req->items.size())
+            if (!state || !req || req->finished || req->cancelled || index >= req->items.size())
             {
                 return;
             }
-            RpcPendingItem& item = req->items[req->next_item];
-            if (!item.data)
+            RpcPendingItem& item = req->items[index];
+            if (!item.running || item.settled || !item.data)
             {
                 return;
             }
             RpcHandlerResponse handler_response = build_rpc_handler_response(co, *state, *item.data);
-            req->current_task.reset();
-            if (apply_rpc_item_response(req, item, std::move(handler_response)))
+            if (req->in_flight > 0)
             {
-                return;
+                --req->in_flight;
             }
-            ++req->next_item;
+            settle_rpc_item(req, item, std::move(handler_response));
             continue_rpc_request(L, state, req);
         }
 
         void complete_rpc_handler_error(
-            lua_State* L, const std::string& message, const std::shared_ptr<RpcServerState>& state, const std::shared_ptr<RpcRequestState>& req)
+            lua_State* L, const std::string& message, const std::shared_ptr<RpcServerState>& state, const std::shared_ptr<RpcRequestState>& req,
+            std::size_t index)
         {
-            if (!state || !req || req->finished || req->cancelled || req->next_item >= req->items.size())
+            if (!state || !req || req->finished || req->cancelled || index >= req->items.size())
             {
                 return;
             }
-            RpcPendingItem& item = req->items[req->next_item];
-            if (!item.data)
+            RpcPendingItem& item = req->items[index];
+            if (!item.running || item.settled || !item.data)
             {
                 return;
             }
@@ -315,27 +404,30 @@ namespace selenite
             report_callback_error(L, "rpc handler", message_text);
             RpcHandlerResponse handler_response;
             handler_response.status = 200;
-            if (state->expose_errors)
+            if (item.data->has_id)
             {
-                json detail = message_text;
-                handler_response.body = json_dump_safe(make_rpc_error(item.data->id, -32603, "internal error", &detail));
+                handler_response.has_response = true;
+                if (state->expose_errors)
+                {
+                    json detail = message_text;
+                    handler_response.response = make_rpc_error(item.data->id, -32603, "internal error", &detail);
+                }
+                else
+                {
+                    handler_response.response = make_rpc_error(item.data->id, -32603, "internal error", nullptr);
+                }
             }
-            else
+            if (req->in_flight > 0)
             {
-                handler_response.body = json_dump_safe(make_rpc_error(item.data->id, -32603, "internal error", nullptr));
+                --req->in_flight;
             }
-            req->current_task.reset();
-            if (apply_rpc_item_response(req, item, std::move(handler_response)))
-            {
-                return;
-            }
-            ++req->next_item;
+            settle_rpc_item(req, item, std::move(handler_response));
             continue_rpc_request(L, state, req);
         }
 
         bool start_rpc_item_task(
-            lua_State* L, const std::shared_ptr<RpcServerState>& state, const std::shared_ptr<RpcRequestState>& req, const RpcPendingItem& item,
-            int handler_ref, RpcHandlerResponse& immediate)
+            lua_State* L, const std::shared_ptr<RpcServerState>& state, const std::shared_ptr<RpcRequestState>& req, std::size_t index,
+            RpcPendingItem& item, int handler_ref, RpcHandlerResponse& immediate)
         {
             std::shared_ptr<Runtime> rt = req->runtime.lock();
             if (!rt)
@@ -369,87 +461,79 @@ namespace selenite
 
             std::shared_ptr<RpcServerState> state_keep = state;
             std::shared_ptr<RpcRequestState> req_keep = req;
-            auto on_complete = [state_keep, req_keep](lua_State* L, lua_State* co) { complete_rpc_handler_success(L, co, state_keep, req_keep); };
-            auto on_error = [state_keep, req_keep](lua_State* L, const std::string& message, const std::string&) {
-                complete_rpc_handler_error(L, message, state_keep, req_keep);
+            auto on_complete = [state_keep, req_keep, index](lua_State* L, lua_State* co) {
+                complete_rpc_handler_success(L, co, state_keep, req_keep, index);
+            };
+            auto on_error = [state_keep, req_keep, index](lua_State* L, const std::string& message, const std::string&) {
+                complete_rpc_handler_error(L, message, state_keep, req_keep, index);
             };
             auto task = rt->start_task(L, 2, on_complete, on_error);
-            req->current_task = task;
+            item.running = true;
+            item.task = task;
             return true;
         }
 
         void continue_rpc_request(lua_State* L, const std::shared_ptr<RpcServerState>& state, const std::shared_ptr<RpcRequestState>& req)
         {
-            if (!state || !req || req->finished || req->cancelled)
+            if (!state || !req || req->finished || req->cancelled || req->advancing)
             {
                 return;
             }
+            req->advancing = true;
+            const std::size_t limit = req->batch ? state->batch_concurrency : 1;
             while (req->next_item < req->items.size())
             {
                 RpcPendingItem& item = req->items[req->next_item];
-                if (item.precomputed)
+                if (item.precomputed || item.settled)
                 {
-                    if (req->batch)
-                    {
-                        req->responses.push_back(item.response);
-                    }
+                    item.settled = true;
                     ++req->next_item;
                     continue;
                 }
                 if (!item.data)
                 {
+                    item.settled = true;
                     ++req->next_item;
                     continue;
+                }
+                if (req->batch && req->in_flight >= limit)
+                {
+                    break;
                 }
                 if (state->closed.load() || state->closing.load())
                 {
                     RpcHandlerResponse immediate;
                     immediate.status = 503;
                     immediate.body = "server closed";
-                    if (apply_rpc_item_response(req, item, std::move(immediate)))
-                    {
-                        return;
-                    }
+                    settle_rpc_item(req, item, std::move(immediate));
                     ++req->next_item;
                     continue;
                 }
                 int handler_ref = find_rpc_method(*state, item.data->method);
                 if (handler_ref == LUA_NOREF || handler_ref == LUA_REFNIL)
                 {
-                    RpcHandlerResponse immediate = make_rpc_handler_error_response(item.data->id, -32601, "method not found", nullptr);
-                    if (apply_rpc_item_response(req, item, std::move(immediate)))
-                    {
-                        return;
-                    }
+                    RpcHandlerResponse immediate = make_rpc_handler_error_response(item.id, -32601, "method not found", nullptr);
+                    settle_rpc_item(req, item, std::move(immediate));
                     ++req->next_item;
                     continue;
                 }
+                const std::size_t index = req->next_item;
                 RpcHandlerResponse immediate;
-                if (start_rpc_item_task(L, state, req, item, handler_ref, immediate))
+                if (start_rpc_item_task(L, state, req, index, item, handler_ref, immediate))
                 {
-                    return;
+                    ++req->in_flight;
+                    ++req->next_item;
+                    continue;
                 }
-                if (apply_rpc_item_response(req, item, std::move(immediate)))
-                {
-                    return;
-                }
+                settle_rpc_item(req, item, std::move(immediate));
                 ++req->next_item;
             }
-            if (req->finished || req->cancelled)
+            const bool done = !req->finished && !req->cancelled && req->next_item >= req->items.size() && req->in_flight == 0;
+            if (done)
             {
-                return;
+                finish_rpc_request(req);
             }
-            if (!req->batch)
-            {
-                send_rpc_http_response(req, 204, std::string());
-                return;
-            }
-            if (req->responses.empty())
-            {
-                send_rpc_http_response(req, 204, std::string());
-                return;
-            }
-            send_rpc_http_response(req, 200, json_dump_safe(req->responses));
+            req->advancing = false;
         }
 
         std::shared_ptr<std::vector<std::pair<std::string, std::string>>> collect_rpc_headers(const HttpRequest& request)
@@ -489,12 +573,6 @@ namespace selenite
                 send_rpc_http_response(req, 200, json_dump_safe(make_rpc_error(nullptr, -32600, "request too large", nullptr)));
                 return;
             }
-            if (!valid_utf8(request.body))
-            {
-                send_rpc_http_response(req, 200, json_dump_safe(make_rpc_error(nullptr, -32700, "parse error", nullptr)));
-                return;
-            }
-
             json parsed = json::parse(request.body, nullptr, false);
             if (!parsed.is_discarded() && parsed.is_array())
             {

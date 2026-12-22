@@ -153,11 +153,89 @@ namespace selenite
         asio::io_context io;
         std::unique_ptr<asio::executor_work_guard<asio::io_context::executor_type>> work;
         std::thread thread;
+        std::atomic<std::size_t> bindings{ 0 };
 
         explicit RuntimeIoShard(std::size_t shard_index)
             : index(shard_index)
         {
         }
+    };
+
+    class RuntimeIoBinding
+    {
+    public:
+        RuntimeIoBinding() = default;
+
+        explicit RuntimeIoBinding(RuntimeIoShard* shard)
+            : shard_(shard)
+        {
+            if (shard_ != nullptr)
+            {
+                shard_->bindings.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        ~RuntimeIoBinding()
+        {
+            release();
+        }
+
+        RuntimeIoBinding(const RuntimeIoBinding&) = delete;
+        RuntimeIoBinding& operator=(const RuntimeIoBinding&) = delete;
+
+        RuntimeIoBinding(RuntimeIoBinding&& other) noexcept
+            : shard_(other.shard_)
+        {
+            other.shard_ = nullptr;
+        }
+
+        RuntimeIoBinding& operator=(RuntimeIoBinding&& other) noexcept
+        {
+            if (this != &other)
+            {
+                release();
+                shard_ = other.shard_;
+                other.shard_ = nullptr;
+            }
+            return *this;
+        }
+
+        bool valid() const
+        {
+            return shard_ != nullptr;
+        }
+
+        explicit operator bool() const
+        {
+            return shard_ != nullptr;
+        }
+
+        RuntimeIoShard* shard() const
+        {
+            return shard_;
+        }
+
+        asio::io_context& io() const
+        {
+            return shard_->io;
+        }
+
+        asio::io_context* io_ptr() const
+        {
+            return shard_ != nullptr ? &shard_->io : nullptr;
+        }
+
+        void release()
+        {
+            if (shard_ != nullptr)
+            {
+                shard_->bindings.fetch_sub(1, std::memory_order_relaxed);
+                shard_ = nullptr;
+            }
+        }
+
+    private:
+        RuntimeIoShard* shard_ = nullptr;
     };
 
     struct RuntimeIoPool
@@ -175,6 +253,7 @@ namespace selenite
         std::size_t cpu_budget() const;
         RuntimeIoShard& shard(std::size_t index);
         RuntimeIoShard* choose_shard();
+        RuntimeIoBinding choose_binding();
         bool owns_io(const asio::io_context* io) const;
         std::vector<RuntimeIoShard*> shards_snapshot() const;
         bool started() const;

@@ -897,7 +897,7 @@ namespace selenite
         bool close_notified = false;
         bool started = false;
 
-        std::string read_buffer;
+        InboundBuffer inbound;
         std::array<char, 16384> read_storage{};
         bool reading = false;
         std::atomic<bool> writing{ false };
@@ -1052,7 +1052,7 @@ namespace selenite
             invalid
         };
 
-        InflateOutcome decompress_payload(const std::string& input, std::string& output)
+        InflateOutcome decompress_payload(std::string_view input, std::string& output)
         {
 #if SELENITE_WS_HAS_ZLIB
             if (!compression.active)
@@ -1069,67 +1069,71 @@ namespace selenite
                     return InflateOutcome::invalid;
                 }
             }
-            std::string compressed = input;
-            compressed.append("\x00\x00\xff\xff", 4);
             z_stream& stream = inflate_context->stream;
             output.clear();
             std::size_t cap = effective_max_message();
             std::array<unsigned char, 16384> buffer;
-            const unsigned char* data = reinterpret_cast<const unsigned char*>(compressed.data());
-            std::size_t remaining = compressed.size();
-            while (remaining > 0)
+            const unsigned char trailer[4] = { 0x00, 0x00, 0xFF, 0xFF };
+            const unsigned char* segment_data[2] = { reinterpret_cast<const unsigned char*>(input.data()), trailer };
+            const std::size_t segment_size[2] = { input.size(), 4 };
+            for (int segment = 0; segment < 2; ++segment)
             {
-                std::size_t chunk = std::min(remaining, static_cast<std::size_t>(std::numeric_limits<uInt>::max()));
-                stream.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(data));
-                stream.avail_in = static_cast<uInt>(chunk);
-                bool done = false;
-                while (!done)
+                const unsigned char* data = segment_data[segment];
+                std::size_t remaining = segment_size[segment];
+                while (remaining > 0)
                 {
-                    stream.next_out = buffer.data();
-                    stream.avail_out = static_cast<uInt>(buffer.size());
-                    int rc = inflate(&stream, Z_SYNC_FLUSH);
-                    std::size_t produced = buffer.size() - static_cast<std::size_t>(stream.avail_out);
-                    if (produced > 0)
+                    std::size_t chunk = std::min(remaining, static_cast<std::size_t>(std::numeric_limits<uInt>::max()));
+                    stream.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(data));
+                    stream.avail_in = static_cast<uInt>(chunk);
+                    bool done = false;
+                    while (!done)
                     {
-                        if (produced > cap - output.size())
+                        stream.next_out = buffer.data();
+                        stream.avail_out = static_cast<uInt>(buffer.size());
+                        int rc = inflate(&stream, Z_SYNC_FLUSH);
+                        std::size_t produced = buffer.size() - static_cast<std::size_t>(stream.avail_out);
+                        if (produced > 0)
                         {
-                            return InflateOutcome::too_large;
+                            if (produced > cap - output.size())
+                            {
+                                return InflateOutcome::too_large;
+                            }
+                            output.append(reinterpret_cast<const char*>(buffer.data()), produced);
                         }
-                        output.append(reinterpret_cast<const char*>(buffer.data()), produced);
+                        if (rc == Z_NEED_DICT || rc == Z_DATA_ERROR || rc == Z_MEM_ERROR || rc == Z_STREAM_ERROR || rc == Z_STREAM_END)
+                        {
+                            return InflateOutcome::invalid;
+                        }
+                        if (rc == Z_BUF_ERROR)
+                        {
+                            if (produced == 0)
+                            {
+                                if (stream.avail_in == 0)
+                                {
+                                    done = true;
+                                }
+                                else
+                                {
+                                    return InflateOutcome::invalid;
+                                }
+                            }
+                        }
+                        else if (rc != Z_OK)
+                        {
+                            return InflateOutcome::invalid;
+                        }
+                        else if (stream.avail_in == 0 && stream.avail_out != 0)
+                        {
+                            done = true;
+                        }
                     }
-                    if (rc == Z_NEED_DICT || rc == Z_DATA_ERROR || rc == Z_MEM_ERROR || rc == Z_STREAM_ERROR || rc == Z_STREAM_END)
+                    if (stream.avail_in != 0)
                     {
                         return InflateOutcome::invalid;
                     }
-                    if (rc == Z_BUF_ERROR)
-                    {
-                        if (produced == 0)
-                        {
-                            if (stream.avail_in == 0)
-                            {
-                                done = true;
-                            }
-                            else
-                            {
-                                return InflateOutcome::invalid;
-                            }
-                        }
-                    }
-                    else if (rc != Z_OK)
-                    {
-                        return InflateOutcome::invalid;
-                    }
-                    else if (stream.avail_in == 0 && stream.avail_out != 0)
-                    {
-                        done = true;
-                    }
+                    data += chunk;
+                    remaining -= chunk;
                 }
-                if (stream.avail_in != 0)
-                {
-                    return InflateOutcome::invalid;
-                }
-                data += chunk;
-                remaining -= chunk;
             }
             if (reset_incoming_context())
             {
@@ -1246,9 +1250,9 @@ namespace selenite
             }
             if (!initial_data.empty())
             {
-                read_buffer += std::move(initial_data);
+                inbound.append(initial_data.data(), initial_data.size());
             }
-            if (!read_buffer.empty())
+            if (!inbound.empty())
             {
                 parse_frames();
             }
@@ -1333,7 +1337,7 @@ namespace selenite
                     }
                     return;
                 }
-                self->read_buffer.append(self->read_storage.data(), bytes);
+                self->inbound.append(self->read_storage.data(), bytes);
                 self->parse_frames();
                 if (!self->closed.load() && self->open.load() && !self->reading)
                 {
@@ -1345,11 +1349,12 @@ namespace selenite
         void parse_frames()
         {
             assert_on_io();
+            const std::string_view buffer = inbound.view();
             std::size_t offset = 0;
-            while (!closed.load() && read_buffer.size() - offset >= 2)
+            while (!closed.load() && buffer.size() - offset >= 2)
             {
-                const unsigned char* data = reinterpret_cast<const unsigned char*>(read_buffer.data() + offset);
-                std::size_t available = read_buffer.size() - offset;
+                const unsigned char* data = reinterpret_cast<const unsigned char*>(buffer.data() + offset);
+                std::size_t available = buffer.size() - offset;
                 bool fin = (data[0] & 0x80) != 0;
                 bool rsv1 = (data[0] & 0x40) != 0;
                 std::uint8_t opcode = data[0] & 0x0F;
@@ -1445,7 +1450,7 @@ namespace selenite
                 payload.resize(static_cast<std::size_t>(length));
                 if (length > 0)
                 {
-                    const char* source = read_buffer.data() + offset + header_len;
+                    const char* source = buffer.data() + offset + header_len;
                     if (masked)
                     {
                         const unsigned char* key = reinterpret_cast<const unsigned char*>(data + header_len - 4);
@@ -1465,8 +1470,9 @@ namespace selenite
             }
             if (offset > 0)
             {
-                read_buffer.erase(0, offset);
+                inbound.consume(offset);
             }
+            inbound.compact();
         }
 
         void handle_frame(bool fin, std::uint8_t opcode, std::string payload, bool rsv1)
@@ -1497,7 +1503,11 @@ namespace selenite
                     fail_protocol("unexpected continuation", 1002);
                     return;
                 }
-                fragment_buffer += payload;
+                if (fragment_buffer.size() + payload.size() > fragment_buffer.capacity())
+                {
+                    fragment_buffer.reserve(fragment_buffer.size() + payload.size());
+                }
+                fragment_buffer.append(payload);
                 if (fragment_buffer.size() > effective_max_message())
                 {
                     fail_protocol("message too large", 1009);
@@ -1918,6 +1928,7 @@ namespace selenite
 
     struct WsClient::Impl : std::enable_shared_from_this<WsClient::Impl>
     {
+        RuntimeIoBinding binding;
         asio::io_context& io;
         WsClientOptions options;
         ParsedHttpUrl parsed;
@@ -1927,6 +1938,10 @@ namespace selenite
         asio::steady_timer reconnect_timer;
         std::shared_ptr<asio::ip::tcp::socket> tcp_socket;
         std::shared_ptr<SocketStream> stream;
+#if SELENITE_ENABLE_TLS
+        std::shared_ptr<ClientTlsContextCache> tls_cache;
+        std::shared_ptr<ClientTlsSession> tls_session = std::make_shared<ClientTlsSession>();
+#endif
         std::shared_ptr<WsConnection> connection;
         std::string key;
         std::string response_buffer;
@@ -1941,12 +1956,22 @@ namespace selenite
         std::function<void(std::shared_ptr<WsConnection>)> on_ready;
         std::function<void(const std::string&, const std::string&)> on_error;
 
-        Impl(asio::io_context& context, WsClientOptions opts)
-            : io(context)
+        Impl(
+            RuntimeIoBinding io_binding, WsClientOptions opts
+#if SELENITE_ENABLE_TLS
+            ,
+            std::shared_ptr<ClientTlsContextCache> cache = {}
+#endif
+            )
+            : binding(std::move(io_binding))
+            , io(binding.io())
             , options(std::move(opts))
-            , resolver(context)
-            , timer(context)
-            , reconnect_timer(context)
+#if SELENITE_ENABLE_TLS
+            , tls_cache(std::move(cache))
+#endif
+            , resolver(io)
+            , timer(io)
+            , reconnect_timer(io)
         {
         }
 
@@ -2159,7 +2184,8 @@ namespace selenite
             if (tls)
             {
                 std::string error_code;
-                tls_context = make_client_tls_context(options.verify_tls, options.ca_pem, options.cert_pem, options.key_pem, error_code);
+                tls_context = tls_cache ? tls_cache->get(options.verify_tls, options.ca_pem, options.cert_pem, options.key_pem, error_code)
+                                        : make_client_tls_context(options.verify_tls, options.ca_pem, options.cert_pem, options.key_pem, error_code);
                 if (!tls_context)
                 {
                     fail("tls_error", "could not initialize tls context");
@@ -2175,7 +2201,12 @@ namespace selenite
 #if SELENITE_ENABLE_TLS
                 tls_context,
 #endif
-                true, options.verify_tls, server_name);
+                true, options.verify_tls, server_name
+#if SELENITE_ENABLE_TLS
+                ,
+                tls ? tls_session : nullptr
+#endif
+            );
             tcp_socket.reset();
             auto self = shared_from_this();
             stream->async_handshake([self, tls](const asio::error_code& handshake_error) {
@@ -2623,8 +2654,21 @@ namespace selenite
         }
     };
 
-    WsClient::WsClient(asio::io_context& io, WsClientOptions options)
-        : impl_(std::make_shared<Impl>(io, std::move(options)))
+    WsClient::WsClient(
+        RuntimeIoBinding binding, WsClientOptions options
+#if SELENITE_ENABLE_TLS
+        ,
+        std::shared_ptr<ClientTlsContextCache> tls_cache
+#endif
+        )
+        : impl_(
+              std::make_shared<Impl>(
+                  std::move(binding), std::move(options)
+#if SELENITE_ENABLE_TLS
+                                          ,
+                  std::move(tls_cache)
+#endif
+                      ))
     {
     }
 

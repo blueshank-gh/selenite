@@ -602,10 +602,8 @@ namespace selenite
             return;
         }
 #endif
-        bool idle = !writing;
-        writing = true;
-        write_queue.push_back(std::move(message));
-        if (idle)
+        outbound.append_owned(std::move(message));
+        if (!outbound.in_flight())
         {
             do_write();
         }
@@ -613,45 +611,13 @@ namespace selenite
 
     void Handle::do_write()
     {
-        if (write_queue.empty())
+        if (!outbound.begin_write())
         {
-            writing = false;
             return;
         }
         constexpr std::size_t kCoalesceLimit = 64 * 1024;
-        std::size_t take_count = 0;
-        std::size_t take_bytes = 0;
-        while (take_count < write_queue.size())
-        {
-            const std::size_t part_bytes = write_queue[take_count].size();
-            if (take_count > 0 && take_bytes + part_bytes > kCoalesceLimit)
-            {
-                break;
-            }
-            take_bytes += part_bytes;
-            ++take_count;
-        }
-        if (take_count == 1)
-        {
-            active_write = std::move(write_queue.front());
-        }
-        else
-        {
-            active_write.clear();
-            active_write.reserve(take_bytes);
-            for (std::size_t index = 0; index < take_count; ++index)
-            {
-                active_write.append(write_queue[index]);
-            }
-        }
-        if (take_count >= write_queue.size())
-        {
-            write_queue.clear();
-        }
-        else
-        {
-            write_queue.erase(write_queue.begin(), write_queue.begin() + static_cast<std::ptrdiff_t>(take_count));
-        }
+        const std::size_t slice = outbound.next_slice_size(kCoalesceLimit);
+        const std::uint64_t generation = outbound.generation();
         auto self = shared_from_this();
         if (self->write_timeout_ms > 0)
         {
@@ -671,20 +637,16 @@ namespace selenite
                 self->cancel_io();
             });
         }
-        self->async_write(asio::buffer(self->active_write), [self](const asio::error_code& ec, std::size_t) {
+        self->async_write(asio::buffer(self->outbound.active_data(), slice), [self, generation](const asio::error_code& ec, std::size_t n) {
             self->write_timer.cancel();
             if (self->write_timed_out.load())
             {
-                self->write_queue.clear();
-                self->active_write = std::string();
-                self->writing = false;
+                self->outbound.discard_all();
                 return;
             }
             if (ec)
             {
-                self->write_queue.clear();
-                self->active_write = std::string();
-                self->writing = false;
+                self->outbound.discard_all();
                 if (ec != asio::error::operation_aborted)
                 {
                     std::shared_ptr<Runtime> rt = self->runtime.lock();
@@ -695,13 +657,10 @@ namespace selenite
                 }
                 return;
             }
-            if (self->write_queue.empty())
+            if (self->outbound.complete_write(n, generation))
             {
-                self->active_write = std::string();
-                self->writing = false;
-                return;
+                self->do_write();
             }
-            self->do_write();
         });
     }
 
@@ -1095,7 +1054,8 @@ namespace selenite
         if (tls_requested)
         {
             std::string tls_error;
-            tls_context = make_client_tls_context(verify_tls, ca_pem, cert_pem, key_pem, tls_error, alpn_protocols);
+            tls_context = rt->tls_context_cache ? rt->tls_context_cache->get(verify_tls, ca_pem, cert_pem, key_pem, tls_error, alpn_protocols)
+                                                : make_client_tls_context(verify_tls, ca_pem, cert_pem, key_pem, tls_error, alpn_protocols);
             if (!tls_context)
             {
                 lua_pushnil(L);

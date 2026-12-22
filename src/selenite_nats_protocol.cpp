@@ -216,7 +216,7 @@ namespace selenite
         bool valid_header_name(const char* name, std::size_t length);
         bool valid_header_value(const char* value, std::size_t length);
 
-        bool parse_raw_headers(const std::string& raw, std::vector<std::pair<std::string, std::string>>& headers, int& status)
+        bool parse_raw_headers(std::string_view raw, std::vector<std::pair<std::string, std::string>>& headers, int& status)
         {
             headers.clear();
             status = 0;
@@ -224,18 +224,9 @@ namespace selenite
             bool first_line = true;
             while (offset < raw.size())
             {
-                std::size_t crlf = raw.find("\r\n", offset);
-                std::string line;
-                if (crlf == std::string::npos)
-                {
-                    line = raw.substr(offset);
-                    offset = raw.size();
-                }
-                else
-                {
-                    line = raw.substr(offset, crlf - offset);
-                    offset = crlf + 2;
-                }
+                const std::size_t crlf = raw.find("\r\n", offset);
+                const std::string_view line = crlf == std::string_view::npos ? raw.substr(offset) : raw.substr(offset, crlf - offset);
+                offset = crlf == std::string_view::npos ? raw.size() : crlf + 2;
                 if (line.empty())
                 {
                     if (first_line)
@@ -252,27 +243,27 @@ namespace selenite
                         return false;
                     }
                     std::size_t pos = line.find(' ');
-                    while (pos != std::string::npos && pos < line.size())
+                    while (pos != std::string_view::npos && pos < line.size())
                     {
-                        std::size_t start = line.find_first_not_of(' ', pos);
-                        if (start == std::string::npos)
+                        const std::size_t start = line.find_first_not_of(' ', pos);
+                        if (start == std::string_view::npos)
                         {
                             break;
                         }
-                        std::size_t end = line.find(' ', start);
-                        std::string token = line.substr(start, end == std::string::npos ? std::string::npos : end - start);
+                        const std::size_t end = line.find(' ', start);
+                        const std::string_view token = line.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start);
                         if (token.size() == 3 && token[0] >= '1' && token[0] <= '9' && token[1] >= '0' && token[1] <= '9' && token[2] >= '0'
                             && token[2] <= '9')
                         {
-                            status = std::atoi(token.c_str());
+                            status = (token[0] - '0') * 100 + (token[1] - '0') * 10 + (token[2] - '0');
                             break;
                         }
                         pos = end;
                     }
                     continue;
                 }
-                std::size_t colon = line.find(':');
-                if (colon == std::string::npos || colon == 0)
+                const std::size_t colon = line.find(':');
+                if (colon == std::string_view::npos || colon == 0)
                 {
                     return false;
                 }
@@ -290,7 +281,7 @@ namespace selenite
                 {
                     return false;
                 }
-                headers.emplace_back(line.substr(0, key_end), line.substr(value_start));
+                headers.emplace_back(std::string(line.substr(0, key_end)), std::string(line.substr(value_start)));
                 if (headers.size() > k_nats_max_headers)
                 {
                     return false;
