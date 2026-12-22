@@ -463,6 +463,7 @@ namespace selenite
             std::uint64_t active_stage_id = 0;
             std::uint64_t next_stage_id = 1;
             bool active_stage_valid = false;
+            bool active_next_active = false;
             bool active_next_called = false;
             bool active_next_has_error = false;
             int active_next_error_ref = LUA_NOREF;

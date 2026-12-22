@@ -71,10 +71,8 @@ namespace selenite
                 {
                     if (chain->active_stage_valid && chain->active_stage_id == box->stage_id && !chain->cancelled && !chain->refs_released)
                     {
+                        chain->active_next_active = false;
                         unref_ref(L, chain->active_next_error_ref);
-                        chain->active_next_called = false;
-                        chain->active_next_has_error = false;
-                        chain->active_stage_valid = false;
                     }
                 }
                 box->~HttpNextBox();
@@ -99,10 +97,8 @@ namespace selenite
                     if (active_chain->active_stage_valid && active_chain->active_stage_id == stage_id && !active_chain->cancelled
                         && !active_chain->refs_released)
                     {
+                        active_chain->active_next_active = false;
                         unref_ref(L, active_chain->active_next_error_ref);
-                        active_chain->active_next_called = false;
-                        active_chain->active_next_has_error = false;
-                        active_chain->active_stage_valid = false;
                     }
                 }
             };
@@ -137,8 +133,8 @@ namespace selenite
                 return 1;
             }
             std::shared_ptr<HttpChainState> chain = box->chain.lock();
-            if (!chain || !chain->active_stage_valid || chain->active_stage_id != box->stage_id || chain->active_next_called || chain->cancelled
-                || chain->refs_released)
+            if (!chain || !chain->active_stage_valid || chain->active_stage_id != box->stage_id || !chain->active_next_active
+                || chain->active_next_called || chain->cancelled || chain->refs_released)
             {
                 lua_pushboolean(L, 0);
                 return 1;
@@ -207,6 +203,7 @@ namespace selenite
             chain->completion_hooks.clear();
             unref_ref(L, chain->active_next_error_ref);
             chain->active_stage_valid = false;
+            chain->active_next_active = false;
             chain->active_next_called = false;
             chain->active_next_has_error = false;
             chain->active_task.reset();
@@ -233,6 +230,7 @@ namespace selenite
             if (chain->active_stage_valid)
             {
                 chain->active_stage_valid = false;
+                chain->active_next_active = false;
                 unref_ref(L, chain->active_next_error_ref);
                 chain->active_next_called = false;
                 chain->active_next_has_error = false;
@@ -578,6 +576,7 @@ namespace selenite
             const std::uint64_t stage_id = chain->next_stage_id++;
             chain->active_stage_id = stage_id;
             chain->active_stage_valid = true;
+            chain->active_next_active = true;
             chain->active_next_called = false;
             chain->active_next_has_error = false;
             unref_ref(L, chain->active_next_error_ref);
@@ -587,6 +586,7 @@ namespace selenite
             {
                 lua_settop(L, top);
                 chain->active_stage_valid = false;
+                chain->active_next_active = false;
                 chain->response->finished = true;
                 if (chain->exchange)
                 {
@@ -622,6 +622,7 @@ namespace selenite
                     return;
                 }
                 chain->active_stage_valid = false;
+                chain->active_next_active = false;
                 chain->active_task.reset();
                 if (chain->cancelled || chain->refs_released)
                 {
@@ -766,6 +767,7 @@ namespace selenite
                     return;
                 }
                 chain->active_stage_valid = false;
+                chain->active_next_active = false;
                 unref_ref(L, chain->active_next_error_ref);
                 chain->active_next_called = false;
                 chain->active_next_has_error = false;
