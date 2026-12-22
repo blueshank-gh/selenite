@@ -36,7 +36,27 @@ namespace selenite
 
         if (luaL_newmetatable(L, "selenite.http.response") != 0)
         {
-            lua_pushcclosure(L, &http_response_index, 0);
+            lua_createtable(L, 0, 10);
+            lua_pushcclosure(L, &http_response_status, 0);
+            lua_setfield(L, -2, "status");
+            lua_pushcclosure(L, &http_response_header, 0);
+            lua_setfield(L, -2, "header");
+            lua_pushcclosure(L, &http_response_headers, 0);
+            lua_setfield(L, -2, "headers");
+            lua_pushcclosure(L, &http_response_send, 0);
+            lua_setfield(L, -2, "send");
+            lua_pushcclosure(L, &http_response_json, 0);
+            lua_setfield(L, -2, "json");
+            lua_pushcclosure(L, &http_response_redirect, 0);
+            lua_setfield(L, -2, "redirect");
+            lua_pushcclosure(L, &http_response_cookie, 0);
+            lua_setfield(L, -2, "cookie");
+            lua_pushcclosure(L, &http_response_write, 0);
+            lua_setfield(L, -2, "write");
+            lua_pushcclosure(L, &http_response_finish, 0);
+            lua_setfield(L, -2, "finish");
+            lua_pushcclosure(L, &http_response_drain, 0);
+            lua_setfield(L, -2, "drain");
             lua_setfield(L, -2, "__index");
             lua_pushcclosure(L, &http_response_gc, 0);
             lua_setfield(L, -2, "__gc");
@@ -68,6 +88,27 @@ namespace selenite
         lua_setfield(L, LUA_REGISTRYINDEX, "selenite.http.request_json_fns");
         lua_newtable(L);
         lua_setfield(L, LUA_REGISTRYINDEX, "selenite.http.request_form_fns");
+
+        if (luaL_newmetatable(L, "selenite.http.request_table") != 0)
+        {
+            lua_pushcclosure(L, &http_request_table_index, 0);
+            lua_setfield(L, -2, "__index");
+        }
+        lua_pop(L, 1);
+
+        if (luaL_newmetatable(L, "selenite.http.request_lazy_box") != 0)
+        {
+            lua_pushcclosure(L, &http_request_lazy_box_gc, 0);
+            lua_setfield(L, -2, "__gc");
+        }
+        lua_pop(L, 1);
+
+        lua_newtable(L);
+        lua_newtable(L);
+        lua_pushstring(L, "k");
+        lua_setfield(L, -2, "__mode");
+        lua_setmetatable(L, -2);
+        lua_setfield(L, LUA_REGISTRYINDEX, "selenite.http.request_lazy");
 
         if (luaL_newmetatable(L, "selenite.http.group") != 0)
         {

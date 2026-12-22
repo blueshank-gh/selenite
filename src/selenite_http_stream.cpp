@@ -441,6 +441,14 @@ namespace selenite
             timeout_callback = std::move(callback);
         }
 
+        void HttpStream::set_close_and_timeout_callback(std::function<void()> callback)
+        {
+            std::lock_guard<std::mutex> lock(callback_mutex);
+            combined_callback = std::move(callback);
+            close_callback = nullptr;
+            timeout_callback = nullptr;
+        }
+
         void HttpStream::abort()
         {
             if (closed.load() || finished.load())
@@ -508,6 +516,10 @@ namespace selenite
             {
                 std::lock_guard<std::mutex> lock(callback_mutex);
                 cb = std::move(close_callback);
+                if (!cb)
+                {
+                    cb = std::move(combined_callback);
+                }
             }
             if (cb)
             {
@@ -526,6 +538,10 @@ namespace selenite
             {
                 std::lock_guard<std::mutex> lock(callback_mutex);
                 cb = std::move(timeout_callback);
+                if (!cb)
+                {
+                    cb = std::move(combined_callback);
+                }
             }
             if (cb)
             {

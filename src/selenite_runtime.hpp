@@ -321,6 +321,14 @@ namespace selenite
         std::function<void(lua_State*, const std::string&, const std::string&)> on_error;
     };
 
+    struct ImmediateTaskStart
+    {
+        lua_State* co = nullptr;
+        int coroutine_ref = LUA_NOREF;
+        int restored_top = 0;
+        int status = 0;
+    };
+
     struct Runtime : std::enable_shared_from_this<Runtime>
     {
         using work_guard_type = asio::executor_work_guard<asio::io_context::executor_type>;
@@ -394,6 +402,7 @@ namespace selenite
 
         std::unordered_map<std::uint64_t, std::shared_ptr<TaskState>> tasks;
         std::deque<std::shared_ptr<TaskState>> ready_tasks;
+        std::vector<int> immediate_coroutine_pool;
         std::uint64_t next_task_id = 1;
 
         std::mutex gc_cleanup_mutex;
@@ -406,6 +415,15 @@ namespace selenite
         std::shared_ptr<TaskState> start_task_immediate(
             lua_State* L, int nargs, std::function<void(lua_State*, lua_State*)> on_complete,
             std::function<void(lua_State*, const std::string&, const std::string&)> on_error);
+        ImmediateTaskStart begin_immediate_task(lua_State* L, int nargs);
+        void extract_immediate_task_error(lua_State* co, std::string& message, std::string& traceback) const;
+        void finish_immediate_task(lua_State* L, ImmediateTaskStart& start);
+        void discard_immediate_task(lua_State* L, ImmediateTaskStart& start);
+        std::shared_ptr<TaskState> adopt_immediate_task(
+            lua_State* L, ImmediateTaskStart& start, std::function<void(lua_State*, lua_State*)> on_complete,
+            std::function<void(lua_State*, const std::string&, const std::string&)> on_error);
+        template<typename OnComplete, typename OnError>
+        std::shared_ptr<TaskState> start_task_immediate_noalloc(lua_State* L, int nargs, OnComplete&& on_complete, OnError&& on_error);
         void mark_task_ready(const std::shared_ptr<TaskState>& task);
         void handle_task_resume(lua_State* L, const std::shared_ptr<TaskState>& task, int status);
         void resume_ready_tasks(lua_State* L, std::size_t max_resumes);
@@ -505,6 +523,57 @@ namespace selenite
     void report_callback_error(lua_State* L, const char* source, const char* message);
     void report_callback_error(lua_State* L, const char* source, const std::string& message);
     void report_callback_error(lua_State* L, const char* source);
+
+    template<typename OnComplete, typename OnError>
+    std::shared_ptr<TaskState> Runtime::start_task_immediate_noalloc(lua_State* L, int nargs, OnComplete&& on_complete, OnError&& on_error)
+    {
+        ImmediateTaskStart start = begin_immediate_task(L, nargs);
+        if (start.status == 0)
+        {
+            if (!closed.load())
+            {
+                int top = lua_gettop(L);
+                try
+                {
+                    on_complete(L, start.co);
+                }
+                catch (...)
+                {
+                    lua_settop(L, top);
+                    report_callback_error(L, "task", "task completion error");
+                }
+                lua_settop(L, top);
+            }
+            lua_settop(L, start.restored_top);
+            finish_immediate_task(L, start);
+            return nullptr;
+        }
+        if (start.status != LUA_YIELD)
+        {
+            std::string message;
+            std::string traceback;
+            extract_immediate_task_error(start.co, message, traceback);
+            if (!closed.load())
+            {
+                int top = lua_gettop(L);
+                try
+                {
+                    on_error(L, message, traceback);
+                }
+                catch (...)
+                {
+                }
+                lua_settop(L, top);
+            }
+            lua_settop(L, start.restored_top);
+            discard_immediate_task(L, start);
+            return nullptr;
+        }
+        lua_settop(L, start.restored_top);
+        std::function<void(lua_State*, lua_State*)> complete_cb(std::forward<OnComplete>(on_complete));
+        std::function<void(lua_State*, const std::string&, const std::string&)> error_cb(std::forward<OnError>(on_error));
+        return adopt_immediate_task(L, start, std::move(complete_cb), std::move(error_cb));
+    }
 
     template<typename PushArgs> inline void invoke_self(lua_State* L, const std::shared_ptr<Handle>& h, int ref, PushArgs&& push_args)
     {

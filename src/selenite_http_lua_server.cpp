@@ -362,6 +362,8 @@ namespace selenite
             HttpRequestEvent event;
             event.target = make_event_target(*state);
             event.exchange = exchange;
+            event.data = std::make_shared<HttpRequestData>();
+            fill_http_request_data(exchange->request(), *event.data);
             if (!rt->post_event(make_stabilized_event(std::move(event))))
             {
                 exchange->send(503, {}, "runtime queue full");
@@ -547,7 +549,7 @@ namespace selenite
             }
 
             int top = lua_gettop(L);
-            push_http_request_table(L, *data, static_cast<long>(state->tunables.max_body_bytes));
+            push_http_request_table_lazy(L, data, static_cast<long>(state->tunables.max_body_bytes));
             chain->req_ref = luaL_ref(L, LUA_REGISTRYINDEX);
             push_http_response_userdata(L, response);
             chain->res_ref = luaL_ref(L, LUA_REGISTRYINDEX);
@@ -565,15 +567,14 @@ namespace selenite
                 }
             }
 
-            std::weak_ptr<Runtime> weak_rt = rt;
             std::weak_ptr<HttpChainState> weak_chain = chain;
-            auto cancel_chain_callback = [weak_rt, weak_chain]() {
+            auto cancel_chain_callback = [weak_chain]() {
                 auto active_chain = weak_chain.lock();
                 if (!active_chain || active_chain->closed.load())
                 {
                     return;
                 }
-                auto locked_rt = weak_rt.lock();
+                auto locked_rt = active_chain->rt;
                 if (locked_rt && !locked_rt->closed.load())
                 {
                     locked_rt->post_completion([weak_chain](lua_State* L) {
@@ -587,8 +588,7 @@ namespace selenite
                     });
                 }
             };
-            exchange->set_close_callback(cancel_chain_callback);
-            exchange->set_timeout_callback(cancel_chain_callback);
+            exchange->set_close_and_timeout_callback(cancel_chain_callback);
             if (exchange->is_closed())
             {
                 cancel_http_chain(L, chain);

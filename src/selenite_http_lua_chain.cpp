@@ -57,8 +57,9 @@ namespace selenite
 
         struct HttpNextBox
         {
-            std::shared_ptr<HttpStageControl> stage;
+            std::weak_ptr<HttpChainState> chain;
             std::weak_ptr<Runtime> runtime;
+            std::uint64_t stage_id = 0;
         };
 
         int http_next_gc(lua_State* L)
@@ -66,10 +67,15 @@ namespace selenite
             HttpNextBox* box = static_cast<HttpNextBox*>(lua_touserdata(L, 1));
             if (box != nullptr)
             {
-                if (box->stage)
+                if (std::shared_ptr<HttpChainState> chain = box->chain.lock())
                 {
-                    unref_ref(L, box->stage->next_error_ref);
-                    box->stage->active = false;
+                    if (chain->active_stage_valid && chain->active_stage_id == box->stage_id && !chain->cancelled && !chain->refs_released)
+                    {
+                        unref_ref(L, chain->active_next_error_ref);
+                        chain->active_next_called = false;
+                        chain->active_next_has_error = false;
+                        chain->active_stage_valid = false;
+                    }
                 }
                 box->~HttpNextBox();
             }
@@ -79,17 +85,26 @@ namespace selenite
         void http_next_luau_dtor(lua_State*, void* memory)
         {
             HttpNextBox* box = static_cast<HttpNextBox*>(memory);
-            std::shared_ptr<HttpStageControl> stage = std::move(box->stage);
+            std::weak_ptr<HttpChainState> chain = box->chain;
             std::weak_ptr<Runtime> runtime = box->runtime;
+            std::uint64_t stage_id = box->stage_id;
             box->~HttpNextBox();
-            if (!stage)
-            {
-                return;
-            }
-            stage->active = false;
-            auto cleanup = [stage](lua_State* L) {
-                stage->active = false;
-                unref_ref(L, stage->next_error_ref);
+            auto cleanup = [chain, stage_id](lua_State* L) {
+                if (L == nullptr)
+                {
+                    return;
+                }
+                if (std::shared_ptr<HttpChainState> active_chain = chain.lock())
+                {
+                    if (active_chain->active_stage_valid && active_chain->active_stage_id == stage_id && !active_chain->cancelled
+                        && !active_chain->refs_released)
+                    {
+                        unref_ref(L, active_chain->active_next_error_ref);
+                        active_chain->active_next_called = false;
+                        active_chain->active_next_has_error = false;
+                        active_chain->active_stage_valid = false;
+                    }
+                }
             };
             if (auto rt = runtime.lock())
             {
@@ -101,12 +116,13 @@ namespace selenite
             }
         }
 
-        int http_stage_next(lua_State* L);
-
-        void push_http_next(lua_State* L, const std::shared_ptr<HttpStageControl>& stage)
+        void push_http_next(lua_State* L, const std::shared_ptr<HttpChainState>& chain, std::uint64_t stage_id)
         {
             void* memory = new_userdata_box<HttpNextBox>(L, &http_next_luau_dtor);
-            new (memory) HttpNextBox{ stage, get_runtime(L) };
+            HttpNextBox* box = new (memory) HttpNextBox{};
+            box->chain = chain;
+            box->runtime = get_runtime(L);
+            box->stage_id = stage_id;
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.next");
             lua_setmetatable(L, -2);
             lua_pushcclosure(L, &http_stage_next, 1);
@@ -115,17 +131,24 @@ namespace selenite
         int http_stage_next(lua_State* L)
         {
             HttpNextBox* box = static_cast<HttpNextBox*>(lua_touserdata(L, lua_upvalueindex(1)));
-            if (box == nullptr || !box->stage || !box->stage->active || box->stage->next_called)
+            if (box == nullptr)
             {
                 lua_pushboolean(L, 0);
                 return 1;
             }
-            box->stage->next_called = true;
+            std::shared_ptr<HttpChainState> chain = box->chain.lock();
+            if (!chain || !chain->active_stage_valid || chain->active_stage_id != box->stage_id || chain->active_next_called || chain->cancelled
+                || chain->refs_released)
+            {
+                lua_pushboolean(L, 0);
+                return 1;
+            }
+            chain->active_next_called = true;
             if (lua_gettop(L) >= 1 && !lua_isnil(L, 1))
             {
-                box->stage->next_has_error = true;
+                chain->active_next_has_error = true;
                 lua_pushvalue(L, 1);
-                box->stage->next_error_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+                chain->active_next_error_ref = luaL_ref(L, LUA_REGISTRYINDEX);
             }
             lua_pushboolean(L, 1);
             return 1;
@@ -182,7 +205,10 @@ namespace selenite
                 unref_ref(L, ref);
             }
             chain->completion_hooks.clear();
-            chain->active_stage.reset();
+            unref_ref(L, chain->active_next_error_ref);
+            chain->active_stage_valid = false;
+            chain->active_next_called = false;
+            chain->active_next_has_error = false;
             chain->active_task.reset();
             chain->exchange.reset();
             chain->data.reset();
@@ -204,10 +230,12 @@ namespace selenite
                 task_cancel(L, task);
             }
             chain->active_task.reset();
-            if (chain->active_stage)
+            if (chain->active_stage_valid)
             {
-                chain->active_stage->active = false;
-                unref_ref(L, chain->active_stage->next_error_ref);
+                chain->active_stage_valid = false;
+                unref_ref(L, chain->active_next_error_ref);
+                chain->active_next_called = false;
+                chain->active_next_has_error = false;
             }
             release_http_chain_refs(L, chain);
         }
@@ -547,17 +575,18 @@ namespace selenite
             {
                 return;
             }
-            auto control = std::make_shared<HttpStageControl>();
-            control->chain = chain;
-            control->kind = kind;
-            chain->active_stage = control;
+            const std::uint64_t stage_id = chain->next_stage_id++;
+            chain->active_stage_id = stage_id;
+            chain->active_stage_valid = true;
+            chain->active_next_called = false;
+            chain->active_next_has_error = false;
+            unref_ref(L, chain->active_next_error_ref);
             int top = lua_gettop(L);
             lua_rawgeti(L, LUA_REGISTRYINDEX, stage_ref);
             if (!lua_isfunction(L, -1))
             {
                 lua_settop(L, top);
-                control->active = false;
-                chain->active_stage.reset();
+                chain->active_stage_valid = false;
                 chain->response->finished = true;
                 if (chain->exchange)
                 {
@@ -578,36 +607,35 @@ namespace selenite
                 }
                 lua_rawgeti(L, LUA_REGISTRYINDEX, chain->req_ref);
                 lua_rawgeti(L, LUA_REGISTRYINDEX, chain->res_ref);
-                push_http_next(L, control);
+                push_http_next(L, chain, stage_id);
             }
             else
             {
                 lua_rawgeti(L, LUA_REGISTRYINDEX, chain->req_ref);
                 lua_rawgeti(L, LUA_REGISTRYINDEX, chain->res_ref);
-                push_http_next(L, control);
+                push_http_next(L, chain, stage_id);
             }
             int nargs = error_stage ? 4 : 3;
-            auto on_complete = [chain, kind, error_stage, route_phase, index](lua_State* L, lua_State*) {
-                std::shared_ptr<HttpStageControl> control = chain->active_stage;
-                if (!control)
+            auto on_complete = [chain, kind, error_stage, route_phase, index, stage_id](lua_State* L, lua_State*) {
+                if (!chain->active_stage_valid || chain->active_stage_id != stage_id)
                 {
                     return;
                 }
-                control->active = false;
+                chain->active_stage_valid = false;
                 chain->active_task.reset();
-                if (chain->active_stage == control)
-                {
-                    chain->active_stage.reset();
-                }
                 if (chain->cancelled || chain->refs_released)
                 {
-                    unref_ref(L, control->next_error_ref);
+                    unref_ref(L, chain->active_next_error_ref);
+                    chain->active_next_called = false;
+                    chain->active_next_has_error = false;
                     return;
                 }
-                bool next_called = control->next_called;
-                bool next_has_error = control->next_has_error;
-                int next_error_ref = control->next_error_ref;
-                control->next_error_ref = LUA_NOREF;
+                bool next_called = chain->active_next_called;
+                bool next_has_error = chain->active_next_has_error;
+                int next_error_ref = chain->active_next_error_ref;
+                chain->active_next_called = false;
+                chain->active_next_has_error = false;
+                chain->active_next_error_ref = LUA_NOREF;
                 HttpResponse& response = *chain->response;
                 if (error_stage)
                 {
@@ -732,19 +760,16 @@ namespace selenite
                 }
                 http_chain_no_response(L, chain, kind);
             };
-            auto on_error = [chain, kind, error_stage, index](lua_State* L, const std::string& message, const std::string& traceback) {
-                std::shared_ptr<HttpStageControl> control = chain->active_stage;
-                if (!control)
+            auto on_error = [chain, kind, error_stage, index, stage_id](lua_State* L, const std::string& message, const std::string& traceback) {
+                if (!chain->active_stage_valid || chain->active_stage_id != stage_id)
                 {
                     return;
                 }
-                control->active = false;
-                unref_ref(L, control->next_error_ref);
+                chain->active_stage_valid = false;
+                unref_ref(L, chain->active_next_error_ref);
+                chain->active_next_called = false;
+                chain->active_next_has_error = false;
                 chain->active_task.reset();
-                if (chain->active_stage == control)
-                {
-                    chain->active_stage.reset();
-                }
                 if (chain->cancelled || chain->refs_released)
                 {
                     return;
@@ -761,7 +786,7 @@ namespace selenite
                     http_chain_enter_error(L, chain, 0);
                 }
             };
-            auto task = chain->rt->start_task_immediate(L, nargs, on_complete, on_error);
+            auto task = chain->rt->start_task_immediate_noalloc(L, nargs, std::move(on_complete), std::move(on_error));
             if (task)
             {
                 chain->active_task = task;

@@ -484,6 +484,240 @@ namespace selenite
             push_cached_helper("selenite.http.request_form_fns", "form", &http_request_form);
         }
 
+        struct HttpRequestLazyBox
+        {
+            std::shared_ptr<HttpRequestData> data;
+            long max_body_bytes = k_default_body_bytes;
+        };
+
+        int http_request_lazy_box_gc(lua_State* L)
+        {
+            HttpRequestLazyBox* box = static_cast<HttpRequestLazyBox*>(lua_touserdata(L, 1));
+            if (box != nullptr)
+            {
+                box->~HttpRequestLazyBox();
+            }
+            return 0;
+        }
+
+        void push_http_request_table_lazy(lua_State* L, const std::shared_ptr<HttpRequestData>& data, long max_body_bytes)
+        {
+            const int base = lua_gettop(L);
+            const int req_index = base + 1;
+            const HttpRequestData& request = *data;
+            lua_createtable(L, 0, 8);
+            push_string(L, request.method);
+            lua_setfield(L, -2, "method");
+            push_string(L, request.path);
+            lua_setfield(L, -2, "path");
+            push_string(L, request.body);
+            lua_setfield(L, -2, "body");
+            if (!request.content_encoding.empty())
+            {
+                push_string(L, request.content_encoding);
+                lua_setfield(L, -2, "content_encoding");
+            }
+            push_string(L, request.version);
+            lua_setfield(L, -2, "http_version");
+            if (!request.protocol.empty())
+            {
+                push_string(L, request.protocol);
+                lua_setfield(L, -2, "protocol");
+            }
+            lua_pushboolean(L, request.secure ? 1 : 0);
+            lua_setfield(L, -2, "secure");
+
+            lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.request_lazy");
+            lua_pushvalue(L, req_index);
+            void* memory = new_userdata_box<HttpRequestLazyBox>(L, &simple_box_luau_dtor<HttpRequestLazyBox>);
+            HttpRequestLazyBox* box = new (memory) HttpRequestLazyBox{};
+            box->data = data;
+            box->max_body_bytes = max_body_bytes;
+            lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.request_lazy_box");
+            lua_setmetatable(L, -2);
+            lua_rawset(L, req_index + 1);
+            lua_pop(L, 1);
+            lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.request_table");
+            lua_setmetatable(L, req_index);
+        }
+
+        int http_request_table_index(lua_State* L)
+        {
+            if (lua_type(L, 2) != LUA_TSTRING)
+            {
+                lua_pushnil(L);
+                return 1;
+            }
+            const int top = lua_gettop(L);
+            std::size_t key_length = 0;
+            const char* key = lua_tolstring(L, 2, &key_length);
+            if (key == nullptr)
+            {
+                lua_pushnil(L);
+                return 1;
+            }
+            enum class LazyField
+            {
+                None,
+                Query,
+                Params,
+                Cookies,
+                Peer,
+                State,
+                Json,
+                Form,
+                Headers
+            };
+            LazyField field = LazyField::None;
+            if (key_length == 7 && std::memcmp(key, "headers", 7) == 0)
+            {
+                field = LazyField::Headers;
+            }
+            else if (key_length == 5 && std::memcmp(key, "query", 5) == 0)
+            {
+                field = LazyField::Query;
+            }
+            else if (key_length == 6 && std::memcmp(key, "params", 6) == 0)
+            {
+                field = LazyField::Params;
+            }
+            else if (key_length == 7 && std::memcmp(key, "cookies", 7) == 0)
+            {
+                field = LazyField::Cookies;
+            }
+            else if (key_length == 4 && std::memcmp(key, "peer", 4) == 0)
+            {
+                field = LazyField::Peer;
+            }
+            else if (key_length == 5 && std::memcmp(key, "state", 5) == 0)
+            {
+                field = LazyField::State;
+            }
+            else if (key_length == 4 && std::memcmp(key, "json", 4) == 0)
+            {
+                field = LazyField::Json;
+            }
+            else if (key_length == 4 && std::memcmp(key, "form", 4) == 0)
+            {
+                field = LazyField::Form;
+            }
+            if (field == LazyField::None)
+            {
+                lua_pushnil(L);
+                return 1;
+            }
+
+            HttpRequestLazyBox* box = nullptr;
+            lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.request_lazy");
+            if (lua_istable(L, -1))
+            {
+                lua_pushvalue(L, 1);
+                lua_rawget(L, -2);
+                if (void* raw = lua_touserdata(L, -1))
+                {
+                    if (lua_getmetatable(L, -1) != 0)
+                    {
+                        lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.request_lazy_box");
+                        if (lua_rawequal(L, -1, -2) != 0)
+                        {
+                            box = static_cast<HttpRequestLazyBox*>(raw);
+                        }
+                        lua_pop(L, 2);
+                    }
+                }
+            }
+            lua_settop(L, top);
+            if (box == nullptr || !box->data)
+            {
+                lua_pushnil(L);
+                return 1;
+            }
+            const HttpRequestData& data = *box->data;
+
+            if (field == LazyField::Headers)
+            {
+                push_headers(L, data.headers);
+                lua_pushvalue(L, -1);
+                lua_setfield(L, 1, "headers");
+                return 1;
+            }
+            if (field == LazyField::Query)
+            {
+                lua_createtable(L, 0, static_cast<int>(data.query.size()));
+                for (const auto& entry : data.query)
+                {
+                    push_string(L, entry.second);
+                    lua_setfield(L, -2, entry.first.c_str());
+                }
+                lua_pushvalue(L, -1);
+                lua_setfield(L, 1, "query");
+                return 1;
+            }
+            if (field == LazyField::Params)
+            {
+                lua_createtable(L, 0, static_cast<int>(data.path_params.size()));
+                for (const auto& entry : data.path_params)
+                {
+                    push_string(L, entry.second);
+                    lua_setfield(L, -2, entry.first.c_str());
+                }
+                lua_pushvalue(L, -1);
+                lua_setfield(L, 1, "params");
+                return 1;
+            }
+            if (field == LazyField::Cookies)
+            {
+                lua_createtable(L, 0, static_cast<int>(data.cookies.size()));
+                for (const auto& entry : data.cookies)
+                {
+                    push_string(L, entry.second);
+                    lua_setfield(L, -2, entry.first.c_str());
+                }
+                lua_pushvalue(L, -1);
+                lua_setfield(L, 1, "cookies");
+                return 1;
+            }
+            if (field == LazyField::Peer)
+            {
+                lua_createtable(L, 0, 2);
+                push_string(L, data.remote_addr);
+                lua_setfield(L, -2, "host");
+                lua_pushinteger(L, static_cast<lua_Integer>(data.remote_port));
+                lua_setfield(L, -2, "port");
+                lua_pushvalue(L, -1);
+                lua_setfield(L, 1, "peer");
+                return 1;
+            }
+            if (field == LazyField::State)
+            {
+                lua_createtable(L, 0, 0);
+                lua_pushvalue(L, -1);
+                lua_setfield(L, 1, "state");
+                return 1;
+            }
+
+            const bool is_json = field == LazyField::Json;
+            const char* cache_key = is_json ? "selenite.http.request_json_fns" : "selenite.http.request_form_fns";
+            const char* field_name = is_json ? "json" : "form";
+            lua_CFunction fn = is_json ? &http_request_json : &http_request_form;
+            lua_getfield(L, LUA_REGISTRYINDEX, cache_key);
+            push_lua_unsigned(L, static_cast<unsigned long long>(box->max_body_bytes));
+            lua_pushvalue(L, -1);
+            lua_rawget(L, -3);
+            if (!lua_isfunction(L, -1))
+            {
+                lua_pop(L, 1);
+                lua_pushvalue(L, -1);
+                lua_pushcclosure(L, fn, 1);
+                lua_rawset(L, -3);
+                push_lua_unsigned(L, static_cast<unsigned long long>(box->max_body_bytes));
+                lua_rawget(L, -2);
+            }
+            lua_pushvalue(L, -1);
+            lua_setfield(L, 1, field_name);
+            return 1;
+        }
+
         void fill_http_request_data(const HttpRequest& request, HttpRequestData& data)
         {
             data.method = request.method;

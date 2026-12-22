@@ -632,42 +632,6 @@ namespace selenite
             }
         }
 
-        void Http1Stream::apply_prepared_send(HttpConnection& conn, std::string wire, bool suppress, bool close_after)
-        {
-            if (conn.is_closed() || !conn.is_stream_active(this) || response_started)
-            {
-                closed.store(true);
-                return;
-            }
-            response_started = true;
-            response_finished = true;
-            cancel_handler_timer();
-            suppress_body = suppress;
-            close_after_response = close_after;
-            if (!conn.writing && conn.write_chunks.empty() && conn.write_offset == 0)
-            {
-                conn.active_write = std::move(wire);
-                conn.pending_write_bytes += conn.active_write.size();
-                conn.start_write();
-            }
-            else
-            {
-                conn.append_output(std::move(wire));
-            }
-            conn.pending_write_done();
-        }
-
-        ConnectionAction Http1Stream::make_send_action(std::shared_ptr<HttpStream> self, int status, HttpHeaderList&& headers, std::string&& body)
-        {
-            std::string wire;
-            bool suppress = false;
-            bool close_after = false;
-            prepare_send_payload(status, headers, body, wire, suppress, close_after);
-            return [self = std::move(self), wire = std::move(wire), suppress, close_after](HttpConnection& conn) mutable {
-                static_cast<Http1Stream&>(*self).apply_prepared_send(conn, std::move(wire), suppress, close_after);
-            };
-        }
-
         void Http1Stream::handle_send_action(HttpConnection& conn, int status, const HttpHeaderList& headers, const std::string& body)
         {
             if (conn.is_closed() || !conn.is_stream_active(this) || response_started)

@@ -99,6 +99,47 @@ namespace selenite
 #endif
         }
 
+        lua_State* acquire_immediate_coroutine(Runtime& rt, lua_State* L, int& coroutine_ref)
+        {
+            while (!rt.immediate_coroutine_pool.empty())
+            {
+                int ref = rt.immediate_coroutine_pool.back();
+                rt.immediate_coroutine_pool.pop_back();
+                lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+                lua_State* co = lua_tothread(L, -1);
+                lua_pop(L, 1);
+                if (co != nullptr)
+                {
+                    coroutine_ref = ref;
+                    return co;
+                }
+                luaL_unref(L, LUA_REGISTRYINDEX, ref);
+            }
+            lua_State* co = lua_newthread(L);
+            coroutine_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            return co;
+        }
+
+        void recycle_immediate_coroutine(Runtime& rt, lua_State* L, lua_State* co, int& coroutine_ref)
+        {
+            if (co == nullptr || coroutine_ref == LUA_NOREF || coroutine_ref == LUA_REFNIL)
+            {
+                unref_ref(L, coroutine_ref);
+                return;
+            }
+            lua_settop(co, 0);
+#if defined(DYN_SOL_USE_LUAU)
+            lua_resetthread(co);
+#endif
+            if (rt.immediate_coroutine_pool.size() < 16)
+            {
+                rt.immediate_coroutine_pool.push_back(coroutine_ref);
+                coroutine_ref = LUA_NOREF;
+                return;
+            }
+            unref_ref(L, coroutine_ref);
+        }
+
         void extract_coroutine_error(lua_State* co, std::string& message, std::string& traceback)
         {
             message = "coroutine error";
@@ -1563,31 +1604,71 @@ namespace selenite
         return task;
     }
 
-    std::shared_ptr<TaskState> Runtime::start_task_immediate(
-        lua_State* L, int nargs, std::function<void(lua_State*, lua_State*)> on_complete,
-        std::function<void(lua_State*, const std::string&, const std::string&)> on_error)
+    ImmediateTaskStart Runtime::begin_immediate_task(lua_State* L, int nargs)
     {
+        ImmediateTaskStart start;
         const int base_top = lua_gettop(L);
-        const int restored_top = nargs >= 0 ? base_top - nargs - 1 : base_top;
-        lua_State* co = lua_newthread(L);
+        start.restored_top = nargs >= 0 ? base_top - nargs - 1 : base_top;
+        start.co = acquire_immediate_coroutine(*this, L, start.coroutine_ref);
         if (nargs >= 0)
         {
             const int first = base_top - nargs;
             for (int i = 0; i <= nargs; ++i)
             {
                 lua_pushvalue(L, first + i);
-                lua_xmove(L, co, 1);
+                lua_xmove(L, start.co, 1);
             }
         }
-        int status = resume_coroutine(co, nargs);
-        if (status == 0)
+        start.status = resume_coroutine(start.co, nargs);
+        return start;
+    }
+
+    void Runtime::extract_immediate_task_error(lua_State* co, std::string& message, std::string& traceback) const
+    {
+        extract_coroutine_error(co, message, traceback);
+    }
+
+    void Runtime::finish_immediate_task(lua_State* L, ImmediateTaskStart& start)
+    {
+        recycle_immediate_coroutine(*this, L, start.co, start.coroutine_ref);
+    }
+
+    void Runtime::discard_immediate_task(lua_State* L, ImmediateTaskStart& start)
+    {
+        unref_ref(L, start.coroutine_ref);
+    }
+
+    std::shared_ptr<TaskState> Runtime::adopt_immediate_task(
+        lua_State* L, ImmediateTaskStart& start, std::function<void(lua_State*, lua_State*)> on_complete,
+        std::function<void(lua_State*, const std::string&, const std::string&)> on_error)
+    {
+        auto task = std::make_shared<TaskState>();
+        task->id = next_task_id++;
+        task->runtime = shared_from_this();
+        task->co = start.co;
+        task->coroutine_ref = start.coroutine_ref;
+        task->resume_nargs = 0;
+        task->first_resume = false;
+        task->on_complete = std::move(on_complete);
+        task->on_error = std::move(on_error);
+        tasks[task->id] = task;
+        handle_task_resume(L, task, start.status);
+        return task;
+    }
+
+    std::shared_ptr<TaskState> Runtime::start_task_immediate(
+        lua_State* L, int nargs, std::function<void(lua_State*, lua_State*)> on_complete,
+        std::function<void(lua_State*, const std::string&, const std::string&)> on_error)
+    {
+        ImmediateTaskStart start = begin_immediate_task(L, nargs);
+        if (start.status == 0)
         {
             if (on_complete && !closed.load())
             {
                 int top = lua_gettop(L);
                 try
                 {
-                    on_complete(L, co);
+                    on_complete(L, start.co);
                 }
                 catch (...)
                 {
@@ -1596,14 +1677,15 @@ namespace selenite
                 }
                 lua_settop(L, top);
             }
-            lua_settop(L, restored_top);
+            lua_settop(L, start.restored_top);
+            finish_immediate_task(L, start);
             return nullptr;
         }
-        if (status != LUA_YIELD)
+        if (start.status != LUA_YIELD)
         {
             std::string message;
             std::string traceback;
-            extract_coroutine_error(co, message, traceback);
+            extract_immediate_task_error(start.co, message, traceback);
             if (on_error && !closed.load())
             {
                 int top = lua_gettop(L);
@@ -1620,23 +1702,12 @@ namespace selenite
             {
                 report_callback_error(L, "task", traceback.empty() ? message : traceback);
             }
-            lua_settop(L, restored_top);
+            lua_settop(L, start.restored_top);
+            discard_immediate_task(L, start);
             return nullptr;
         }
-        int coroutine_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-        lua_settop(L, restored_top);
-        auto task = std::make_shared<TaskState>();
-        task->id = next_task_id++;
-        task->runtime = shared_from_this();
-        task->co = co;
-        task->coroutine_ref = coroutine_ref;
-        task->resume_nargs = 0;
-        task->first_resume = false;
-        task->on_complete = std::move(on_complete);
-        task->on_error = std::move(on_error);
-        tasks[task->id] = task;
-        handle_task_resume(L, task, status);
-        return task;
+        lua_settop(L, start.restored_top);
+        return adopt_immediate_task(L, start, std::move(on_complete), std::move(on_error));
     }
 
     void Runtime::mark_task_ready(const std::shared_ptr<TaskState>& task)

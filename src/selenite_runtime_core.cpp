@@ -427,10 +427,19 @@ namespace selenite
         if (L != nullptr)
         {
             drain_gc_cleanups(L);
+            for (int ref : immediate_coroutine_pool)
+            {
+                if (ref != LUA_NOREF && ref != LUA_REFNIL)
+                {
+                    luaL_unref(L, LUA_REGISTRYINDEX, ref);
+                }
+            }
+            immediate_coroutine_pool.clear();
         }
         else
         {
             abandon_gc_cleanups();
+            immediate_coroutine_pool.clear();
         }
         io_pool.begin_shutdown();
 

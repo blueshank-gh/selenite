@@ -156,6 +156,7 @@ namespace selenite
             std::mutex callback_mutex;
             std::function<void()> close_callback;
             std::function<void()> timeout_callback;
+            std::function<void()> combined_callback;
             std::function<void()> drain_callback;
             std::atomic<bool> drain_callback_set{ false };
             bool drain_pending = false;
@@ -184,6 +185,7 @@ namespace selenite
             virtual bool drain_resume_ready() const;
             void set_close_callback(std::function<void()> callback) override;
             void set_timeout_callback(std::function<void()> callback) override;
+            void set_close_and_timeout_callback(std::function<void()> callback) override;
             void set_drain_callback(std::function<void()> callback) override;
             void abort() override;
 
@@ -304,7 +306,6 @@ namespace selenite
             void notify_request_dispatched(HttpConnection& conn);
 
         protected:
-            ConnectionAction make_send_action(std::shared_ptr<HttpStream> self, int status, HttpHeaderList&& headers, std::string&& body) override;
             void handle_send_action(HttpConnection& conn, int status, const HttpHeaderList& headers, const std::string& body) override;
             void handle_start_stream_action(HttpConnection& conn, int status, const HttpHeaderList& headers) override;
             void handle_write_chunk_action(HttpConnection& conn, std::string data) override;
@@ -320,7 +321,6 @@ namespace selenite
             void start_stream_from_exchange(HttpConnection& conn);
             void prepare_send_payload(
                 int status, const HttpHeaderList& headers, const std::string& body, std::string& out, bool& suppress, bool& close_after);
-            void apply_prepared_send(HttpConnection& conn, std::string wire, bool suppress, bool close_after);
             void build_response_head(
                 std::string& out, int status, const HttpHeaderList& headers, bool has_content_length, bool has_transfer_encoding, bool has_connection,
                 std::size_t body_length, bool streaming, bool close_connection);

@@ -149,6 +149,13 @@ namespace selenite
         virtual bool is_drain_ready() const = 0;
         virtual void set_close_callback(std::function<void()> callback) = 0;
         virtual void set_timeout_callback(std::function<void()> callback) = 0;
+
+        virtual void set_close_and_timeout_callback(std::function<void()> callback)
+        {
+            set_close_callback(callback);
+            set_timeout_callback(std::move(callback));
+        }
+
         virtual void set_drain_callback(std::function<void()> callback) = 0;
         virtual void abort() = 0;
     };

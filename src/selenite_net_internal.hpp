@@ -430,17 +430,6 @@ namespace selenite
         };
 
         struct HttpChainState;
-        struct HttpStageControl;
-
-        struct HttpStageControl
-        {
-            std::weak_ptr<HttpChainState> chain;
-            HttpStageKind kind = HttpStageKind::Handler;
-            bool active = true;
-            bool next_called = false;
-            bool next_has_error = false;
-            int next_error_ref = LUA_NOREF;
-        };
 
         struct HttpChainState : EventTargetBase
         {
@@ -471,7 +460,12 @@ namespace selenite
             std::size_t completion_hook_index = 0;
             bool completion_started = false;
             std::weak_ptr<TaskState> active_task;
-            std::shared_ptr<HttpStageControl> active_stage;
+            std::uint64_t active_stage_id = 0;
+            std::uint64_t next_stage_id = 1;
+            bool active_stage_valid = false;
+            bool active_next_called = false;
+            bool active_next_has_error = false;
+            int active_next_error_ref = LUA_NOREF;
 
             bool dispatch_event(Runtime& runtime, const std::shared_ptr<EventTargetBase>& self, EventPayload& payload, lua_State* L) override;
         };
@@ -512,6 +506,9 @@ namespace selenite
         int copy_lua_handler(lua_State* L, int source);
 
         void push_http_request_table(lua_State* L, const HttpRequestData& data, long max_body_bytes);
+        void push_http_request_table_lazy(lua_State* L, const std::shared_ptr<HttpRequestData>& data, long max_body_bytes);
+        int http_request_table_index(lua_State* L);
+        int http_request_lazy_box_gc(lua_State* L);
         void fill_http_request_data(const HttpRequest& request, HttpRequestData& data);
 
         void finish_http_drain_waiter(lua_State* L, const std::shared_ptr<HttpDrainWaiter>& waiter, bool invoke);
@@ -519,8 +516,17 @@ namespace selenite
         bool http_response_expose_errors(const std::shared_ptr<HttpResponse>& response);
         void push_http_response_userdata(lua_State* L, const std::shared_ptr<HttpResponse>& response);
         bool finalize_http_response(lua_State* L, const std::shared_ptr<HttpResponse>& response);
-        int http_response_index(lua_State* L);
         int http_response_gc(lua_State* L);
+        int http_response_status(lua_State* L);
+        int http_response_header(lua_State* L);
+        int http_response_headers(lua_State* L);
+        int http_response_send(lua_State* L);
+        int http_response_json(lua_State* L);
+        int http_response_redirect(lua_State* L);
+        int http_response_cookie(lua_State* L);
+        int http_response_write(lua_State* L);
+        int http_response_finish(lua_State* L);
+        int http_response_drain(lua_State* L);
 
         int http_request_index(lua_State* L);
         int http_request_gc(lua_State* L);
@@ -529,6 +535,7 @@ namespace selenite
 
         int http_chain_link_gc(lua_State* L);
         int http_next_gc(lua_State* L);
+        int http_stage_next(lua_State* L);
         void push_http_chain_link(lua_State* L, const std::shared_ptr<HttpChainState>& chain);
         std::shared_ptr<HttpChainState> read_http_chain_link(lua_State* L, int index);
         void http_chain_dispatch_route(lua_State* L, const std::shared_ptr<HttpChainState>& chain);

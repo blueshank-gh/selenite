@@ -738,63 +738,6 @@ namespace selenite
             return lua_yield(L, 1);
         }
 
-        int http_response_index(lua_State* L)
-        {
-            const char* key = lua_tolstring(L, 2, nullptr);
-            lua_CFunction fn = nullptr;
-            if (key != nullptr)
-            {
-                if (std::strcmp(key, "status") == 0)
-                {
-                    fn = &http_response_status;
-                }
-                else if (std::strcmp(key, "header") == 0)
-                {
-                    fn = &http_response_header;
-                }
-                else if (std::strcmp(key, "headers") == 0)
-                {
-                    fn = &http_response_headers;
-                }
-                else if (std::strcmp(key, "send") == 0)
-                {
-                    fn = &http_response_send;
-                }
-                else if (std::strcmp(key, "json") == 0)
-                {
-                    fn = &http_response_json;
-                }
-                else if (std::strcmp(key, "redirect") == 0)
-                {
-                    fn = &http_response_redirect;
-                }
-                else if (std::strcmp(key, "cookie") == 0)
-                {
-                    fn = &http_response_cookie;
-                }
-                else if (std::strcmp(key, "write") == 0)
-                {
-                    fn = &http_response_write;
-                }
-                else if (std::strcmp(key, "finish") == 0)
-                {
-                    fn = &http_response_finish;
-                }
-                else if (std::strcmp(key, "drain") == 0)
-                {
-                    fn = &http_response_drain;
-                }
-            }
-            if (fn != nullptr)
-            {
-                lua_pushcclosure(L, fn, 0);
-            }
-            else
-            {
-                lua_pushnil(L);
-            }
-            return 1;
-        }
     } // namespace net_detail
 
     int http_session_register_hook(lua_State* L)
