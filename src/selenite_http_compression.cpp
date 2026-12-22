@@ -1673,6 +1673,7 @@ namespace selenite
                 return false;
             }
             stream.compression_pipeline = std::move(pipeline);
+            stream.mark_drain_notify_needed();
             return true;
         }
 

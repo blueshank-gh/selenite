@@ -307,10 +307,12 @@ namespace selenite
             if (!sole_stream && active_streams.empty())
             {
                 sole_stream = stream_ptr;
+                sole_stream_raw.store(stream_ptr.get(), std::memory_order_release);
                 return;
             }
             if (sole_stream)
             {
+                sole_stream_raw.store(nullptr, std::memory_order_release);
                 active_streams.emplace(sole_stream.get(), std::move(sole_stream));
             }
             active_streams[stream_ptr.get()] = stream_ptr;
@@ -325,6 +327,7 @@ namespace selenite
             std::lock_guard<std::mutex> lock(streams_mutex);
             if (sole_stream && sole_stream.get() == raw)
             {
+                sole_stream_raw.store(nullptr, std::memory_order_release);
                 sole_stream.reset();
                 return;
             }
@@ -336,6 +339,10 @@ namespace selenite
             if (!raw)
             {
                 return false;
+            }
+            if (sole_stream_raw.load(std::memory_order_acquire) == raw)
+            {
+                return true;
             }
             std::lock_guard<std::mutex> lock(streams_mutex);
             if (sole_stream && sole_stream.get() == raw)
@@ -351,6 +358,7 @@ namespace selenite
             std::lock_guard<std::mutex> lock(streams_mutex);
             if (sole_stream)
             {
+                sole_stream_raw.store(nullptr, std::memory_order_release);
                 streams.push_back(std::move(sole_stream));
                 sole_stream.reset();
             }
@@ -555,11 +563,15 @@ namespace selenite
                 return;
             }
             writing = true;
-            arm_write_timer();
+            const std::uint64_t generation = ++write_generation;
             auto self = shared_from_this();
             stream->async_write_some(
                 asio::buffer(active_write.data() + write_offset, active_write.size() - write_offset),
                 [self](const asio::error_code& error, std::size_t bytes) { self->on_write_done(error, bytes); });
+            if (writing && write_generation == generation && !closed.load(std::memory_order_relaxed))
+            {
+                arm_write_timer();
+            }
         }
 
         void HttpConnection::on_write_done(const asio::error_code& error, std::size_t bytes)
@@ -612,6 +624,10 @@ namespace selenite
 
         void HttpConnection::notify_drain_streams()
         {
+            if (!drain_notify_needed.load(std::memory_order_acquire))
+            {
+                return;
+            }
             std::shared_ptr<HttpStream> single;
             std::vector<std::shared_ptr<HttpStream>> streams;
             snapshot_active_streams(single, streams);

@@ -391,6 +391,10 @@ namespace selenite
         void HttpStream::notify_drain_callback_only()
         {
             assert_on_io();
+            if (!drain_callback_set.load(std::memory_order_acquire))
+            {
+                return;
+            }
             std::function<void()> cb;
             {
                 std::lock_guard<std::mutex> lock(callback_mutex);
@@ -398,11 +402,20 @@ namespace selenite
                 {
                     cb = std::move(drain_callback);
                     drain_callback = nullptr;
+                    drain_callback_set.store(false, std::memory_order_release);
                 }
             }
             if (cb)
             {
                 cb();
+            }
+        }
+
+        void HttpStream::mark_drain_notify_needed()
+        {
+            if (auto conn = connection.lock())
+            {
+                conn->drain_notify_needed.store(true, std::memory_order_release);
             }
         }
 
@@ -450,6 +463,7 @@ namespace selenite
         void HttpStream::set_drain_callback(std::function<void()> callback)
         {
             bool call_now = false;
+            bool stored = false;
             std::function<void()> cb;
             {
                 std::lock_guard<std::mutex> lock(callback_mutex);
@@ -461,7 +475,13 @@ namespace selenite
                 else
                 {
                     drain_callback = std::move(callback);
+                    drain_callback_set.store(true, std::memory_order_release);
+                    stored = true;
                 }
+            }
+            if (stored)
+            {
+                mark_drain_notify_needed();
             }
             if (call_now && cb)
             {

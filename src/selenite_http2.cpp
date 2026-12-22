@@ -438,6 +438,7 @@ namespace selenite
                 {
                     tunnel_drain_bytes = bytes;
                     tunnel_drain_callback = std::move(callback);
+                    mark_drain_notify_needed();
                 }
             }
             if (call_now && callback)

@@ -157,6 +157,7 @@ namespace selenite
             std::function<void()> close_callback;
             std::function<void()> timeout_callback;
             std::function<void()> drain_callback;
+            std::atomic<bool> drain_callback_set{ false };
             bool drain_pending = false;
             asio::io_context* stream_io = nullptr;
             std::atomic<std::uint64_t> handler_deadline_ns{ 0 };
@@ -207,6 +208,7 @@ namespace selenite
                 std::uint64_t seq, std::size_t reservation, bool finish, std::unique_ptr<HttpCompressionState> state, std::string output, bool ok);
             void pipeline_abort_if_error();
             void notify_drain_callback_only();
+            void mark_drain_notify_needed();
             void complete_send_action(HttpConnection& conn, int status, HttpHeaderList headers, std::string body);
             virtual void complete_request_decode(RequestDecodeOutcome outcome, std::string& decoded, std::size_t compressed_size) = 0;
 
@@ -381,6 +383,7 @@ namespace selenite
             std::string active_write;
             std::size_t write_offset = 0;
             bool writing = false;
+            std::uint64_t write_generation = 0;
             std::atomic<std::size_t> pending_write_bytes{ 0 };
 
             std::atomic<bool> closed{ false };
@@ -391,12 +394,14 @@ namespace selenite
             std::shared_ptr<HttpActionScheduler> action_scheduler;
 
             mutable std::mutex streams_mutex;
+            std::atomic<const HttpStream*> sole_stream_raw{ nullptr };
             std::shared_ptr<HttpStream> sole_stream;
             std::unordered_map<const HttpStream*, std::shared_ptr<HttpStream>> active_streams;
 
             std::shared_ptr<HttpProtocol> protocol;
             mutable std::shared_ptr<const HttpServerTunables> cached_limits;
             std::atomic<bool> response_compression_enabled{ false };
+            std::atomic<bool> drain_notify_needed{ false };
 
             HttpConnection(std::weak_ptr<HttpServerCore> owner, std::shared_ptr<SocketStream> socket_stream);
             ~HttpConnection();
