@@ -700,7 +700,7 @@ namespace selenite
         state->id = rt->next_id.fetch_add(1);
         state->runtime = rt;
         state->host = host;
-        std::string io_workers = "1";
+        std::string io_workers;
         if (!read_io_workers_option(L, options_index, io_workers))
         {
             state->release_refs(L);
@@ -794,6 +794,17 @@ namespace selenite
         server_options.alt_svc = table_bool(L, options_index, "alt_svc", true);
         server_options.io_workers = io_workers;
         state->tunables = static_cast<const HttpServerTunables&>(server_options);
+        if ((io_workers == "0" || (io_workers == "auto" && resolve_auto_io_workers(rt->io_pool.cpu_budget()) == 0)) && !rt->io_pool.inline_mode())
+        {
+            std::string inline_error;
+            if (!rt->configure_io_threads(0, &inline_error))
+            {
+                state->release_refs(L);
+                lua_pushnil(L);
+                lua_pushstring(L, "io_workers_unavailable");
+                return 2;
+            }
+        }
 
         std::weak_ptr<HttpServerState> weak_state = state;
         auto server = std::make_shared<HttpServer>(

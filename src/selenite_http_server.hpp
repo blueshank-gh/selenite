@@ -112,9 +112,10 @@ namespace selenite
         std::string key_pem;
         bool http3 = false;
         bool alt_svc = true;
-        std::string io_workers = "1";
+        std::string io_workers;
         RuntimeCpuPool* cpu_pool = nullptr;
         std::size_t effective_io_workers = 1;
+        bool inline_io = false;
         std::size_t cpu_compress_offload_min_bytes = k_cpu_compress_offload_min_bytes;
         std::size_t cpu_decode_offload_min_bytes = k_cpu_decode_offload_min_bytes;
         std::size_t cpu_stream_offload_min_bytes = k_cpu_stream_offload_min_bytes;

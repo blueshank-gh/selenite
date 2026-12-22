@@ -250,6 +250,9 @@ namespace selenite
 
         asio::io_context& primary_io();
         std::size_t worker_count() const;
+        bool inline_mode() const;
+        void wake_inline();
+        std::size_t poll_inline();
         std::size_t cpu_budget() const;
         RuntimeIoShard& shard(std::size_t index);
         RuntimeIoShard* choose_shard();

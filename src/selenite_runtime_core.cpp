@@ -139,7 +139,7 @@ namespace selenite
         {
             if (error != nullptr)
             {
-                *error = "io_threads must be 'auto' or a positive integer";
+                *error = "io_threads must be 'auto' or a non-negative integer";
             }
             return false;
         }
@@ -149,7 +149,7 @@ namespace selenite
             {
                 if (error != nullptr)
                 {
-                    *error = "io_threads must be 'auto' or a positive integer";
+                    *error = "io_threads must be 'auto' or a non-negative integer";
                 }
                 return false;
             }
@@ -157,11 +157,11 @@ namespace selenite
         errno = 0;
         char* end = nullptr;
         const unsigned long long parsed = std::strtoull(value.c_str(), &end, 10);
-        if (errno != 0 || end == value.c_str() || *end != '\0' || parsed < 1 || parsed > k_max_io_workers)
+        if (errno != 0 || end == value.c_str() || *end != '\0' || parsed > k_max_io_workers)
         {
             if (error != nullptr)
             {
-                *error = "io_threads must be between 1 and " + std::to_string(k_max_io_workers);
+                *error = "io_threads must be between 0 and " + std::to_string(k_max_io_workers);
             }
             return false;
         }
@@ -422,7 +422,7 @@ namespace selenite
         {
             return;
         }
-        queue_cv.notify_all();
+        notify_queue_waiter(true);
 
         if (L != nullptr)
         {
@@ -468,6 +468,7 @@ namespace selenite
         };
 
         const bool pool_started = io_pool.started();
+        const bool inline_io = io_pool.inline_mode();
         auto accept_phase = std::make_shared<PhaseState>();
         for (auto& h : live)
         {
@@ -508,6 +509,29 @@ namespace selenite
                 h->acceptor.cancel(ec);
             }
         }
+        if (inline_io && pool_started)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+            for (;;)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(accept_phase->mutex);
+                    if (accept_phase->remaining == 0)
+                    {
+                        break;
+                    }
+                }
+                if (std::chrono::steady_clock::now() >= deadline || io_pool.poll_inline() == 0)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    if (std::chrono::steady_clock::now() >= deadline)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        else
         {
             std::unique_lock<std::mutex> lock(accept_phase->mutex);
             accept_phase->cv.wait_for(lock, std::chrono::milliseconds(1000), [&accept_phase]() { return accept_phase->remaining == 0; });
@@ -550,6 +574,16 @@ namespace selenite
             {
                 h->cancel_io();
                 h->close_transport();
+            }
+        }
+        if (inline_io && pool_started)
+        {
+            for (int i = 0; i < 64; ++i)
+            {
+                if (io_pool.poll_inline() == 0)
+                {
+                    break;
+                }
             }
         }
 
@@ -652,7 +686,7 @@ namespace selenite
             errors_bytes = 0;
             errors_pending.store(0, std::memory_order_release);
         }
-        queue_cv.notify_all();
+        notify_queue_waiter(true);
 
         if (on_error_ref != LUA_NOREF && L != nullptr)
         {
@@ -691,7 +725,7 @@ namespace selenite
         }
         if (notify)
         {
-            queue_cv.notify_one();
+            notify_queue_waiter();
         }
         return true;
     }
@@ -725,7 +759,7 @@ namespace selenite
         }
         if (notify)
         {
-            queue_cv.notify_one();
+            notify_queue_waiter();
         }
         return true;
     }
@@ -745,7 +779,7 @@ namespace selenite
         }
         if (notify)
         {
-            queue_cv.notify_one();
+            notify_queue_waiter();
         }
         return true;
     }
@@ -770,7 +804,7 @@ namespace selenite
         }
         if (notify)
         {
-            queue_cv.notify_one();
+            notify_queue_waiter();
         }
         return true;
     }
@@ -778,6 +812,10 @@ namespace selenite
     std::size_t Runtime::drain(std::size_t max_events)
     {
         assert_owner_thread();
+        if (io_pool.inline_mode() && !io_pool.primary_io().get_executor().running_in_this_thread())
+        {
+            io_pool.poll_inline();
+        }
         DrainStorage local;
         DrainStorage* storage = &local;
         if (!draining)
@@ -1271,10 +1309,25 @@ namespace selenite
         return max_callback_error_bytes;
     }
 
+    void Runtime::notify_queue_waiter(bool all)
+    {
+        if (all)
+        {
+            queue_cv.notify_all();
+        }
+        else
+        {
+            queue_cv.notify_one();
+        }
+        if (io_pool.inline_mode() && std::this_thread::get_id() != owner_thread_id)
+        {
+            io_pool.wake_inline();
+        }
+    }
+
     bool Runtime::wait_for_work(bool has_timeout, std::chrono::steady_clock::time_point deadline, bool include_errors)
     {
         assert_owner_thread();
-        std::unique_lock<std::mutex> lock(queue_mutex);
         auto has_work = [this, include_errors]() {
             return !queue.empty() || !completion_queue.empty() || !event_queue.empty() || !completion_event_queue.empty() || !ready_tasks.empty()
                 || (include_errors && errors_pending.load(std::memory_order_acquire) > 0);
@@ -1283,22 +1336,96 @@ namespace selenite
         {
             return false;
         }
-        if (has_work())
+        if (!io_pool.inline_mode())
         {
-            return true;
+            std::unique_lock<std::mutex> lock(queue_mutex);
+            if (closed.load())
+            {
+                return false;
+            }
+            if (has_work())
+            {
+                return true;
+            }
+            auto ready = [&]() { return closed.load() || has_work(); };
+            queue_waiters.fetch_add(1, std::memory_order_relaxed);
+            if (has_timeout)
+            {
+                queue_cv.wait_until(lock, deadline, ready);
+            }
+            else
+            {
+                queue_cv.wait(lock, ready);
+            }
+            queue_waiters.fetch_sub(1, std::memory_order_relaxed);
+            return !closed.load() && has_work();
         }
-        auto ready = [&]() { return closed.load() || has_work(); };
-        queue_waiters.fetch_add(1, std::memory_order_relaxed);
-        if (has_timeout)
+        auto check_work = [&]() {
+            std::lock_guard<std::mutex> lock(queue_mutex);
+            return !closed.load() && has_work();
+        };
+        for (;;)
         {
-            queue_cv.wait_until(lock, deadline, ready);
+            if (closed.load())
+            {
+                return false;
+            }
+            if (check_work())
+            {
+                return true;
+            }
+            if (has_timeout && std::chrono::steady_clock::now() >= deadline)
+            {
+                io_pool.poll_inline();
+                return check_work();
+            }
+            queue_waiters.fetch_add(1, std::memory_order_relaxed);
+            bool ready_work = false;
+            {
+                std::lock_guard<std::mutex> lock(queue_mutex);
+                ready_work = has_work();
+            }
+            if (closed.load() || ready_work)
+            {
+                queue_waiters.fetch_sub(1, std::memory_order_relaxed);
+                return !closed.load() && ready_work;
+            }
+            bool ran = false;
+            try
+            {
+                asio::io_context& io = io_pool.primary_io();
+                if (io.stopped())
+                {
+                    queue_waiters.fetch_sub(1, std::memory_order_relaxed);
+                    return check_work();
+                }
+                if (has_timeout)
+                {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline)
+                    {
+                        queue_waiters.fetch_sub(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    ran = io.run_one_for(deadline - now) > 0;
+                }
+                else
+                {
+                    ran = io.run_one() > 0;
+                }
+            }
+            catch (...)
+            {
+                queue_waiters.fetch_sub(1, std::memory_order_relaxed);
+                return check_work();
+            }
+            queue_waiters.fetch_sub(1, std::memory_order_relaxed);
+            if (!ran && has_timeout && std::chrono::steady_clock::now() >= deadline)
+            {
+                io_pool.poll_inline();
+                return check_work();
+            }
         }
-        else
-        {
-            queue_cv.wait(lock, ready);
-        }
-        queue_waiters.fetch_sub(1, std::memory_order_relaxed);
-        return !closed.load() && has_work();
     }
 
     std::size_t Runtime::pump_max_events() const
@@ -1374,7 +1501,7 @@ namespace selenite
         }
         if (accepted)
         {
-            queue_cv.notify_one();
+            notify_queue_waiter();
         }
         return accepted;
     }
@@ -1413,6 +1540,6 @@ namespace selenite
             errors_bytes += bytes;
             errors_pending.store(errors.size(), std::memory_order_release);
         }
-        queue_cv.notify_all();
+        notify_queue_waiter(true);
     }
 } // namespace selenite

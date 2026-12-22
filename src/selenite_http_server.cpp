@@ -245,25 +245,42 @@ namespace selenite
             {
                 return true;
             }
+            const bool pool_inline = pool != nullptr && pool->inline_mode();
             const std::size_t available = pool != nullptr ? pool->worker_count() : 1;
-            const std::size_t limit = available > 0 ? available : 1;
-            std::size_t chosen = 1;
+            const std::size_t limit = available;
+            std::size_t chosen = pool_inline ? 0 : 1;
             const std::string& spec = options.io_workers;
-            if (spec.empty() || spec == "1")
+            if (spec.empty())
             {
+                chosen = pool_inline ? 0 : 1;
+            }
+            else if (spec == "1")
+            {
+                if (pool_inline)
+                {
+                    error_code = "io_workers_unavailable";
+                    return false;
+                }
                 chosen = 1;
             }
             else if (spec == "auto")
             {
-                const std::size_t cpu = pool != nullptr ? pool->cpu_budget() : detect_cpu_budget();
-                chosen = resolve_auto_io_workers(cpu);
-                if (chosen < 1)
+                if (pool_inline)
                 {
-                    chosen = 1;
+                    chosen = 0;
                 }
-                if (chosen > limit)
+                else
                 {
-                    chosen = limit;
+                    const std::size_t cpu = pool != nullptr ? pool->cpu_budget() : detect_cpu_budget();
+                    chosen = resolve_auto_io_workers(cpu);
+                    if (chosen < 1)
+                    {
+                        chosen = 1;
+                    }
+                    if (chosen > limit)
+                    {
+                        chosen = limit;
+                    }
                 }
             }
             else
@@ -284,28 +301,43 @@ namespace selenite
                 }
                 char* end = nullptr;
                 const unsigned long long parsed = std::strtoull(spec.c_str(), &end, 10);
-                if (end == spec.c_str() || *end != '\0' || parsed < 1 || parsed > k_max_io_workers)
+                if (end == spec.c_str() || *end != '\0' || parsed > k_max_io_workers)
                 {
                     error_code = "invalid_argument";
                     return false;
                 }
-                if (static_cast<std::size_t>(parsed) > limit)
+                if (parsed == 0)
                 {
-                    error_code = "io_workers_unavailable";
-                    return false;
+                    if (!pool_inline)
+                    {
+                        error_code = "io_workers_unavailable";
+                        return false;
+                    }
+                    chosen = 0;
                 }
-                chosen = static_cast<std::size_t>(parsed);
+                else
+                {
+                    if (static_cast<std::size_t>(parsed) > limit)
+                    {
+                        error_code = "io_workers_unavailable";
+                        return false;
+                    }
+                    chosen = static_cast<std::size_t>(parsed);
+                }
             }
             if (chosen > limit)
             {
                 error_code = "io_workers_unavailable";
                 return false;
             }
+            const bool inline_io = pool_inline && chosen == 0;
             effective_workers = chosen;
             options.effective_io_workers = chosen;
+            options.inline_io = inline_io;
             core->options.effective_io_workers = chosen;
+            core->options.inline_io = inline_io;
             worker_ios.clear();
-            if (pool != nullptr)
+            if (pool != nullptr && chosen > 0)
             {
                 std::vector<RuntimeIoShard*> shards = pool->shards_snapshot();
                 const std::size_t take = std::min(chosen, shards.size());
@@ -318,7 +350,7 @@ namespace selenite
                     }
                 }
             }
-            if (worker_ios.empty())
+            if (worker_ios.empty() && chosen > 0)
             {
                 worker_ios.push_back(&io);
                 effective_workers = 1;
@@ -446,17 +478,38 @@ namespace selenite
                 core->force_close_all(false);
                 return;
             }
-            run_on_io_and_wait(
-                *listener_io,
-                [self]() {
+            if (options.inline_io && !listener_io->get_executor().running_in_this_thread())
+            {
+                asio::post(*listener_io, [self]() {
                     asio::error_code ec;
                     if (self->acceptor.is_open())
                     {
                         self->acceptor.close(ec);
                     }
                     self->acceptor.cancel(ec);
-                },
-                std::chrono::milliseconds(1000));
+                });
+                for (int i = 0; i < 64; ++i)
+                {
+                    if (listener_io->poll() == 0)
+                    {
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                run_on_io_and_wait(
+                    *listener_io,
+                    [self]() {
+                        asio::error_code ec;
+                        if (self->acceptor.is_open())
+                        {
+                            self->acceptor.close(ec);
+                        }
+                        self->acceptor.cancel(ec);
+                    },
+                    std::chrono::milliseconds(1000));
+            }
             const long shutdown_timeout_ms = core->snapshot()->shutdown_timeout_ms;
             core->begin_shutdown(shutdown_timeout_ms);
             core->close_upgraded_streams();

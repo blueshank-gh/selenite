@@ -319,7 +319,7 @@ namespace selenite
             if (lua_type(L, -1) == LUA_TNUMBER)
             {
                 const double number = static_cast<double>(lua_tonumber(L, -1));
-                if (std::isfinite(number) && number >= 1.0 && number <= static_cast<double>(k_max_io_workers) && number == std::floor(number))
+                if (std::isfinite(number) && number >= 0.0 && number <= static_cast<double>(k_max_io_workers) && number == std::floor(number))
                 {
                     out = std::to_string(static_cast<unsigned long long>(number));
                     ok = true;
@@ -353,7 +353,7 @@ namespace selenite
                             break;
                         }
                     }
-                    if (digits && parsed >= 1)
+                    if (digits)
                     {
                         out = std::to_string(parsed);
                         ok = true;

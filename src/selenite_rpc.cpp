@@ -201,7 +201,7 @@ namespace selenite
             }
         }
         state->expose_errors = table_bool(L, options_index, "expose_errors", false);
-        std::string io_workers = "1";
+        std::string io_workers;
         if (!read_io_workers_option(L, options_index, io_workers))
         {
             state->release_refs(L);
@@ -209,7 +209,6 @@ namespace selenite
             lua_pushstring(L, "invalid_argument");
             return 2;
         }
-
         if (!load_rpc_methods(L, options_index, *state))
         {
             state->release_refs(L);
@@ -279,6 +278,17 @@ namespace selenite
         server_options.cert_pem = cert_pem;
         server_options.key_pem = key_pem;
         server_options.io_workers = io_workers;
+        if ((io_workers == "0" || (io_workers == "auto" && resolve_auto_io_workers(rt->io_pool.cpu_budget()) == 0)) && !rt->io_pool.inline_mode())
+        {
+            std::string inline_error;
+            if (!rt->configure_io_threads(0, &inline_error))
+            {
+                state->release_refs(L);
+                lua_pushnil(L);
+                lua_pushstring(L, "io_workers_unavailable");
+                return 2;
+            }
+        }
 
         std::weak_ptr<RpcServerState> weak_state = state;
         auto server = std::make_shared<HttpServer>(rt->io_pool, server_options, [weak_state](std::shared_ptr<HttpExchange> exchange) {

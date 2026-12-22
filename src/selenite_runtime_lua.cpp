@@ -722,19 +722,19 @@ namespace selenite
                     lua_pop(L, 1);
                     lua_pushnil(L);
                     lua_pushstring(L, "invalid_argument");
-                    lua_pushstring(L, "io_threads must be 'auto' or a positive integer");
+                    lua_pushstring(L, "io_threads must be 'auto' or a non-negative integer");
                     return 3;
                 }
             }
             else if (lua_type(L, -1) == LUA_TNUMBER)
             {
                 const double raw = static_cast<double>(lua_tonumber(L, -1));
-                if (!std::isfinite(raw) || raw != std::floor(raw) || raw < 1.0 || raw > static_cast<double>(k_max_io_workers))
+                if (!std::isfinite(raw) || raw != std::floor(raw) || raw < 0.0 || raw > static_cast<double>(k_max_io_workers))
                 {
                     lua_pop(L, 1);
                     lua_pushnil(L);
                     lua_pushstring(L, "invalid_argument");
-                    lua_pushstring(L, "io_threads must be 'auto' or a positive integer");
+                    lua_pushstring(L, "io_threads must be 'auto' or a non-negative integer");
                     return 3;
                 }
                 io_threads_count = static_cast<std::size_t>(raw);
@@ -744,7 +744,7 @@ namespace selenite
                 lua_pop(L, 1);
                 lua_pushnil(L);
                 lua_pushstring(L, "invalid_argument");
-                lua_pushstring(L, "io_threads must be 'auto' or a positive integer");
+                lua_pushstring(L, "io_threads must be 'auto' or a non-negative integer");
                 return 3;
             }
         }

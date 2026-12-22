@@ -354,6 +354,10 @@ namespace selenite
 
     std::size_t resolve_auto_io_workers(std::size_t cpu_budget)
     {
+        if (cpu_budget <= 1)
+        {
+            return 0;
+        }
         if (cpu_budget <= 2)
         {
             return 1;
@@ -864,6 +868,60 @@ namespace selenite
         return worker_count_.load(std::memory_order_acquire);
     }
 
+    bool RuntimeIoPool::inline_mode() const
+    {
+        return worker_count_.load(std::memory_order_acquire) == 0;
+    }
+
+    std::size_t RuntimeIoPool::poll_inline()
+    {
+        if (!inline_mode() || shards_.empty())
+        {
+            return 0;
+        }
+        asio::io_context& io = shards_.front()->io;
+        if (io.stopped())
+        {
+            return 0;
+        }
+        try
+        {
+            return io.poll();
+        }
+        catch (...)
+        {
+            return 0;
+        }
+    }
+
+    void RuntimeIoPool::wake_inline()
+    {
+        if (!inline_mode())
+        {
+            return;
+        }
+        asio::io_context* io = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!started_ || shards_.empty())
+            {
+                return;
+            }
+            io = &shards_.front()->io;
+        }
+        if (io->stopped())
+        {
+            return;
+        }
+        try
+        {
+            asio::post(*io, []() {});
+        }
+        catch (...)
+        {
+        }
+    }
+
     std::size_t RuntimeIoPool::cpu_budget() const
     {
         return cpu_budget_;
@@ -964,7 +1022,10 @@ namespace selenite
         {
             return;
         }
-        target.work = std::make_unique<work_guard_type>(target.io.get_executor());
+        if (!target.work)
+        {
+            target.work = std::make_unique<work_guard_type>(target.io.get_executor());
+        }
         {
             std::lock_guard<std::mutex> lock(done_mutex_);
             ++active_threads_;
@@ -1008,6 +1069,7 @@ namespace selenite
     void RuntimeIoPool::start()
     {
         std::vector<RuntimeIoShard*> to_start;
+        RuntimeIoShard* inline_primary = nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (started_ || shutting_down_)
@@ -1015,11 +1077,26 @@ namespace selenite
                 return;
             }
             started_ = true;
-            to_start.reserve(shards_.size());
-            for (const auto& entry : shards_)
+            if (worker_count_.load(std::memory_order_acquire) == 0)
             {
-                to_start.push_back(entry.get());
+                inline_primary = shards_.empty() ? nullptr : shards_.front().get();
             }
+            else
+            {
+                to_start.reserve(shards_.size());
+                for (const auto& entry : shards_)
+                {
+                    to_start.push_back(entry.get());
+                }
+            }
+        }
+        if (inline_primary != nullptr)
+        {
+            if (!inline_primary->work)
+            {
+                inline_primary->work = std::make_unique<work_guard_type>(inline_primary->io.get_executor());
+            }
+            return;
         }
         for (RuntimeIoShard* entry : to_start)
         {
@@ -1035,18 +1112,21 @@ namespace selenite
 
     bool RuntimeIoPool::configure_workers(std::size_t count, std::string* error)
     {
-        if (count < 1 || count > k_max_io_workers)
+        if (count > k_max_io_workers)
         {
             if (error != nullptr)
             {
-                *error = "io_threads must be between 1 and " + std::to_string(k_max_io_workers);
+                *error = "io_threads must be between 0 and " + std::to_string(k_max_io_workers);
             }
             return false;
         }
-
+        const std::size_t desired_shards = count == 0 ? 1 : count;
         std::vector<std::unique_ptr<RuntimeIoShard>> removed;
         std::vector<RuntimeIoShard*> added;
+        RuntimeIoShard* primary = nullptr;
         bool was_started = false;
+        bool stop_primary = false;
+        bool start_primary = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (shutting_down_)
@@ -1058,13 +1138,14 @@ namespace selenite
                 return false;
             }
             was_started = started_;
-            if (shards_.size() == count)
+            const std::size_t previous_count = worker_count_.load(std::memory_order_acquire);
+            if (shards_.size() == desired_shards && previous_count == count)
             {
                 return true;
             }
-            if (count < shards_.size())
+            if (shards_.size() > desired_shards)
             {
-                for (std::size_t index = count; index < shards_.size(); ++index)
+                for (std::size_t index = desired_shards; index < shards_.size(); ++index)
                 {
                     if (shards_[index] && shards_[index]->bindings.load(std::memory_order_relaxed) != 0)
                     {
@@ -1075,24 +1156,33 @@ namespace selenite
                         return false;
                     }
                 }
-                removed.reserve(shards_.size() - count);
-                while (shards_.size() > count)
+                removed.reserve(shards_.size() - desired_shards);
+                while (shards_.size() > desired_shards)
                 {
                     removed.push_back(std::move(shards_.back()));
                     shards_.pop_back();
                 }
             }
-            else
+            else if (shards_.size() < desired_shards)
             {
-                added.reserve(count - shards_.size());
-                while (shards_.size() < count)
+                added.reserve(desired_shards - shards_.size());
+                while (shards_.size() < desired_shards)
                 {
                     auto entry = std::make_unique<RuntimeIoShard>(shards_.size());
                     added.push_back(entry.get());
                     shards_.push_back(std::move(entry));
                 }
             }
-            worker_count_.store(shards_.size(), std::memory_order_release);
+            primary = shards_.front().get();
+            if (was_started && previous_count > 0 && count == 0)
+            {
+                stop_primary = true;
+            }
+            else if (was_started && previous_count == 0 && count > 0)
+            {
+                start_primary = true;
+            }
+            worker_count_.store(count, std::memory_order_release);
             next_shard.store(0);
         }
 
@@ -1108,6 +1198,32 @@ namespace selenite
             {
                 entry->thread.join();
             }
+        }
+        if (stop_primary && primary != nullptr)
+        {
+            if (primary->work)
+            {
+                primary->work->reset();
+                primary->work.reset();
+            }
+            primary->io.stop();
+            if (primary->thread.joinable())
+            {
+                primary->thread.join();
+            }
+            primary->io.restart();
+            if (!primary->work)
+            {
+                primary->work = std::make_unique<work_guard_type>(primary->io.get_executor());
+            }
+        }
+        else if (start_primary && primary != nullptr)
+        {
+            if (primary->io.stopped())
+            {
+                primary->io.restart();
+            }
+            start_shard(*primary);
         }
         if (was_started)
         {

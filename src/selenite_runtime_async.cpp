@@ -1720,7 +1720,7 @@ namespace selenite
         ready_tasks.push_back(task);
         if (queue_waiters.load(std::memory_order_relaxed) != 0)
         {
-            queue_cv.notify_one();
+            notify_queue_waiter();
         }
     }
 

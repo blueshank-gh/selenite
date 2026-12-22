@@ -9,16 +9,16 @@ local function pump_until(predicate, timeout)
 end
 
 local function parse_worker_list()
-    local text = os.getenv("SELENITE_IO_THREADS") or "1,2,4"
+    local text = os.getenv("SELENITE_IO_THREADS") or "0,1,2,4"
     local out = {}
     for item in string.gmatch(text, "([^,]+)") do
         local value = tonumber(item)
-        if value ~= nil and value >= 1 then
+        if value ~= nil and value >= 0 then
             out[#out + 1] = math.floor(value)
         end
     end
     if #out == 0 then
-        out = { 1, 2, 4 }
+        out = { 0, 1, 2, 4 }
     end
     return out
 end

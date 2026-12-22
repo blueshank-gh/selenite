@@ -464,6 +464,7 @@ namespace selenite
         void configure_errors(std::size_t max_entries, std::size_t max_bytes);
         std::size_t pump_max_events() const;
         std::size_t pump_max_tasks() const;
+        void notify_queue_waiter(bool all = false);
         std::size_t error_max_entries();
         std::size_t error_max_bytes();
         bool wait_for_work(bool has_timeout, std::chrono::steady_clock::time_point deadline, bool include_errors = true);

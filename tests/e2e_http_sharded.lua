@@ -9,16 +9,16 @@ local function pump_until(predicate, timeout)
 end
 
 local function parse_worker_list()
-    local text = os.getenv("SELENITE_IO_THREADS") or "1,2,4"
+    local text = os.getenv("SELENITE_IO_THREADS") or "0,1,2,4"
     local out = {}
     for item in string.gmatch(text, "([^,]+)") do
         local value = tonumber(item)
-        if value ~= nil and value >= 1 then
+        if value ~= nil and value >= 0 then
             out[#out + 1] = math.floor(value)
         end
     end
     if #out == 0 then
-        out = { 1, 2, 4 }
+        out = { 0, 1, 2, 4 }
     end
     return out
 end
@@ -116,13 +116,17 @@ for _, workers in ipairs(parse_worker_list()) do
 
     local bad = selenite.http.serve("127.0.0.1", 0, { io_workers = "bogus" })
     assert(bad == nil, "invalid io_workers accepted")
-    local bad_code = selenite.http.serve("127.0.0.1", 0, { io_workers = 0 })
-    assert(bad_code == nil, "zero io_workers accepted")
     local too_many, too_many_code = selenite.http.serve("127.0.0.1", 0, { io_workers = workers + 1 })
     assert(too_many == nil and too_many_code == "io_workers_unavailable",
         "io_workers above runtime shards: " .. tostring(too_many_code))
     local auto_server = assert(selenite.http.serve("127.0.0.1", 0, { io_workers = "auto" }))
-    assert(auto_server:io_workers() >= 1 and auto_server:io_workers() <= workers, "auto server worker count")
+    local auto_workers = auto_server:io_workers()
+    assert(auto_workers <= workers, "auto server worker count")
+    if workers > 0 then
+        assert(auto_workers >= 1, "auto server worker count")
+    else
+        assert(auto_workers == 0, "auto inline server worker count")
+    end
     auto_server:close()
     auto_server = nil
     collectgarbage("collect")

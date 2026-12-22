@@ -1634,10 +1634,31 @@ namespace selenite
                     wait->cv.notify_all();
                 }
             }
-            std::unique_lock<std::mutex> lock(wait->mutex);
-            if (wait->remaining > 0)
+            if (options.inline_io && !io.get_executor().running_in_this_thread())
             {
-                wait->cv.wait_for(lock, std::chrono::milliseconds(1000), [&wait]() { return wait->remaining == 0; });
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+                for (;;)
+                {
+                    {
+                        std::lock_guard<std::mutex> lock(wait->mutex);
+                        if (wait->remaining == 0)
+                        {
+                            break;
+                        }
+                    }
+                    if (std::chrono::steady_clock::now() >= deadline || io.poll() == 0)
+                    {
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                std::unique_lock<std::mutex> lock(wait->mutex);
+                if (wait->remaining > 0)
+                {
+                    wait->cv.wait_for(lock, std::chrono::milliseconds(1000), [&wait]() { return wait->remaining == 0; });
+                }
             }
         }
 
@@ -1708,15 +1729,41 @@ namespace selenite
                     }
                 }
             }
-            std::unique_lock<std::mutex> lock(wait->mutex);
-            if (wait->remaining > 0)
+            if (options.inline_io && !io.get_executor().running_in_this_thread())
             {
                 long budget_ms = timeout_ms > 0 ? timeout_ms + 250 : 250;
                 if (budget_ms > 2000)
                 {
                     budget_ms = 2000;
                 }
-                wait->cv.wait_for(lock, std::chrono::milliseconds(budget_ms), [&wait]() { return wait->remaining == 0; });
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
+                for (;;)
+                {
+                    {
+                        std::lock_guard<std::mutex> lock(wait->mutex);
+                        if (wait->remaining == 0)
+                        {
+                            break;
+                        }
+                    }
+                    if (std::chrono::steady_clock::now() >= deadline || io.poll() == 0)
+                    {
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                std::unique_lock<std::mutex> lock(wait->mutex);
+                if (wait->remaining > 0)
+                {
+                    long budget_ms = timeout_ms > 0 ? timeout_ms + 250 : 250;
+                    if (budget_ms > 2000)
+                    {
+                        budget_ms = 2000;
+                    }
+                    wait->cv.wait_for(lock, std::chrono::milliseconds(budget_ms), [&wait]() { return wait->remaining == 0; });
+                }
             }
         }
 

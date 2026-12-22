@@ -137,10 +137,10 @@ int main()
     const std::size_t budget = selenite::detect_cpu_budget();
     check(budget >= 1, "cpu budget is at least one");
 
-    check(selenite::resolve_auto_io_workers(1) == 1, "auto one-core budget returns one worker");
+    check(selenite::resolve_auto_io_workers(1) == 0, "auto one-core budget uses inline io");
     check(selenite::resolve_auto_io_workers(2) == 1, "auto two-core budget returns one worker");
     const std::size_t auto_workers = selenite::resolve_auto_io_workers(budget);
-    check(auto_workers >= 1 && auto_workers <= budget, "auto worker count stays within budget");
+    check(auto_workers <= budget && (budget == 1 ? auto_workers == 0 : auto_workers >= 1), "auto worker count stays within budget");
     check(selenite::resolve_auto_cpu_workers(1) == 0, "auto cpu pool disabled on one-core budget");
     check(selenite::resolve_auto_cpu_workers(2) == 0, "auto cpu pool disabled on two-core budget");
     check(selenite::resolve_auto_cpu_workers(4) == 2, "auto cpu pool uses two workers on four-core budget");
@@ -178,8 +178,11 @@ int main()
         verify_shard_threads(*runtime, 4, "four worker pool");
 
         error.clear();
-        check(!runtime->configure_io_threads(0, &error), "zero workers rejected");
-        check(!error.empty(), "zero worker error message present");
+        check(runtime->configure_io_threads(0, &error), "zero workers enables inline io");
+        check_workers(*runtime, 0, "inline io mode");
+        bool inline_ran = false;
+        asio::post(runtime->io_pool.primary_io(), [&inline_ran]() { inline_ran = true; });
+        check(runtime->io_pool.poll_inline() > 0 && inline_ran, "inline io polls on owner thread");
         error.clear();
         check(!runtime->configure_io_threads(selenite::k_max_io_workers + 1, &error), "too many workers rejected");
         check(!error.empty(), "too many worker error message present");
@@ -187,7 +190,8 @@ int main()
         check(!runtime->configure_io_threads(std::string("bogus"), &error), "non numeric override rejected");
         check(!error.empty(), "non numeric override error message present");
         error.clear();
-        check(!runtime->configure_io_threads(std::string("0"), &error), "zero string override rejected");
+        check(runtime->configure_io_threads(std::string("0"), &error), "zero string override accepted");
+        check_workers(*runtime, 0, "inline io string mode");
         error.clear();
         check(runtime->configure_io_threads(std::string("auto"), &error), "auto override accepted");
         check_workers(*runtime, auto_workers, "auto workers");

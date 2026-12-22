@@ -9,16 +9,16 @@ local function pump_until(predicate, timeout)
 end
 
 local function parse_worker_list()
-    local text = os.getenv("SELENITE_IO_THREADS") or "1,2,4"
+    local text = os.getenv("SELENITE_IO_THREADS") or "0,1,2,4"
     local out = {}
     for item in string.gmatch(text, "([^,]+)") do
         local value = tonumber(item)
-        if value ~= nil and value >= 1 then
+        if value ~= nil and value >= 0 then
             out[#out + 1] = math.floor(value)
         end
     end
     if #out == 0 then
-        out = { 1, 2, 4 }
+        out = { 0, 1, 2, 4 }
     end
     return out
 end
@@ -81,7 +81,6 @@ for _, workers in ipairs(parse_worker_list()) do
     check_stats(configured, workers, "configure io_threads=" .. tostring(workers))
     check_stats(selenite.runtime.stats(), workers, "stats io_threads=" .. tostring(workers))
 
-    expect_invalid_io_threads(0, "zero")
     expect_invalid_io_threads(-1, "negative")
     expect_invalid_io_threads(1.5, "fractional")
     expect_invalid_io_threads(65, "too large")
@@ -91,9 +90,11 @@ for _, workers in ipairs(parse_worker_list()) do
 
     local auto_config = selenite.runtime.configure({ io_threads = "auto" })
     assert(auto_config ~= nil, "configure io_threads=auto returned nil")
-    assert(type(auto_config.io_workers) == "number" and auto_config.io_workers >= 1, "auto io_workers invalid")
+    assert(type(auto_config.io_workers) == "number" and auto_config.io_workers >= 0, "auto io_workers invalid")
     assert(auto_config.io_workers <= auto_config.cpu_budget, "auto io_workers exceeds cpu_budget")
-    if auto_config.cpu_budget <= 2 then
+    if auto_config.cpu_budget <= 1 then
+        assert(auto_config.io_workers == 0, "auto should use inline mode on one-core budget")
+    elseif auto_config.cpu_budget <= 2 then
         assert(auto_config.io_workers == 1, "auto should use one worker on two-core budget")
     end
     check_stats(selenite.runtime.stats(), auto_config.io_workers, "stats after auto")
