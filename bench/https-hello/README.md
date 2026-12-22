@@ -48,10 +48,12 @@ Start one server, then run the load test against its port.
 | Go net/http | `go run ./servers/go-nethttp` |
 | Go fasthttp | `go run ./servers/go-fasthttp` |
 | Rust hyper | `cargo run --release --locked --manifest-path servers/rust-hyper/Cargo.toml` |
+| Rust hyper shards | `cargo run --release --locked --manifest-path servers/rust-hyper-shards/Cargo.toml` |
 | Selenite 1 worker | `$env:IO_WORKERS="1"; & $env:LUAJIT servers\selenite\server.lua` |
 | Selenite 4 workers | `$env:IO_WORKERS="4"; & $env:LUAJIT servers\selenite\server.lua` |
 
-Set `TOKIO_WORKERS` to override the default Tokio worker count.
+Set `TOKIO_WORKERS` to override the Tokio worker count.\
+`rust-hyper-shards` defaults to half the logical CPUs, clamped to 1-8.
 
 ## Load test
 

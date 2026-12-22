@@ -4,3 +4,4 @@ certs/
 node_modules/
 results/
 servers/rust-hyper/target/
+servers/rust-hyper-shards/target/
