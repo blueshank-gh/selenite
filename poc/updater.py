@@ -205,21 +205,49 @@ def needs_module(files):
     return False
 
 
+def sync_submodules(repo):
+    if not (Path(repo) / ".gitmodules").is_file():
+        return
+    run_command(["git", "-C", str(repo), "submodule", "sync", "--recursive"], timeout=120)
+    run_command(["git", "-C", str(repo), "submodule", "update", "--init", "--recursive", "--force"], timeout=600)
+
+
 def fast_forward(repo, sha, allow_reset):
+    previous = git_output(repo, ["rev-parse", "HEAD"], timeout=30, check=False)
     dirty = git_output(repo, ["status", "--porcelain", "--untracked-files=no"], check=False)
     if dirty:
         if not allow_reset:
             raise RuntimeError("repository has local changes")
         run_command(["git", "-C", str(repo), "reset", "--hard", sha], timeout=60)
+    else:
+        result = run_command(["git", "-C", str(repo), "merge", "--ff-only", sha], timeout=60, check=False)
+        if result.returncode != 0:
+            if allow_reset:
+                run_command(["git", "-C", str(repo), "reset", "--hard", sha], timeout=60)
+            else:
+                detail = (result.stderr or result.stdout or "").strip()
+                raise RuntimeError(f"fast-forward to {sha[:7]} failed: {detail[-300:]}")
+    try:
+        sync_submodules(repo)
+    except Exception:
+        if previous and previous != sha:
+            run_command(["git", "-C", str(repo), "reset", "--hard", previous], timeout=60, check=False)
+            try:
+                sync_submodules(repo)
+            except Exception:
+                pass
+        raise
+
+
+def restore_checkout(repo, sha):
+    result = run_command(["git", "-C", str(repo), "reset", "--hard", sha], timeout=60, check=False)
+    if result.returncode != 0:
+        log(f"rollback to {sha[:7]} failed")
         return
-    result = run_command(["git", "-C", str(repo), "merge", "--ff-only", sha], timeout=60, check=False)
-    if result.returncode == 0:
-        return
-    if allow_reset:
-        run_command(["git", "-C", str(repo), "reset", "--hard", sha], timeout=60)
-        return
-    detail = (result.stderr or result.stdout or "").strip()
-    raise RuntimeError(f"fast-forward to {sha[:7]} failed: {detail[-300:]}")
+    try:
+        sync_submodules(repo)
+    except Exception as error:
+        log(f"submodule rollback to {sha[:7]} failed: {sanitize_text(error)}")
 
 
 def sync_wiki(wiki_dir, wiki_url, target_sha):
@@ -684,7 +712,7 @@ def main():
                         try:
                             build_module(repo, args.build_target, destination)
                         except Exception:
-                            git_output(repo, ["reset", "--hard", old_sha], check=False)
+                            restore_checkout(repo, old_sha)
                             raise
                         new_module = {"path": str(destination), "source": "local", "sha": remote_sha}
                 else:
@@ -709,7 +737,7 @@ def main():
                 elif module_env.exists():
                     module_env.unlink()
                 if repo_changed:
-                    git_output(repo, ["reset", "--hard", old_sha], check=False)
+                    restore_checkout(repo, old_sha)
                 try:
                     restart_service(args.service, args.health_url)
                 except Exception:
