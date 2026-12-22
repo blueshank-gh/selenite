@@ -1875,22 +1875,21 @@ namespace selenite
             }
         }
 
-        void Http2Connection::on_writes_drained()
+        void Http2Connection::on_writes_drained(HttpConnection& conn)
         {
             assert_on_io();
-            auto conn = connection.lock();
-            if (!conn || conn->is_closed())
+            if (conn.is_closed())
             {
                 return;
             }
             if (close_after_write)
             {
-                conn->close_now(true);
+                conn.close_now(true);
                 return;
             }
             if ((peer_goaway || local_goaway) && streams.empty())
             {
-                conn->close_now(true);
+                conn.close_now(true);
             }
         }
 

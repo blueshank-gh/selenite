@@ -462,6 +462,7 @@ namespace selenite
             std::size_t server_stage_index = 0;
             std::vector<int> route_stages;
             int single_route_handler = LUA_NOREF;
+            bool single_route_handler_owned = true;
             std::size_t route_stage_index = 0;
             std::vector<int> route_error_stages;
             std::vector<int> error_stages;

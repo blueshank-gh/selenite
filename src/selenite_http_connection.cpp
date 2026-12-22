@@ -68,6 +68,7 @@ namespace selenite
             {
                 cached_limits = core->snapshot();
                 response_compression_enabled.store(cached_limits && cached_limits->compression, std::memory_order_relaxed);
+                action_scheduler = core->get_action_scheduler(io_context);
             }
         }
 
@@ -182,8 +183,76 @@ namespace selenite
             if (schedule)
             {
                 auto self = shared_from_this();
-                asio::post(io_context, [self]() { self->run_actions(); });
+                if (action_scheduler)
+                {
+                    action_scheduler->schedule(self);
+                }
+                else
+                {
+                    asio::post(io_context, [self]() { self->run_actions(); });
+                }
             }
+        }
+
+        void HttpActionScheduler::schedule(const std::shared_ptr<HttpConnection>& conn)
+        {
+            bool post_now = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                pending.push_back(conn);
+                if (!scheduled)
+                {
+                    scheduled = true;
+                    post_now = true;
+                }
+            }
+            if (post_now)
+            {
+                auto self = shared_from_this();
+                asio::post(io, [self = std::move(self)]() { self->drain(); });
+            }
+        }
+
+        void HttpActionScheduler::drain()
+        {
+            std::vector<std::shared_ptr<HttpConnection>> batch;
+            for (;;)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (pending.empty())
+                    {
+                        scheduled = false;
+                        pending.swap(batch);
+                        return;
+                    }
+                    batch.swap(pending);
+                }
+                for (auto& conn : batch)
+                {
+                    if (conn)
+                    {
+                        conn->run_actions();
+                    }
+                }
+                batch.clear();
+            }
+        }
+
+        std::shared_ptr<HttpActionScheduler> HttpServerCore::get_action_scheduler(asio::io_context& context)
+        {
+            std::lock_guard<std::mutex> lock(action_scheduler_mutex);
+            auto it = action_schedulers.find(&context);
+            if (it != action_schedulers.end())
+            {
+                if (auto existing = it->second.lock())
+                {
+                    return existing;
+                }
+            }
+            auto scheduler = std::make_shared<HttpActionScheduler>(context);
+            action_schedulers[&context] = scheduler;
+            return scheduler;
         }
 
         void HttpConnection::run_actions()
@@ -192,22 +261,25 @@ namespace selenite
             for (;;)
             {
                 ConnectionAction fn;
+                bool has_action = false;
                 {
                     std::lock_guard<std::mutex> lock(action_mutex);
+                    if (action_head < actions.size())
+                    {
+                        fn = std::move(actions[action_head]);
+                        ++action_head;
+                        has_action = true;
+                    }
                     if (action_head >= actions.size())
                     {
                         actions.clear();
                         action_head = 0;
                         action_scheduled = false;
-                        break;
                     }
-                    fn = std::move(actions[action_head]);
-                    ++action_head;
-                    if (action_head == actions.size())
-                    {
-                        actions.clear();
-                        action_head = 0;
-                    }
+                }
+                if (!has_action)
+                {
+                    break;
                 }
                 if (closed.load())
                 {
@@ -448,7 +520,15 @@ namespace selenite
                 }
                 if (take_count == 1)
                 {
-                    active_write = std::move(write_chunks.front());
+                    std::string& first = write_chunks.front();
+                    if (active_write.capacity() >= first.size())
+                    {
+                        active_write.assign(first.data(), first.size());
+                    }
+                    else
+                    {
+                        active_write = std::move(first);
+                    }
                 }
                 else
                 {
@@ -501,7 +581,14 @@ namespace selenite
                 return;
             }
             std::size_t chunk_size = active_write.size();
-            active_write = std::string();
+            if (active_write.capacity() > 64 * 1024)
+            {
+                active_write = std::string();
+            }
+            else
+            {
+                active_write.clear();
+            }
             write_offset = 0;
             std::size_t current = pending_write_bytes.load();
             if (current >= chunk_size)
@@ -553,10 +640,9 @@ namespace selenite
             {
                 return;
             }
-            auto current_protocol = protocol;
-            if (current_protocol)
+            if (HttpProtocol* current_protocol = protocol.get())
             {
-                current_protocol->on_writes_drained();
+                current_protocol->on_writes_drained(*this);
             }
         }
 
@@ -790,10 +876,9 @@ namespace selenite
             {
                 return;
             }
-            auto current_protocol = protocol;
-            if (current_protocol)
+            if (HttpProtocol* current_protocol = protocol.get())
             {
-                current_protocol->on_request_dispatched();
+                current_protocol->on_request_dispatched(*this);
             }
         }
 
@@ -854,7 +939,13 @@ namespace selenite
             {
                 return;
             }
-            auto conn = connection.lock();
+            std::shared_ptr<HttpConnection> hold;
+            HttpConnection* conn = active_connection;
+            if (!conn)
+            {
+                hold = connection.lock();
+                conn = hold.get();
+            }
             if (!conn)
             {
                 return;
@@ -889,23 +980,21 @@ namespace selenite
             }
         }
 
-        void Http1Connection::on_request_dispatched()
+        void Http1Connection::on_request_dispatched(HttpConnection& conn)
         {
-            auto conn = connection.lock();
-            if (!conn || conn->is_closed() || upgraded)
+            if (conn.is_closed() || upgraded)
             {
                 return;
             }
             if (is_waiting_response())
             {
-                start_wait_read();
+                start_wait_read(conn);
             }
         }
 
-        void Http1Connection::on_writes_drained()
+        void Http1Connection::on_writes_drained(HttpConnection& conn)
         {
-            auto conn = connection.lock();
-            if (!conn || conn->is_closed())
+            if (conn.is_closed())
             {
                 return;
             }
@@ -925,31 +1014,31 @@ namespace selenite
             auto stream_ptr = current_stream;
             if (stream_ptr->close_after_response || !stream_ptr->request_data.keep_alive || stream_ptr->request_data.upgrade)
             {
-                conn->close_now(true);
+                conn.close_now(true);
                 return;
             }
             stream_ptr->cancel_handler_timer();
             stream_ptr->waiting_response = false;
             monitor_read = false;
             stream_ptr->closed.store(true);
-            conn->unregister_stream(stream_ptr.get());
+            conn.unregister_stream(stream_ptr.get());
             current_stream.reset();
             if (stream_ptr->response_close_delimited)
             {
-                conn->close_now(true);
+                conn.close_now(true);
                 return;
             }
             parsing_paused = false;
             llhttp_resume(&parser);
             if (!incoming.empty())
             {
-                conn->arm_phase_close_timer(conn->max_header_timeout());
-                process_input();
+                conn.arm_phase_close_timer(conn.max_header_timeout());
+                process_input(conn);
             }
             else
             {
-                conn->arm_phase_close_timer(conn->keep_alive_timeout());
-                start_read();
+                conn.arm_phase_close_timer(conn.keep_alive_timeout());
+                start_read(conn);
             }
         }
 
@@ -990,7 +1079,7 @@ namespace selenite
                 }
                 if (is_waiting_response() && !conn->is_closed() && !upgraded)
                 {
-                    start_wait_read();
+                    start_wait_read(*conn);
                 }
                 return;
             }
@@ -1001,63 +1090,95 @@ namespace selenite
             }
             if (bytes == 0)
             {
-                start_read();
+                start_read(*conn);
                 return;
             }
             incoming.append(read_buffer.data(), bytes);
-            process_input();
+            process_input(*conn);
             if (is_waiting_response() && !conn->is_closed() && !upgraded && !reading)
             {
-                start_wait_read();
+                start_wait_read(*conn);
             }
         }
 
         void Http1Connection::start_read()
         {
             auto conn = connection.lock();
-            if (!conn || conn->is_closed() || reading || is_waiting_response() || upgraded)
+            if (!conn)
+            {
+                return;
+            }
+            start_read(*conn);
+        }
+
+        void Http1Connection::start_read(HttpConnection& conn)
+        {
+            if (conn.is_closed() || reading || is_waiting_response() || upgraded)
             {
                 return;
             }
             reading = true;
             monitor_read = false;
-            if (!conn->stream)
+            if (!conn.stream)
             {
-                conn->close_now(true);
+                conn.close_now(true);
                 return;
             }
             auto self = shared_from_this();
-            conn->stream->async_read_some(
+            conn.stream->async_read_some(
                 asio::buffer(read_buffer), [self](const asio::error_code& error, std::size_t bytes) { self->handle_read(error, bytes); });
         }
 
         void Http1Connection::start_wait_read()
         {
             auto conn = connection.lock();
-            if (!conn || conn->is_closed() || reading || !is_waiting_response() || upgraded)
+            if (!conn)
+            {
+                return;
+            }
+            start_wait_read(*conn);
+        }
+
+        void Http1Connection::start_wait_read(HttpConnection& conn)
+        {
+            if (conn.is_closed() || reading || !is_waiting_response() || upgraded)
             {
                 return;
             }
             reading = true;
             monitor_read = true;
-            if (!conn->stream)
+            if (!conn.stream)
             {
-                conn->close_now(true);
+                conn.close_now(true);
                 return;
             }
             auto self = shared_from_this();
-            conn->stream->async_read_some(
+            conn.stream->async_read_some(
                 asio::buffer(read_buffer), [self](const asio::error_code& error, std::size_t bytes) { self->handle_read(error, bytes); });
         }
 
-        void Http1Connection::process_input()
+        void Http1Connection::process_input(HttpConnection& conn)
         {
-            auto conn = connection.lock();
-            if (!conn || conn->is_closed() || is_waiting_response() || upgraded)
+            struct ActiveScope
+            {
+                HttpConnection*& slot;
+                HttpConnection* previous;
+                ActiveScope(HttpConnection*& slot, HttpConnection& value)
+                    : slot(slot)
+                    , previous(slot)
+                {
+                    slot = &value;
+                }
+                ~ActiveScope()
+                {
+                    slot = previous;
+                }
+            } active_scope(active_connection, conn);
+            if (conn.is_closed() || is_waiting_response() || upgraded)
             {
                 return;
             }
-            while (!incoming.empty() && !conn->is_closed() && !is_waiting_response() && !upgraded)
+            while (!incoming.empty() && !conn.is_closed() && !is_waiting_response() && !upgraded)
             {
                 const char* data = incoming.data();
                 std::size_t len = incoming.size();
@@ -1095,7 +1216,7 @@ namespace selenite
                         current_stream->reject_status = 400;
                         current_stream->reject_body = "bad request";
                     }
-                    current_stream->send_simple_error(*conn, current_stream->reject_status, current_stream->reject_body);
+                    current_stream->send_simple_error(conn, current_stream->reject_status, current_stream->reject_body);
                     return;
                 }
                 ensure_stream();
@@ -1103,12 +1224,12 @@ namespace selenite
                 {
                     return;
                 }
-                current_stream->send_simple_error(*conn, 400, "bad request");
+                current_stream->send_simple_error(conn, 400, "bad request");
                 return;
             }
-            if (!is_waiting_response() && !conn->is_closed() && !upgraded && incoming.empty())
+            if (!is_waiting_response() && !conn.is_closed() && !upgraded && incoming.empty())
             {
-                start_read();
+                start_read(conn);
             }
         }
 
@@ -1248,7 +1369,16 @@ namespace selenite
             {
                 return HPE_USER;
             }
-            return current_stream->on_message_complete(parser_ptr);
+            if (active_connection)
+            {
+                return current_stream->on_message_complete(parser_ptr, *active_connection);
+            }
+            auto conn = connection.lock();
+            if (!conn)
+            {
+                return HPE_PAUSED;
+            }
+            return current_stream->on_message_complete(parser_ptr, *conn);
         }
 
         HttpServerCore::HttpServerCore(asio::io_context& context, HttpServerOptions opts, HttpServer::Handler request_handler)

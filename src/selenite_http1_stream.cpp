@@ -172,6 +172,10 @@ namespace selenite
                 {
                     has_expect_header = true;
                 }
+                else if (header_name_is(header_name, "content-encoding"))
+                {
+                    has_content_encoding = true;
+                }
                 request_data.headers.emplace_back(std::move(header_name), std::move(header_value));
             }
             header_name.clear();
@@ -301,7 +305,7 @@ namespace selenite
             return 0;
         }
 
-        int Http1Stream::on_message_complete(llhttp_t* parser_ptr)
+        int Http1Stream::on_message_complete(llhttp_t* parser_ptr, HttpConnection& conn)
         {
             finalize_header();
             request_data.method = llhttp_method_name(static_cast<llhttp_method_t>(parser_ptr->method));
@@ -333,38 +337,29 @@ namespace selenite
                 reject_body = "invalid request target";
                 return HPE_USER;
             }
-            auto conn = lock_connection();
-            if (conn && conn->stream)
+            if (conn.stream)
             {
-                request_data.remote_addr = conn->stream->peer_address();
-                request_data.remote_port = conn->stream->peer_port();
-                request_data.secure = conn->stream->using_tls();
+                request_data.remote_addr = conn.stream->peer_address();
+                request_data.remote_port = conn.stream->peer_port();
+                request_data.secure = conn.stream->using_tls();
             }
-            if (conn)
-            {
-                conn->cancel_phase_timer();
-            }
+            conn.cancel_phase_timer();
             cancel_handler_timer();
-            dispatch_request();
+            dispatch_request(conn);
             return request_data.upgrade ? 0 : HPE_PAUSED;
         }
 
-        void Http1Stream::dispatch_request()
+        void Http1Stream::dispatch_request(HttpConnection& conn)
         {
-            auto conn = lock_connection();
-            if (!conn)
-            {
-                return;
-            }
-            auto core = conn->lock_server();
+            auto core = conn.lock_server();
             if (!core)
             {
-                send_simple_error(*conn, 503, "server unavailable");
+                send_simple_error(conn, 503, "server unavailable");
                 return;
             }
 #if SELENITE_HTTP_HAS_ZLIB
             RuntimeCpuPool* pool = core->options.cpu_pool;
-            if (pool != nullptr && pool->enabled())
+            if (has_content_encoding && pool != nullptr && pool->enabled())
             {
                 int plan_reject_status = 0;
                 std::string plan_reject_body;
@@ -388,20 +383,23 @@ namespace selenite
                 }
             }
 #endif
-            int reject_status = 0;
-            std::string reject_body;
-            if (!decode_request_body(request_data, request_limits, reject_status, reject_body))
+            if (has_content_encoding)
             {
-                waiting_response = true;
-                response_started = false;
-                response_finished = false;
-                HttpHeaderList reject_headers;
-                reject_headers.emplace_back("content-type", "text/plain");
-                exchange_send_internal(*conn, reject_status, reject_headers, reject_body);
-                notify_request_dispatched(*conn);
-                return;
+                int reject_status = 0;
+                std::string reject_body;
+                if (!decode_request_body(request_data, request_limits, reject_status, reject_body))
+                {
+                    waiting_response = true;
+                    response_started = false;
+                    response_finished = false;
+                    HttpHeaderList reject_headers;
+                    reject_headers.emplace_back("content-type", "text/plain");
+                    exchange_send_internal(conn, reject_status, reject_headers, reject_body);
+                    notify_request_dispatched(conn);
+                    return;
+                }
             }
-            dispatch_ready_request(*conn, core);
+            dispatch_ready_request(conn, core);
         }
 
         void Http1Stream::dispatch_ready_request(HttpConnection& conn, const std::shared_ptr<HttpServerCore>& core)
@@ -426,7 +424,8 @@ namespace selenite
             }
             if (!finished.load() && !closed.load() && timeout_ms > 0)
             {
-                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - dispatched_at).count();
+                const auto now = std::chrono::steady_clock::now();
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - dispatched_at).count();
                 const long remaining = timeout_ms - static_cast<long>(elapsed);
                 if (remaining <= 0)
                 {
@@ -434,7 +433,11 @@ namespace selenite
                 }
                 else
                 {
-                    arm_handler_timer(remaining);
+                    const std::uint64_t deadline = static_cast<std::uint64_t>(
+                                                       std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count())
+                        + static_cast<std::uint64_t>(remaining) * 1000000ull;
+                    handler_deadline_ns.store(deadline, std::memory_order_release);
+                    conn.note_handler_deadline(deadline);
                 }
             }
             notify_request_dispatched(conn);
@@ -588,19 +591,12 @@ namespace selenite
             }
         }
 
-        void Http1Stream::handle_send_action(HttpConnection& conn, int status, const HttpHeaderList& headers, const std::string& body)
+        void Http1Stream::prepare_send_payload(
+            int status, const HttpHeaderList& headers, const std::string& body, std::string& out, bool& suppress, bool& close_after)
         {
-            if (conn.is_closed() || !conn.is_stream_active(this) || response_started)
-            {
-                closed.store(true);
-                return;
-            }
-            response_started = true;
-            response_finished = true;
-            cancel_handler_timer();
-            bool no_body_status = (status >= 100 && status < 200) || status == 204 || status == 304;
-            bool is_head = request_data.method == "HEAD";
-            suppress_body = no_body_status || is_head;
+            const bool no_body_status = (status >= 100 && status < 200) || status == 204 || status == 304;
+            suppress = no_body_status || request_data.method == "HEAD";
+            close_after = !request_data.keep_alive || request_data.upgrade;
             bool has_content_length = false;
             bool has_transfer_encoding = false;
             bool has_connection = false;
@@ -623,21 +619,81 @@ namespace selenite
                     has_connection = true;
                     if (has_token(header.second, "close"))
                     {
-                        close_after_response = true;
+                        close_after = true;
                     }
                 }
             }
-            if (!request_data.keep_alive || request_data.upgrade)
+            build_response_head(
+                out, status, headers, has_content_length, has_transfer_encoding, has_connection, no_body_status ? 0 : body.size(), false,
+                close_after);
+            if (!suppress && !body.empty())
             {
-                close_after_response = true;
+                out.append(body);
             }
-            std::string head = build_response_head(
-                status, headers, has_content_length, has_transfer_encoding, has_connection, no_body_status ? 0 : body.size(), false);
-            if (!suppress_body && !body.empty())
+        }
+
+        void Http1Stream::apply_prepared_send(HttpConnection& conn, std::string wire, bool suppress, bool close_after)
+        {
+            if (conn.is_closed() || !conn.is_stream_active(this) || response_started)
             {
-                head.append(body);
+                closed.store(true);
+                return;
             }
-            conn.append_output(std::move(head));
+            response_started = true;
+            response_finished = true;
+            cancel_handler_timer();
+            suppress_body = suppress;
+            close_after_response = close_after;
+            if (!conn.writing && conn.write_chunks.empty() && conn.write_offset == 0)
+            {
+                conn.active_write = std::move(wire);
+                conn.pending_write_bytes += conn.active_write.size();
+                conn.start_write();
+            }
+            else
+            {
+                conn.append_output(std::move(wire));
+            }
+            conn.pending_write_done();
+        }
+
+        ConnectionAction Http1Stream::make_send_action(std::shared_ptr<HttpStream> self, int status, HttpHeaderList&& headers, std::string&& body)
+        {
+            std::string wire;
+            bool suppress = false;
+            bool close_after = false;
+            prepare_send_payload(status, headers, body, wire, suppress, close_after);
+            return [self = std::move(self), wire = std::move(wire), suppress, close_after](HttpConnection& conn) mutable {
+                static_cast<Http1Stream&>(*self).apply_prepared_send(conn, std::move(wire), suppress, close_after);
+            };
+        }
+
+        void Http1Stream::handle_send_action(HttpConnection& conn, int status, const HttpHeaderList& headers, const std::string& body)
+        {
+            if (conn.is_closed() || !conn.is_stream_active(this) || response_started)
+            {
+                closed.store(true);
+                return;
+            }
+            response_started = true;
+            response_finished = true;
+            cancel_handler_timer();
+            std::string out;
+            bool suppress = false;
+            bool close_after = false;
+            prepare_send_payload(status, headers, body, out, suppress, close_after);
+            suppress_body = suppress;
+            close_after_response = close_after;
+            if (!conn.writing && conn.write_chunks.empty() && conn.write_offset == 0)
+            {
+                conn.active_write = std::move(out);
+                conn.pending_write_bytes += conn.active_write.size();
+                conn.start_write();
+            }
+            else
+            {
+                conn.append_output(std::move(out));
+            }
             conn.pending_write_done();
         }
 
@@ -698,16 +754,17 @@ namespace selenite
                     close_after_response = true;
                 }
             }
-            std::string head = build_response_head(
-                status, headers, has_content_length, has_transfer_encoding, has_connection, 0, response_chunked || response_close_delimited);
+            std::string head;
+            build_response_head(
+                head, status, headers, has_content_length, has_transfer_encoding, has_connection, 0, response_chunked || response_close_delimited,
+                close_after_response);
             conn.append_output(std::move(head));
         }
 
-        std::string Http1Stream::build_response_head(
-            int status, const HttpHeaderList& headers, bool has_content_length, bool has_transfer_encoding, bool has_connection,
-            std::size_t body_length, bool streaming)
+        void Http1Stream::build_response_head(
+            std::string& out, int status, const HttpHeaderList& headers, bool has_content_length, bool has_transfer_encoding, bool has_connection,
+            std::size_t body_length, bool streaming, bool close_connection)
         {
-            std::string out;
             const bool no_body_status = (status >= 100 && status < 200) || status == 204 || status == 304;
             std::size_t reserve = 160;
             if (!streaming && !no_body_status)
@@ -718,7 +775,7 @@ namespace selenite
             {
                 reserve += header.first.size() + header.second.size() + 4;
             }
-            out.reserve(reserve);
+            out.reserve(out.size() + reserve);
             char number[32];
             out += "HTTP/1.1 ";
             auto status_result = std::to_chars(number, number + sizeof(number), status);
@@ -752,7 +809,7 @@ namespace selenite
             }
             if (!has_connection)
             {
-                if (close_after_response)
+                if (close_connection)
                 {
                     out += "Connection: close\r\n";
                 }
@@ -762,7 +819,6 @@ namespace selenite
                 }
             }
             out += "\r\n";
-            return out;
         }
 
         void Http1Stream::handle_write_chunk_action(HttpConnection& conn, std::string data)

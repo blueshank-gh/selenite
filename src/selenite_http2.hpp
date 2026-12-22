@@ -180,7 +180,7 @@ namespace selenite
 
             void start() override;
             void begin_shutdown(long timeout_ms) override;
-            void on_writes_drained() override;
+            void on_writes_drained(HttpConnection& conn) override;
             void on_connection_closed() override;
             void update_tunables(const HttpServerTunables& limits) override;
             void recompute_limits();

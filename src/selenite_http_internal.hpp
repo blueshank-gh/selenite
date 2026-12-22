@@ -110,6 +110,7 @@ namespace selenite
         struct HttpServerCore;
         struct HttpConnection;
         struct HttpStream;
+        struct HttpActionScheduler;
 
         using ConnectionAction = InlineCallback<void(HttpConnection&)>;
 
@@ -123,12 +124,14 @@ namespace selenite
                 (void)timeout_ms;
             }
 
-            virtual void on_request_dispatched()
+            virtual void on_request_dispatched(HttpConnection& conn)
             {
+                (void)conn;
             }
 
-            virtual void on_writes_drained()
+            virtual void on_writes_drained(HttpConnection& conn)
             {
+                (void)conn;
             }
 
             virtual void on_connection_closed()
@@ -208,6 +211,7 @@ namespace selenite
             virtual void complete_request_decode(RequestDecodeOutcome outcome, std::string& decoded, std::size_t compressed_size) = 0;
 
         protected:
+            virtual ConnectionAction make_send_action(std::shared_ptr<HttpStream> self, int status, HttpHeaderList&& headers, std::string&& body);
             virtual void handle_send_action(HttpConnection& conn, int status, const HttpHeaderList& headers, const std::string& body) = 0;
             virtual void handle_start_stream_action(HttpConnection& conn, int status, const HttpHeaderList& headers) = 0;
             virtual void handle_write_chunk_action(HttpConnection& conn, std::string data) = 0;
@@ -255,6 +259,7 @@ namespace selenite
             bool connection_upgrade = false;
             bool has_upgrade = false;
             bool has_expect_header = false;
+            bool has_content_encoding = false;
             bool has_transfer_encoding = false;
             bool content_length_valid = true;
             bool body_expected = false;
@@ -285,9 +290,9 @@ namespace selenite
             bool on_header_value(const char* at, std::size_t len);
             int on_headers_complete(llhttp_t* parser_ptr);
             int on_body(const char* at, std::size_t len);
-            int on_message_complete(llhttp_t* parser_ptr);
+            int on_message_complete(llhttp_t* parser_ptr, HttpConnection& conn);
 
-            void dispatch_request();
+            void dispatch_request(HttpConnection& conn);
             void dispatch_ready_request(HttpConnection& conn, const std::shared_ptr<HttpServerCore>& core);
             void complete_request_decode(RequestDecodeOutcome outcome, std::string& decoded, std::size_t compressed_size) override;
             void exchange_send_internal(HttpConnection& conn, int status, const HttpHeaderList& headers, const std::string& body);
@@ -297,6 +302,7 @@ namespace selenite
             void notify_request_dispatched(HttpConnection& conn);
 
         protected:
+            ConnectionAction make_send_action(std::shared_ptr<HttpStream> self, int status, HttpHeaderList&& headers, std::string&& body) override;
             void handle_send_action(HttpConnection& conn, int status, const HttpHeaderList& headers, const std::string& body) override;
             void handle_start_stream_action(HttpConnection& conn, int status, const HttpHeaderList& headers) override;
             void handle_write_chunk_action(HttpConnection& conn, std::string data) override;
@@ -310,9 +316,12 @@ namespace selenite
             void handle_start_stream_impl(HttpConnection& conn, int status, const HttpHeaderList& headers);
             void handle_write_chunk_impl(HttpConnection& conn, std::string data);
             void start_stream_from_exchange(HttpConnection& conn);
-            std::string build_response_head(
-                int status, const HttpHeaderList& headers, bool has_content_length, bool has_transfer_encoding, bool has_connection,
-                std::size_t body_length, bool streaming);
+            void prepare_send_payload(
+                int status, const HttpHeaderList& headers, const std::string& body, std::string& out, bool& suppress, bool& close_after);
+            void apply_prepared_send(HttpConnection& conn, std::string wire, bool suppress, bool close_after);
+            void build_response_head(
+                std::string& out, int status, const HttpHeaderList& headers, bool has_content_length, bool has_transfer_encoding, bool has_connection,
+                std::size_t body_length, bool streaming, bool close_connection);
             std::string to_hex(std::size_t value);
         };
 
@@ -327,20 +336,23 @@ namespace selenite
             bool monitor_read = false;
             bool upgraded = false;
             bool parsing_paused = false;
+            HttpConnection* active_connection = nullptr;
 
             explicit Http1Connection(std::weak_ptr<HttpConnection> conn);
             void start() override;
             void begin_shutdown(long timeout_ms) override;
-            void on_request_dispatched() override;
-            void on_writes_drained() override;
+            void on_request_dispatched(HttpConnection& conn) override;
+            void on_writes_drained(HttpConnection& conn) override;
             void on_connection_closed() override;
 
             bool is_waiting_response() const;
             void ensure_stream();
             void handle_read(const asio::error_code& error, std::size_t bytes);
             void start_read();
+            void start_read(HttpConnection& conn);
             void start_wait_read();
-            void process_input();
+            void start_wait_read(HttpConnection& conn);
+            void process_input(HttpConnection& conn);
             void complete_upgrade();
 
             void on_message_begin();
@@ -376,6 +388,7 @@ namespace selenite
             std::size_t action_head = 0;
             std::mutex action_mutex;
             std::vector<ConnectionAction> actions;
+            std::shared_ptr<HttpActionScheduler> action_scheduler;
 
             mutable std::mutex streams_mutex;
             std::shared_ptr<HttpStream> sole_stream;
@@ -443,6 +456,8 @@ namespace selenite
             std::mutex connections_mutex;
             std::unordered_set<std::shared_ptr<HttpConnection>> connections;
             std::atomic<std::size_t> active_connections{ 0 };
+            std::mutex action_scheduler_mutex;
+            std::unordered_map<asio::io_context*, std::weak_ptr<HttpActionScheduler>> action_schedulers;
             std::mutex upgraded_mutex;
             std::vector<std::weak_ptr<SocketStream>> upgraded_streams;
 
@@ -450,6 +465,7 @@ namespace selenite
             ~HttpServerCore();
 
             std::shared_ptr<const HttpServerTunables> snapshot() const;
+            std::shared_ptr<HttpActionScheduler> get_action_scheduler(asio::io_context& context);
             bool configure(const HttpServerTunablesPatch& patch, std::string& error_code);
             void add_connection(const std::shared_ptr<HttpConnection>& conn);
             void remove_connection(const HttpConnection* raw);
@@ -462,6 +478,22 @@ namespace selenite
             void on_timeout_sweep(const asio::error_code& error);
             asio::steady_timer timeout_sweep_timer;
             std::atomic<bool> timeout_sweeper_running{ false };
+        };
+
+        struct HttpActionScheduler : std::enable_shared_from_this<HttpActionScheduler>
+        {
+            asio::io_context& io;
+            std::mutex mutex;
+            std::vector<std::shared_ptr<HttpConnection>> pending;
+            bool scheduled = false;
+
+            explicit HttpActionScheduler(asio::io_context& context)
+                : io(context)
+            {
+            }
+
+            void schedule(const std::shared_ptr<HttpConnection>& conn);
+            void drain();
         };
 
         struct ResponseCompressJob final : RuntimeCpuJob

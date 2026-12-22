@@ -359,12 +359,9 @@ namespace selenite
                 exchange->send(503, {}, "no runtime");
                 return;
             }
-            auto data = std::make_shared<HttpRequestData>();
-            fill_http_request_data(exchange->request(), *data);
             HttpRequestEvent event;
             event.target = make_event_target(*state);
             event.exchange = exchange;
-            event.data = data;
             if (!rt->post_event(make_stabilized_event(std::move(event))))
             {
                 exchange->send(503, {}, "runtime queue full");
@@ -374,11 +371,17 @@ namespace selenite
         bool HttpServerState::dispatch_event(Runtime& runtime, const std::shared_ptr<AuxHandle>& self, EventPayload& payload, lua_State* L)
         {
             auto* event = std::get_if<HttpRequestEvent>(&payload);
-            if (!event || !event->exchange || !event->data)
+            if (!event || !event->exchange)
             {
                 return false;
             }
-            dispatch_http_request_owner(L, std::static_pointer_cast<HttpServerState>(self), event->exchange, event->data);
+            std::shared_ptr<HttpRequestData> data = event->data;
+            if (!data)
+            {
+                data = std::make_shared<HttpRequestData>();
+                fill_http_request_data(event->exchange->request(), *data);
+            }
+            dispatch_http_request_owner(L, std::static_pointer_cast<HttpServerState>(self), event->exchange, data);
             return true;
         }
 

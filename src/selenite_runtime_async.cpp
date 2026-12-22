@@ -1568,11 +1568,16 @@ namespace selenite
         std::function<void(lua_State*, const std::string&, const std::string&)> on_error)
     {
         const int base_top = lua_gettop(L);
+        const int restored_top = nargs >= 0 ? base_top - nargs - 1 : base_top;
         lua_State* co = lua_newthread(L);
-        int coroutine_ref = luaL_ref(L, LUA_REGISTRYINDEX);
         if (nargs >= 0)
         {
-            lua_xmove(L, co, nargs + 1);
+            const int first = base_top - nargs;
+            for (int i = 0; i <= nargs; ++i)
+            {
+                lua_pushvalue(L, first + i);
+                lua_xmove(L, co, 1);
+            }
         }
         int status = resume_coroutine(co, nargs);
         if (status == 0)
@@ -1591,7 +1596,7 @@ namespace selenite
                 }
                 lua_settop(L, top);
             }
-            unref_ref(L, coroutine_ref);
+            lua_settop(L, restored_top);
             return nullptr;
         }
         if (status != LUA_YIELD)
@@ -1615,9 +1620,11 @@ namespace selenite
             {
                 report_callback_error(L, "task", traceback.empty() ? message : traceback);
             }
-            unref_ref(L, coroutine_ref);
+            lua_settop(L, restored_top);
             return nullptr;
         }
+        int coroutine_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+        lua_settop(L, restored_top);
         auto task = std::make_shared<TaskState>();
         task->id = next_task_id++;
         task->runtime = shared_from_this();

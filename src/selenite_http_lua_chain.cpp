@@ -161,8 +161,12 @@ namespace selenite
                 unref_ref(L, ref);
             }
             chain->route_stages.clear();
-            unref_ref(L, chain->single_route_handler);
+            if (chain->single_route_handler_owned)
+            {
+                unref_ref(L, chain->single_route_handler);
+            }
             chain->single_route_handler = LUA_NOREF;
+            chain->single_route_handler_owned = true;
             for (auto& ref : chain->route_error_stages)
             {
                 unref_ref(L, ref);
@@ -180,6 +184,8 @@ namespace selenite
             chain->completion_hooks.clear();
             chain->active_stage.reset();
             chain->active_task.reset();
+            chain->exchange.reset();
+            chain->data.reset();
         }
 
         void cancel_http_chain(lua_State* L, const std::shared_ptr<HttpChainState>& chain)
@@ -245,6 +251,7 @@ namespace selenite
             response.started = true;
             response.finished = true;
             response.exchange->send(status, response.headers, response.body);
+            response.exchange.reset();
         }
 
         void http_chain_run_next_hook(lua_State* L, const std::shared_ptr<HttpChainState>& chain)
@@ -903,33 +910,41 @@ namespace selenite
                         chain->route_error_stages.push_back(copied);
                     }
                 }
-                int handler = copy_lua_handler(L, matched->ref);
-                if (handler == LUA_NOREF)
-                {
-                    response.finished = true;
-                    if (chain->exchange)
-                    {
-                        chain->exchange->send(500, {}, "internal server error");
-                    }
-                    http_chain_finish(L, chain);
-                    return;
-                }
                 if (chain->route_stages.empty())
                 {
-                    chain->single_route_handler = handler;
+                    if (matched->ref == LUA_NOREF || matched->ref == LUA_REFNIL)
+                    {
+                        response.finished = true;
+                        if (chain->exchange)
+                        {
+                            chain->exchange->send(500, {}, "internal server error");
+                        }
+                        http_chain_finish(L, chain);
+                        return;
+                    }
+                    chain->single_route_handler = matched->ref;
+                    chain->single_route_handler_owned = false;
                 }
                 else
                 {
+                    int handler = copy_lua_handler(L, matched->ref);
+                    if (handler == LUA_NOREF)
+                    {
+                        response.finished = true;
+                        if (chain->exchange)
+                        {
+                            chain->exchange->send(500, {}, "internal server error");
+                        }
+                        http_chain_finish(L, chain);
+                        return;
+                    }
                     chain->route_stages.push_back(handler);
                 }
             }
             else if (chain->server->on_request_ref != LUA_NOREF && chain->server->on_request_ref != LUA_REFNIL)
             {
-                int handler = copy_lua_handler(L, chain->server->on_request_ref);
-                if (handler != LUA_NOREF)
-                {
-                    chain->single_route_handler = handler;
-                }
+                chain->single_route_handler = chain->server->on_request_ref;
+                chain->single_route_handler_owned = false;
             }
             if (chain->route_stages.empty() && chain->single_route_handler == LUA_NOREF)
             {

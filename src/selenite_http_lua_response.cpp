@@ -277,6 +277,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return false;
             }
+            response->exchange.reset();
             return true;
         }
 

@@ -42,6 +42,13 @@ namespace selenite
             return send_impl(status, std::move(headers), std::move(body));
         }
 
+        ConnectionAction HttpStream::make_send_action(std::shared_ptr<HttpStream> self, int status, HttpHeaderList&& headers, std::string&& body)
+        {
+            return [self = std::move(self), status, headers = std::move(headers), body = std::move(body)](HttpConnection& c) mutable {
+                self->handle_send_action(c, status, headers, body);
+            };
+        }
+
         bool HttpStream::send_impl(int status, HttpHeaderList headers, std::string body)
         {
             if (closed.load() || started.load() || finished.load())
@@ -93,9 +100,7 @@ namespace selenite
                     return true;
                 }
                 auto self = std::static_pointer_cast<HttpStream>(shared_from_this());
-                conn->post_action([self, status, headers = std::move(headers), body = std::move(body)](HttpConnection& c) mutable {
-                    self->handle_send_action(c, status, headers, body);
-                });
+                conn->post_action(make_send_action(std::move(self), status, std::move(headers), std::move(body)));
                 return true;
             }
             int final_status = status;
@@ -157,8 +162,7 @@ namespace selenite
             started.store(true);
             finished.store(true);
             auto self = std::static_pointer_cast<HttpStream>(shared_from_this());
-            conn->post_action([self, final_status, final_headers = std::move(final_headers), final_body = std::move(final_body)](
-                                  HttpConnection& c) mutable { self->handle_send_action(c, final_status, final_headers, final_body); });
+            conn->post_action(make_send_action(std::move(self), final_status, std::move(final_headers), std::move(final_body)));
             return true;
         }
 
