@@ -1179,17 +1179,20 @@ namespace selenite
             {
                 HttpConnection*& slot;
                 HttpConnection* previous;
+
                 ActiveScope(HttpConnection*& slot, HttpConnection& value)
                     : slot(slot)
                     , previous(slot)
                 {
                     slot = &value;
                 }
+
                 ~ActiveScope()
                 {
                     slot = previous;
                 }
             } active_scope(active_connection, conn);
+
             if (conn.is_closed() || is_waiting_response() || upgraded)
             {
                 return;
