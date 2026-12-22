@@ -31,7 +31,8 @@ permissions:
   contents: read
 
 env:
-  VCPKG_CACHE_VERSION: "1"
+  VCPKG_CACHE_VERSION: "2"
+  VCPKG_COMMIT: "0cd8f102740ded67d1f23db399054666f3b95c90"
   COMPILER_CACHE_VERSION: "1"
 
 concurrency:
@@ -283,7 +284,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 75
     env:
-      VCPKG_CACHE_VERSION: "1"
+      VCPKG_CACHE_VERSION: "2"
       COMPILER_CACHE_VERSION: "1"
       SCCACHE_DIR: ${{ github.workspace }}/.sccache
       SCCACHE_CACHE_SIZE: 150M
@@ -308,6 +309,28 @@ jobs:
           "SELENITE_SODIUM=$sodium" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "SELENITE_RTC=$rtc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Prepare pinned vcpkg
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "vcpkg-pinned"
+          if (-not (Test-Path -LiteralPath (Join-Path $root "vcpkg.exe"))) {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+            git init -q $root
+            git -C $root remote add origin https://github.com/microsoft/vcpkg.git
+            git -C $root fetch -q --depth 1 origin $env:VCPKG_COMMIT
+            git -C $root checkout -q --detach FETCH_HEAD
+            Push-Location $root
+            try {
+              & .\bootstrap-vcpkg.bat -disableMetrics
+            } finally {
+              Pop-Location
+            }
+            if ($LASTEXITCODE -ne 0) {
+              throw "vcpkg bootstrap failed with exit code $LASTEXITCODE"
+            }
+          }
+          "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Restore vcpkg cache
         id: vcpkg-cache
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
@@ -321,9 +344,9 @@ jobs:
       - name: Install dependencies
         shell: pwsh
         run: |
-          $root = $env:VCPKG_INSTALLATION_ROOT
+          $root = $env:VCPKG_ROOT
           if (-not $root) {
-            $root = "C:\vcpkg"
+            throw "VCPKG_ROOT was not set"
           }
           $cache = (Join-Path $env:GITHUB_WORKSPACE ".vcpkg-cache").Replace("\", "/")
           New-Item -ItemType Directory -Path $cache -Force | Out-Null
@@ -337,6 +360,12 @@ jobs:
           & "$root\vcpkg.exe" @vcpkgArgs
           if ($LASTEXITCODE -ne 0) {
             throw "vcpkg install failed with exit code $LASTEXITCODE"
+          }
+          $openssl = (& "$root\vcpkg.exe" list openssl) -join "`n"
+          if ($env:SELENITE_TLS -eq "ON" -or $env:SELENITE_RTC -eq "ON") {
+            if ($openssl -notmatch 'openssl:\S+\s+3\.5\.10(?:\s|#|$)') {
+              throw "expected OpenSSL 3.5.10 from vcpkg, got: $openssl"
+            }
           }
           "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
@@ -523,7 +552,7 @@ jobs:
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     env:
-      VCPKG_CACHE_VERSION: "1"
+      VCPKG_CACHE_VERSION: "2"
       COMPILER_CACHE_VERSION: "1"
       LUAJIT_COMMIT: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -587,10 +616,13 @@ jobs:
             fi
           fi
           sudo apt-get install -y $packages
-          vcpkg_root="${VCPKG_INSTALLATION_ROOT:-}"
-          if [ -z "$vcpkg_root" ] || [ ! -x "$vcpkg_root/vcpkg" ]; then
-            vcpkg_root="$RUNNER_TEMP/vcpkg"
-            git clone --depth 1 https://github.com/microsoft/vcpkg "$vcpkg_root"
+          vcpkg_root="$RUNNER_TEMP/vcpkg-pinned"
+          if [ ! -x "$vcpkg_root/vcpkg" ]; then
+            rm -rf "$vcpkg_root"
+            git init -q "$vcpkg_root"
+            git -C "$vcpkg_root" remote add origin https://github.com/microsoft/vcpkg
+            git -C "$vcpkg_root" fetch -q --depth 1 origin "$VCPKG_COMMIT"
+            git -C "$vcpkg_root" checkout -q --detach FETCH_HEAD
             "$vcpkg_root/bootstrap-vcpkg.sh" -disableMetrics
           fi
           cache="$GITHUB_WORKSPACE/.vcpkg-cache"
@@ -609,6 +641,15 @@ jobs:
             ports+=("libdatachannel")
           fi
           "$vcpkg_root/vcpkg" install "${ports[@]}" --triplet "$triplet" --clean-after-build
+          openssl_list=$("$vcpkg_root/vcpkg" list openssl)
+          if [ -n "$openssl_list" ] && ! printf '%s\n' "$openssl_list" | grep -Eq 'openssl:[^ ]+[[:space:]]+3\.5\.10([[:space:]#]|$)'; then
+            echo "expected OpenSSL 3.5.10 from vcpkg, got: $openssl_list" >&2
+            exit 1
+          fi
+          if [ "$SELENITE_TLS" = "ON" ] && [ -z "$openssl_list" ]; then
+            echo "OpenSSL was not installed by vcpkg" >&2
+            exit 1
+          fi
           prefix="$vcpkg_root/installed/$triplet"
           echo "SELENITE_CURL_ROOT=$prefix" >> "$GITHUB_ENV"
           echo "SELENITE_OPENSSL_ROOT=$prefix" >> "$GITHUB_ENV"
@@ -793,7 +834,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     env:
-      VCPKG_CACHE_VERSION: "1"
+      VCPKG_CACHE_VERSION: "2"
       COMPILER_CACHE_VERSION: "1"
       LUAJIT_COMMIT: b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -843,16 +884,24 @@ jobs:
             cmake ninja-build ccache pkg-config autoconf autoconf-archive automake libtool \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user-static binfmt-support
           export VCPKG_FORCE_SYSTEM_BINARIES=1
-          vcpkg_root="${VCPKG_INSTALLATION_ROOT:-}"
-          if [ -z "$vcpkg_root" ] || [ ! -x "$vcpkg_root/vcpkg" ]; then
-            vcpkg_root="$RUNNER_TEMP/vcpkg"
-            git clone --depth 1 https://github.com/microsoft/vcpkg "$vcpkg_root"
+          vcpkg_root="$RUNNER_TEMP/vcpkg-pinned"
+          if [ ! -x "$vcpkg_root/vcpkg" ]; then
+            rm -rf "$vcpkg_root"
+            git init -q "$vcpkg_root"
+            git -C "$vcpkg_root" remote add origin https://github.com/microsoft/vcpkg
+            git -C "$vcpkg_root" fetch -q --depth 1 origin "$VCPKG_COMMIT"
+            git -C "$vcpkg_root" checkout -q --detach FETCH_HEAD
             "$vcpkg_root/bootstrap-vcpkg.sh" -disableMetrics
           fi
           cache="$GITHUB_WORKSPACE/.vcpkg-cache"
           mkdir -p "$cache"
           export VCPKG_BINARY_SOURCES="clear;files,$cache,readwrite"
           "$vcpkg_root/vcpkg" install "curl[core,http2]" brotli zstd libsodium libdatachannel --triplet arm-linux --clean-after-build
+          openssl_list=$("$vcpkg_root/vcpkg" list openssl)
+          if [ -z "$openssl_list" ] || ! printf '%s\n' "$openssl_list" | grep -Eq 'openssl:[^ ]+[[:space:]]+3\.5\.10([[:space:]#]|$)'; then
+            echo "expected OpenSSL 3.5.10 from vcpkg, got: $openssl_list" >&2
+            exit 1
+          fi
           prefix="$vcpkg_root/installed/arm-linux"
           echo "SELENITE_CURL_ROOT=$prefix" >> "$GITHUB_ENV"
           echo "SELENITE_OPENSSL_ROOT=$prefix" >> "$GITHUB_ENV"

@@ -1,8 +1,0 @@
-name: asio (standalone)
-version: 1.39.0
-tag: asio-1-39-0
-commit: d71c2ba8c14cc01f172439baea8caaf46492e4db
-url: https://github.com/chriskohlhoff/asio
-license: Boost Software License 1.0
-license_file: LICENSE_1_0.txt
-copying_file: COPYING

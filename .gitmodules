@@ -2,3 +2,11 @@
 	path = third_party/dyn_sol
 	url = https://github.com/blueshank-gh/dyn_sol.git
 	branch = develop
+[submodule "third_party/asio"]
+	path = third_party/asio
+	url = https://github.com/chriskohlhoff/asio.git
+	shallow = true
+[submodule "third_party/nlohmann_json"]
+	path = third_party/nlohmann_json
+	url = https://github.com/nlohmann/json.git
+	shallow = true
