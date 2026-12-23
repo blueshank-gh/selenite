@@ -536,7 +536,12 @@ if(SELENITE_ENABLE_SODIUM)
 endif()
 
 function(selenite_add_target target lua_define lua_includedir)
-    add_library(${target} SHARED
+    if(LUNAPACK_BUNDLED)
+        set(_selenite_target_type OBJECT)
+    else()
+        set(_selenite_target_type SHARED)
+    endif()
+    add_library(${target} ${_selenite_target_type}
         src/entry_point.cpp
         src/selenite_binding.cpp
         src/selenite_runtime.cpp
@@ -635,17 +640,21 @@ function(selenite_add_target target lua_define lua_includedir)
     endif()
 
     set_target_properties(${target} PROPERTIES
-        OUTPUT_NAME "${target}_${SELENITE_ARCH}"
-        PREFIX ""
-        RUNTIME_OUTPUT_DIRECTORY "${SELENITE_OUTPUT_DIR}"
-        LIBRARY_OUTPUT_DIRECTORY "${SELENITE_OUTPUT_DIR}"
-        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/$<CONFIG>"
-        PDB_OUTPUT_DIRECTORY "${SELENITE_OUTPUT_DIR}"
         CXX_VISIBILITY_PRESET hidden
         C_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN YES
         POSITION_INDEPENDENT_CODE ON
     )
+    if(NOT _selenite_target_type STREQUAL "OBJECT")
+        set_target_properties(${target} PROPERTIES
+            OUTPUT_NAME "${target}_${SELENITE_ARCH}"
+            PREFIX ""
+            RUNTIME_OUTPUT_DIRECTORY "${SELENITE_OUTPUT_DIR}"
+            LIBRARY_OUTPUT_DIRECTORY "${SELENITE_OUTPUT_DIR}"
+            ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/$<CONFIG>"
+            PDB_OUTPUT_DIRECTORY "${SELENITE_OUTPUT_DIR}"
+        )
+    endif()
 
     if(MSVC AND SELENITE_MSVC_STATIC_RUNTIME)
         set_property(TARGET ${target} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -717,6 +726,7 @@ function(selenite_add_target target lua_define lua_includedir)
     if(UNIX AND NOT APPLE)
         target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS})
         target_link_options(${target} PRIVATE "-Wl,--exclude-libs,ALL")
+        target_link_options(${target} PRIVATE "$<$<CONFIG:Release>:-Wl,-s>")
         if(SELENITE_ARCH STREQUAL "linuxarm")
             find_library(SELENITE_ATOMIC_LIBRARY NAMES atomic)
             if(SELENITE_ATOMIC_LIBRARY)
@@ -738,10 +748,10 @@ selenite_add_target(selenite_vjit DYN_SOL_USE_LUAJIT lua/jit)
 selenite_add_target(selenite_vluau DYN_SOL_USE_LUAU lua/luau)
 
 include(CTest)
-if(BUILD_TESTING)
+if(BUILD_TESTING AND NOT LUNAPACK_BUNDLED)
     add_subdirectory(tests)
 endif()
 
-if(SELENITE_BUILD_BENCHMARKS)
+if(SELENITE_BUILD_BENCHMARKS AND NOT LUNAPACK_BUNDLED)
     add_subdirectory(tools/bench)
 endif()
