@@ -321,25 +321,5 @@ namespace selenite
             return true;
         }
 
-        bool header_name_is(const std::string& name, const char* lower)
-        {
-            if (name.size() != std::strlen(lower))
-            {
-                return false;
-            }
-            for (std::size_t i = 0; i < name.size(); ++i)
-            {
-                char c = name[i];
-                if (c >= 'A' && c <= 'Z')
-                {
-                    c = static_cast<char>(c - 'A' + 'a');
-                }
-                if (c != lower[i])
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
     } // namespace http_detail
 } // namespace selenite

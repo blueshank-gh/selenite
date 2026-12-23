@@ -276,7 +276,7 @@ namespace selenite
             }
             response.started = true;
             response.finished = true;
-            response.exchange->send(status, response.headers, response.body);
+            response.exchange->send_direct(status, response.headers.data(), response.headers.size(), response.body);
             response.exchange.reset();
         }
 
@@ -567,7 +567,7 @@ namespace selenite
 
         void http_chain_launch_stage(
             lua_State* L, const std::shared_ptr<HttpChainState>& chain, int stage_ref, HttpStageKind kind, bool error_stage, bool route_phase,
-            std::size_t index)
+            std::size_t index, int handler_arity = -1, bool handler_vararg = true)
         {
             if (!chain || chain->cancelled || chain->refs_released)
             {
@@ -609,13 +609,24 @@ namespace selenite
                 lua_rawgeti(L, LUA_REGISTRYINDEX, chain->res_ref);
                 push_http_next(L, chain, stage_id);
             }
+            else if (handler_arity >= 0 && !handler_vararg && handler_arity < 3)
+            {
+                if (handler_arity >= 1)
+                {
+                    lua_rawgeti(L, LUA_REGISTRYINDEX, chain->req_ref);
+                }
+                if (handler_arity >= 2)
+                {
+                    lua_rawgeti(L, LUA_REGISTRYINDEX, chain->res_ref);
+                }
+            }
             else
             {
                 lua_rawgeti(L, LUA_REGISTRYINDEX, chain->req_ref);
                 lua_rawgeti(L, LUA_REGISTRYINDEX, chain->res_ref);
                 push_http_next(L, chain, stage_id);
             }
-            int nargs = error_stage ? 4 : 3;
+            int nargs = error_stage ? 4 : ((handler_arity >= 0 && !handler_vararg && handler_arity < 3) ? handler_arity : 3);
             auto on_complete = [chain, kind, error_stage, route_phase, index, stage_id](lua_State* L, lua_State*) {
                 if (!chain->active_stage_valid || chain->active_stage_id != stage_id)
                 {
@@ -813,7 +824,9 @@ namespace selenite
                     http_chain_no_response(L, chain, HttpStageKind::Handler);
                     return;
                 }
-                http_chain_launch_stage(L, chain, chain->single_route_handler, HttpStageKind::Handler, false, true, 0);
+                http_chain_launch_stage(
+                    L, chain, chain->single_route_handler, HttpStageKind::Handler, false, true, 0, chain->single_route_handler_arity,
+                    chain->single_route_handler_vararg);
                 return;
             }
             const std::vector<int>& refs = route_phase ? chain->route_stages : chain->server_stages;
@@ -951,6 +964,8 @@ namespace selenite
                     }
                     chain->single_route_handler = matched->ref;
                     chain->single_route_handler_owned = false;
+                    chain->single_route_handler_arity = matched->handler_arity;
+                    chain->single_route_handler_vararg = matched->handler_vararg;
                 }
                 else
                 {
@@ -972,6 +987,8 @@ namespace selenite
             {
                 chain->single_route_handler = chain->server->on_request_ref;
                 chain->single_route_handler_owned = false;
+                chain->single_route_handler_arity = -1;
+                chain->single_route_handler_vararg = true;
             }
             if (chain->route_stages.empty() && chain->single_route_handler == LUA_NOREF)
             {

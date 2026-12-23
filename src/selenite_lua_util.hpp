@@ -144,7 +144,7 @@ namespace selenite
 #endif
         }
 
-        inline int lua_arity_from_debug(lua_State* L, int func_index)
+        inline int lua_arity_from_debug(lua_State* L, int func_index, bool* is_vararg = nullptr)
         {
             int top = lua_gettop(L);
             lua_getglobal(L, "debug");
@@ -180,6 +180,16 @@ namespace selenite
                         if (lua_type(L, -1) == LUA_TNUMBER)
                         {
                             nparams = static_cast<int>(lua_tointeger(L, -1));
+                        }
+                        lua_pop(L, 1);
+                        if (is_vararg != nullptr)
+                        {
+                            lua_getfield(L, -1, "isvararg");
+                            if (lua_isboolean(L, -1))
+                            {
+                                *is_vararg = lua_toboolean(L, -1) != 0;
+                            }
+                            lua_pop(L, 1);
                         }
                         lua_settop(L, top);
                         return nparams;
@@ -290,9 +300,13 @@ namespace selenite
         }
 #endif
 
-        inline int lua_function_arity(lua_State* L, int func_index)
+        inline int lua_function_arity(lua_State* L, int func_index, bool* is_vararg = nullptr)
         {
-            int nparams = lua_arity_from_debug(L, func_index);
+            if (is_vararg != nullptr)
+            {
+                *is_vararg = true;
+            }
+            int nparams = lua_arity_from_debug(L, func_index, is_vararg);
             if (nparams >= 0)
             {
                 return nparams;

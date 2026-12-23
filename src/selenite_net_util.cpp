@@ -138,7 +138,7 @@ namespace selenite
             return false;
         }
 
-        void set_or_replace_header(std::vector<std::pair<std::string, std::string>>& headers, const std::string& name, const std::string& value)
+        void set_or_replace_header(SmallResponseHeaders& headers, const std::string& name, const std::string& value)
         {
             const std::string key = ascii_lower(name);
             for (auto it = headers.begin(); it != headers.end();)

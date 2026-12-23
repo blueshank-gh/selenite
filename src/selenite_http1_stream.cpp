@@ -21,8 +21,8 @@ namespace selenite
 {
     namespace http_detail
     {
-        Http1Stream::Http1Stream(std::weak_ptr<HttpConnection> conn, asio::io_context& io, HttpRequest req)
-            : HttpStream(std::move(conn), io, std::move(req))
+        Http1Stream::Http1Stream(std::weak_ptr<HttpConnection> conn, asio::io_context& io)
+            : HttpStream(std::move(conn), io)
         {
             request_data.headers.reserve(8);
         }
@@ -592,7 +592,7 @@ namespace selenite
         }
 
         void Http1Stream::prepare_send_payload(
-            int status, const HttpHeaderList& headers, const std::string& body, std::string& out, bool& suppress, bool& close_after)
+            int status, HttpHeaderSpan headers, std::string_view body, std::string& out, bool& suppress, bool& close_after)
         {
             const bool no_body_status = (status >= 100 && status < 200) || status == 204 || status == 304;
             suppress = no_body_status || request_data.method == "HEAD";
@@ -628,11 +628,16 @@ namespace selenite
                 close_after);
             if (!suppress && !body.empty())
             {
-                out.append(body);
+                out.append(body.data(), body.size());
             }
         }
 
         void Http1Stream::handle_send_action(HttpConnection& conn, int status, const HttpHeaderList& headers, const std::string& body)
+        {
+            handle_send_action_view(conn, status, HttpHeaderSpan{ headers.data(), headers.size() }, body);
+        }
+
+        void Http1Stream::handle_send_action_view(HttpConnection& conn, int status, HttpHeaderSpan headers, std::string_view body)
         {
             if (conn.is_closed() || !conn.is_stream_active(this) || response_started)
             {
@@ -642,20 +647,23 @@ namespace selenite
             response_started = true;
             response_finished = true;
             cancel_handler_timer();
-            std::string out;
             bool suppress = false;
             bool close_after = false;
-            prepare_send_payload(status, headers, body, out, suppress, close_after);
-            suppress_body = suppress;
-            close_after_response = close_after;
             if (!conn.writing && conn.write_chunks.empty() && conn.write_offset == 0)
             {
-                conn.active_write = std::move(out);
+                conn.active_write.clear();
+                prepare_send_payload(status, headers, body, conn.active_write, suppress, close_after);
+                suppress_body = suppress;
+                close_after_response = close_after;
                 conn.pending_write_bytes += conn.active_write.size();
                 conn.start_write();
             }
             else
             {
+                std::string out;
+                prepare_send_payload(status, headers, body, out, suppress, close_after);
+                suppress_body = suppress;
+                close_after_response = close_after;
                 conn.append_output(std::move(out));
             }
             conn.pending_write_done();
@@ -720,13 +728,13 @@ namespace selenite
             }
             std::string head;
             build_response_head(
-                head, status, headers, has_content_length, has_transfer_encoding, has_connection, 0, response_chunked || response_close_delimited,
-                close_after_response);
+                head, status, HttpHeaderSpan{ headers.data(), headers.size() }, has_content_length, has_transfer_encoding, has_connection, 0,
+                response_chunked || response_close_delimited, close_after_response);
             conn.append_output(std::move(head));
         }
 
         void Http1Stream::build_response_head(
-            std::string& out, int status, const HttpHeaderList& headers, bool has_content_length, bool has_transfer_encoding, bool has_connection,
+            std::string& out, int status, HttpHeaderSpan headers, bool has_content_length, bool has_transfer_encoding, bool has_connection,
             std::size_t body_length, bool streaming, bool close_connection)
         {
             const bool no_body_status = (status >= 100 && status < 200) || status == 204 || status == 304;

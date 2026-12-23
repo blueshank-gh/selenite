@@ -187,7 +187,7 @@ namespace selenite
         } // namespace
 
         Http2Stream::Http2Stream(std::weak_ptr<HttpConnection> conn, asio::io_context& io, std::int32_t id, std::weak_ptr<Http2Connection> proto)
-            : HttpStream(std::move(conn), io, HttpRequest())
+            : HttpStream(std::move(conn), io)
             , stream_id(id)
             , protocol(std::move(proto))
         {

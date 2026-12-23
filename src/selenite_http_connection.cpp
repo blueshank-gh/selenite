@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <exception>
 #include <mutex>
+#include <thread>
 #include <utility>
 
 namespace selenite
@@ -30,7 +31,7 @@ namespace selenite
             void dispatch_connection_work(const std::shared_ptr<HttpConnection>& conn, std::function<void()> job)
             {
                 asio::io_context& target = conn->io();
-                if (target.stopped() || target.get_executor().running_in_this_thread())
+                if (conn->on_io_thread())
                 {
                     try
                     {
@@ -63,9 +64,11 @@ namespace selenite
             : server(std::move(owner))
             , stream(std::move(socket_stream))
             , io_context(stream->io())
+            , io_owner_thread(std::this_thread::get_id())
         {
             if (auto core = server.lock())
             {
+                inline_io = core->options.inline_io;
                 cached_limits = core->snapshot();
                 response_compression_enabled.store(cached_limits && cached_limits->compression, std::memory_order_relaxed);
                 action_scheduler = core->get_action_scheduler(io_context);
@@ -96,9 +99,18 @@ namespace selenite
             return io_context;
         }
 
+        bool HttpConnection::on_io_thread() const
+        {
+            if (io_context.stopped() || io_context.get_executor().running_in_this_thread())
+            {
+                return true;
+            }
+            return inline_io && std::this_thread::get_id() == io_owner_thread;
+        }
+
         void HttpConnection::assert_on_io() const
         {
-            assert(io_context.stopped() || io_context.get_executor().running_in_this_thread());
+            assert(on_io_thread());
         }
 
         bool HttpConnection::is_closed() const
@@ -966,7 +978,7 @@ namespace selenite
             {
                 return;
             }
-            current_stream = std::make_shared<Http1Stream>(connection, conn->io(), HttpRequest());
+            current_stream = std::make_shared<Http1Stream>(connection, conn->io());
             const auto& limits = conn->current_tunables();
             if (limits)
             {
@@ -1304,7 +1316,7 @@ namespace selenite
                 conn->unregister_stream(current_stream.get());
                 current_stream.reset();
             }
-            current_stream = std::make_shared<Http1Stream>(connection, conn->io(), HttpRequest());
+            current_stream = std::make_shared<Http1Stream>(connection, conn->io());
             const auto& limits = conn->current_tunables();
             if (limits)
             {

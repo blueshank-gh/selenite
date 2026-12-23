@@ -20,9 +20,11 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <utility>
@@ -48,6 +50,292 @@ namespace selenite
         struct HttpChainState;
         struct HttpServerState;
 
+        class SmallResponseHeaders
+        {
+        public:
+            using value_type = std::pair<std::string, std::string>;
+            using size_type = std::size_t;
+            using iterator = value_type*;
+            using const_iterator = const value_type*;
+            using reference = value_type&;
+            using const_reference = const value_type&;
+            static constexpr size_type inline_capacity = 4;
+
+            SmallResponseHeaders() noexcept
+                : data_(inline_ptr())
+                , size_(0)
+                , capacity_(inline_capacity)
+            {
+            }
+
+            ~SmallResponseHeaders()
+            {
+                destroy_all();
+                deallocate();
+            }
+
+            SmallResponseHeaders(const SmallResponseHeaders& other)
+                : data_(inline_ptr())
+                , size_(0)
+                , capacity_(inline_capacity)
+            {
+                reserve(other.size_);
+                for (const auto& entry : other)
+                {
+                    emplace_back(entry.first, entry.second);
+                }
+            }
+
+            SmallResponseHeaders(SmallResponseHeaders&& other) noexcept
+                : data_(inline_ptr())
+                , size_(0)
+                , capacity_(inline_capacity)
+            {
+                move_from(std::move(other));
+            }
+
+            SmallResponseHeaders& operator=(const SmallResponseHeaders& other)
+            {
+                if (this == &other)
+                {
+                    return *this;
+                }
+                clear();
+                reserve(other.size_);
+                for (const auto& entry : other)
+                {
+                    emplace_back(entry.first, entry.second);
+                }
+                return *this;
+            }
+
+            SmallResponseHeaders& operator=(SmallResponseHeaders&& other) noexcept
+            {
+                if (this == &other)
+                {
+                    return *this;
+                }
+                clear();
+                deallocate();
+                data_ = inline_ptr();
+                capacity_ = inline_capacity;
+                move_from(std::move(other));
+                return *this;
+            }
+
+            iterator begin() noexcept
+            {
+                return data_;
+            }
+
+            const_iterator begin() const noexcept
+            {
+                return data_;
+            }
+
+            const_iterator cbegin() const noexcept
+            {
+                return data_;
+            }
+
+            iterator end() noexcept
+            {
+                return data_ + size_;
+            }
+
+            const_iterator end() const noexcept
+            {
+                return data_ + size_;
+            }
+
+            const_iterator cend() const noexcept
+            {
+                return data_ + size_;
+            }
+
+            value_type* data() noexcept
+            {
+                return data_;
+            }
+
+            const value_type* data() const noexcept
+            {
+                return data_;
+            }
+
+            size_type size() const noexcept
+            {
+                return size_;
+            }
+
+            bool empty() const noexcept
+            {
+                return size_ == 0;
+            }
+
+            size_type capacity() const noexcept
+            {
+                return capacity_;
+            }
+
+            reference operator[](size_type index)
+            {
+                return data_[index];
+            }
+
+            const_reference operator[](size_type index) const
+            {
+                return data_[index];
+            }
+
+            reference front()
+            {
+                return data_[0];
+            }
+
+            const_reference front() const
+            {
+                return data_[0];
+            }
+
+            reference back()
+            {
+                return data_[size_ - 1];
+            }
+
+            const_reference back() const
+            {
+                return data_[size_ - 1];
+            }
+
+            void clear() noexcept
+            {
+                destroy_all();
+                size_ = 0;
+            }
+
+            void reserve(size_type count)
+            {
+                if (count <= capacity_)
+                {
+                    return;
+                }
+                grow(count);
+            }
+
+            template<typename... Args> reference emplace_back(Args&&... args)
+            {
+                if (size_ == capacity_)
+                {
+                    grow(capacity_ * 2);
+                }
+                value_type* slot = data_ + size_;
+                new (slot) value_type(std::forward<Args>(args)...);
+                ++size_;
+                return *slot;
+            }
+
+            iterator erase(iterator position)
+            {
+                return erase(position, position + 1);
+            }
+
+            iterator erase(iterator first, iterator last)
+            {
+                if (first == last)
+                {
+                    return first;
+                }
+                value_type* new_end = std::move(last, end(), first);
+                for (value_type* it = new_end; it != end(); ++it)
+                {
+                    it->~value_type();
+                }
+                size_ = static_cast<size_type>(new_end - data_);
+                return first;
+            }
+
+        private:
+            value_type* inline_ptr() noexcept
+            {
+                return reinterpret_cast<value_type*>(storage_);
+            }
+
+            const value_type* inline_ptr() const noexcept
+            {
+                return reinterpret_cast<const value_type*>(storage_);
+            }
+
+            void destroy_all() noexcept
+            {
+                for (size_type i = size_; i > 0; --i)
+                {
+                    data_[i - 1].~value_type();
+                }
+            }
+
+            void deallocate() noexcept
+            {
+                if (data_ != inline_ptr())
+                {
+                    ::operator delete(data_);
+                }
+            }
+
+            void grow(size_type new_capacity)
+            {
+                value_type* new_data = static_cast<value_type*>(::operator new(sizeof(value_type) * new_capacity));
+                size_type i = 0;
+                try
+                {
+                    for (; i < size_; ++i)
+                    {
+                        new (new_data + i) value_type(std::move(data_[i]));
+                    }
+                }
+                catch (...)
+                {
+                    for (size_type j = i; j > 0; --j)
+                    {
+                        new_data[j - 1].~value_type();
+                    }
+                    ::operator delete(new_data);
+                    throw;
+                }
+                destroy_all();
+                deallocate();
+                data_ = new_data;
+                size_ = i;
+                capacity_ = new_capacity;
+            }
+
+            void move_from(SmallResponseHeaders&& other) noexcept
+            {
+                if (other.data_ != other.inline_ptr())
+                {
+                    data_ = other.data_;
+                    size_ = other.size_;
+                    capacity_ = other.capacity_;
+                    other.data_ = other.inline_ptr();
+                    other.size_ = 0;
+                    other.capacity_ = inline_capacity;
+                    return;
+                }
+                for (size_type i = 0; i < other.size_; ++i)
+                {
+                    new (data_ + i) value_type(std::move(other.data_[i]));
+                }
+                size_ = other.size_;
+                other.destroy_all();
+                other.size_ = 0;
+            }
+
+            alignas(value_type) unsigned char storage_[sizeof(value_type) * inline_capacity];
+            value_type* data_;
+            size_type size_;
+            size_type capacity_;
+        };
+
         struct HttpResponse
         {
             bool finished = false;
@@ -59,7 +347,7 @@ namespace selenite
             int status = 200;
             std::string body;
             std::string request_method;
-            std::vector<std::pair<std::string, std::string>> headers;
+            SmallResponseHeaders headers;
             std::shared_ptr<HttpExchange> exchange;
             std::weak_ptr<HttpServerState> server_state;
             std::weak_ptr<HttpChainState> chain;
@@ -74,6 +362,8 @@ namespace selenite
             std::vector<int> middleware_refs;
             std::vector<int> error_middleware_refs;
             int ref = LUA_NOREF;
+            int handler_arity = -1;
+            bool handler_vararg = true;
         };
 
         struct MiddlewareEntry
@@ -88,6 +378,8 @@ namespace selenite
             std::string path;
             std::vector<int> middleware_refs;
             int ref = LUA_NOREF;
+            int handler_arity = -1;
+            bool handler_vararg = true;
         };
 
         struct HttpRouterState
@@ -156,6 +448,7 @@ namespace selenite
             std::size_t io_workers = 1;
             std::string host;
             HttpServerTunables tunables;
+            std::atomic<bool> compression_enabled{ false };
             std::shared_ptr<WsChildList> children;
 
             void stop_transport() override
@@ -452,6 +745,8 @@ namespace selenite
             std::vector<int> route_stages;
             int single_route_handler = LUA_NOREF;
             bool single_route_handler_owned = true;
+            int single_route_handler_arity = -1;
+            bool single_route_handler_vararg = true;
             std::size_t route_stage_index = 0;
             std::vector<int> route_error_stages;
             std::vector<int> error_stages;
@@ -484,7 +779,7 @@ namespace selenite
         bool valid_cookie_value(const std::string& value);
         std::string trim_ows(const std::string& value);
         bool has_header_named(const std::vector<std::pair<std::string, std::string>>& headers, const char* name);
-        void set_or_replace_header(std::vector<std::pair<std::string, std::string>>& headers, const std::string& name, const std::string& value);
+        void set_or_replace_header(SmallResponseHeaders& headers, const std::string& name, const std::string& value);
         void parse_cookie_header(const std::string& header, std::vector<std::pair<std::string, std::string>>& out);
         bool read_cookie_table(lua_State* L, int index, std::string& out);
         std::string http_date_string(long long epoch_seconds);
@@ -511,12 +806,14 @@ namespace selenite
         int http_request_table_index(lua_State* L);
         int http_request_lazy_box_gc(lua_State* L);
         void fill_http_request_data(const HttpRequest& request, HttpRequestData& data);
+        void fill_http_request_data_move(HttpRequest& request, HttpRequestData& data);
 
         void finish_http_drain_waiter(lua_State* L, const std::shared_ptr<HttpDrainWaiter>& waiter, bool invoke);
         std::size_t http_response_max_response_bytes(const std::shared_ptr<HttpResponse>& response);
         bool http_response_expose_errors(const std::shared_ptr<HttpResponse>& response);
         void push_http_response_userdata(lua_State* L, const std::shared_ptr<HttpResponse>& response);
         bool finalize_http_response(lua_State* L, const std::shared_ptr<HttpResponse>& response);
+        bool finalize_http_response_view(lua_State* L, const std::shared_ptr<HttpResponse>& response, std::string_view body);
         int http_response_gc(lua_State* L);
         int http_response_status(lua_State* L);
         int http_response_header(lua_State* L);

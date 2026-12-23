@@ -30,6 +30,7 @@ namespace selenite
                 return false;
             }
             state->tunables = state->server->config();
+            state->compression_enabled.store(state->tunables.compression, std::memory_order_relaxed);
             return true;
         }
 
@@ -363,7 +364,15 @@ namespace selenite
             event.target = make_event_target(*state);
             event.exchange = exchange;
             event.data = std::make_shared<HttpRequestData>();
-            fill_http_request_data(exchange->request(), *event.data);
+            HttpRequest* movable = exchange->mutable_request_for_handler();
+            if (movable != nullptr && !state->compression_enabled.load(std::memory_order_relaxed) && !movable->upgrade && !movable->extended_connect)
+            {
+                fill_http_request_data_move(*movable, *event.data);
+            }
+            else
+            {
+                fill_http_request_data(exchange->request(), *event.data);
+            }
             if (!rt->post_event(make_stabilized_event(std::move(event))))
             {
                 exchange->send(503, {}, "runtime queue full");
@@ -794,6 +803,7 @@ namespace selenite
         server_options.alt_svc = table_bool(L, options_index, "alt_svc", true);
         server_options.io_workers = io_workers;
         state->tunables = static_cast<const HttpServerTunables&>(server_options);
+        state->compression_enabled.store(state->tunables.compression, std::memory_order_relaxed);
         if ((io_workers == "0" || (io_workers == "auto" && resolve_auto_io_workers(rt->io_pool.cpu_budget()) == 0)) && !rt->io_pool.inline_mode())
         {
             std::string inline_error;

@@ -504,28 +504,7 @@ namespace selenite
         {
             const int base = lua_gettop(L);
             const int req_index = base + 1;
-            const HttpRequestData& request = *data;
-            lua_createtable(L, 0, 8);
-            push_string(L, request.method);
-            lua_setfield(L, -2, "method");
-            push_string(L, request.path);
-            lua_setfield(L, -2, "path");
-            push_string(L, request.body);
-            lua_setfield(L, -2, "body");
-            if (!request.content_encoding.empty())
-            {
-                push_string(L, request.content_encoding);
-                lua_setfield(L, -2, "content_encoding");
-            }
-            push_string(L, request.version);
-            lua_setfield(L, -2, "http_version");
-            if (!request.protocol.empty())
-            {
-                push_string(L, request.protocol);
-                lua_setfield(L, -2, "protocol");
-            }
-            lua_pushboolean(L, request.secure ? 1 : 0);
-            lua_setfield(L, -2, "secure");
+            lua_createtable(L, 0, 0);
 
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.request_lazy");
             lua_pushvalue(L, req_index);
@@ -559,6 +538,13 @@ namespace selenite
             enum class LazyField
             {
                 None,
+                Method,
+                Path,
+                Body,
+                ContentEncoding,
+                HttpVersion,
+                Protocol,
+                Secure,
                 Query,
                 Params,
                 Cookies,
@@ -601,6 +587,34 @@ namespace selenite
             {
                 field = LazyField::Form;
             }
+            else if (key_length == 6 && std::memcmp(key, "method", 6) == 0)
+            {
+                field = LazyField::Method;
+            }
+            else if (key_length == 4 && std::memcmp(key, "path", 4) == 0)
+            {
+                field = LazyField::Path;
+            }
+            else if (key_length == 4 && std::memcmp(key, "body", 4) == 0)
+            {
+                field = LazyField::Body;
+            }
+            else if (key_length == 16 && std::memcmp(key, "content_encoding", 16) == 0)
+            {
+                field = LazyField::ContentEncoding;
+            }
+            else if (key_length == 12 && std::memcmp(key, "http_version", 12) == 0)
+            {
+                field = LazyField::HttpVersion;
+            }
+            else if (key_length == 8 && std::memcmp(key, "protocol", 8) == 0)
+            {
+                field = LazyField::Protocol;
+            }
+            else if (key_length == 6 && std::memcmp(key, "secure", 6) == 0)
+            {
+                field = LazyField::Secure;
+            }
             if (field == LazyField::None)
             {
                 lua_pushnil(L);
@@ -634,6 +648,58 @@ namespace selenite
             }
             const HttpRequestData& data = *box->data;
 
+            auto cache_and_return = [&]() {
+                lua_pushvalue(L, 2);
+                lua_pushvalue(L, -2);
+                lua_rawset(L, 1);
+                return 1;
+            };
+
+            if (field == LazyField::Method)
+            {
+                push_string(L, data.method);
+                return cache_and_return();
+            }
+            if (field == LazyField::Path)
+            {
+                push_string(L, data.path);
+                return cache_and_return();
+            }
+            if (field == LazyField::Body)
+            {
+                push_string(L, data.body);
+                return cache_and_return();
+            }
+            if (field == LazyField::ContentEncoding)
+            {
+                if (data.content_encoding.empty())
+                {
+                    lua_pushnil(L);
+                    return 1;
+                }
+                push_string(L, data.content_encoding);
+                return cache_and_return();
+            }
+            if (field == LazyField::HttpVersion)
+            {
+                push_string(L, data.version);
+                return cache_and_return();
+            }
+            if (field == LazyField::Protocol)
+            {
+                if (data.protocol.empty())
+                {
+                    lua_pushnil(L);
+                    return 1;
+                }
+                push_string(L, data.protocol);
+                return cache_and_return();
+            }
+            if (field == LazyField::Secure)
+            {
+                lua_pushboolean(L, data.secure ? 1 : 0);
+                return cache_and_return();
+            }
             if (field == LazyField::Headers)
             {
                 push_headers(L, data.headers);
@@ -739,6 +805,30 @@ namespace selenite
                 }
             }
             parse_query_string(request.query, data.query);
+        }
+
+        void fill_http_request_data_move(HttpRequest& request, HttpRequestData& data)
+        {
+            data.method = request.method;
+            data.path = std::move(request.path);
+            data.body = std::move(request.body);
+            data.content_encoding = std::move(request.content_encoding);
+            data.version = request.http_version;
+            data.protocol = request.protocol;
+            data.remote_addr = std::move(request.remote_addr);
+            data.remote_port = request.remote_port;
+            data.secure = request.secure;
+            data.headers = std::move(request.headers);
+            for (const auto& entry : data.headers)
+            {
+                if (is_cookie_header(entry.first))
+                {
+                    parse_cookie_header(entry.second, data.cookies);
+                }
+            }
+            parse_query_string(request.query, data.query);
+            request.query.clear();
+            request.target.clear();
         }
     } // namespace net_detail
 

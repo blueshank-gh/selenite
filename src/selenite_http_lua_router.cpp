@@ -133,6 +133,8 @@ namespace selenite
                 entry.method = std::move(effective);
                 entry.path = join_http_router_path(path, route.path);
                 entry.specificity = route_specificity(entry.path);
+                entry.handler_arity = route.handler_arity;
+                entry.handler_vararg = route.handler_vararg;
                 for (int index = first_function; index < router_index; ++index)
                 {
                     lua_pushvalue(L, index);
@@ -212,6 +214,7 @@ namespace selenite
                 lua_pushvalue(L, index);
                 entry.middleware_refs.push_back(luaL_ref(L, LUA_REGISTRYINDEX));
             }
+            entry.handler_arity = lua_function_arity(L, last, &entry.handler_vararg);
             lua_pushvalue(L, last);
             entry.ref = luaL_ref(L, LUA_REGISTRYINDEX);
             store_http_route(L, state, std::move(entry));
@@ -584,6 +587,7 @@ namespace selenite
                 lua_pushvalue(L, index);
                 entry.middleware_refs.push_back(luaL_ref(L, LUA_REGISTRYINDEX));
             }
+            entry.handler_arity = lua_function_arity(L, last, &entry.handler_vararg);
             lua_pushvalue(L, last);
             entry.ref = luaL_ref(L, LUA_REGISTRYINDEX);
             for (auto& existing : state.routes)

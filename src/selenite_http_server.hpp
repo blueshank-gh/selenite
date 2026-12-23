@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -132,11 +133,36 @@ namespace selenite
         virtual ~HttpExchange() = default;
 
         virtual const HttpRequest& request() const = 0;
+
+        virtual HttpRequest* mutable_request_for_handler()
+        {
+            return nullptr;
+        }
+
         virtual bool send(int status, const HttpHeaderList& headers, const std::string& body) = 0;
 
         virtual bool send(int status, HttpHeaderList&& headers, std::string&& body)
         {
             return send(status, headers, body);
+        }
+
+        virtual bool send_view(int status, HttpHeaderList&& headers, std::string_view body)
+        {
+            return send(status, std::move(headers), std::string(body));
+        }
+
+        virtual bool send_direct(int status, std::pair<std::string, std::string>* headers, std::size_t header_count, std::string_view body)
+        {
+            HttpHeaderList list;
+            if (headers != nullptr && header_count > 0)
+            {
+                list.reserve(header_count);
+                for (std::size_t i = 0; i < header_count; ++i)
+                {
+                    list.emplace_back(std::move(headers[i].first), std::move(headers[i].second));
+                }
+            }
+            return send_view(status, std::move(list), body);
         }
 
         virtual bool start_stream(int status, const HttpHeaderList& headers) = 0;

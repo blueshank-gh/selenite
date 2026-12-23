@@ -22,7 +22,6 @@ namespace selenite
         struct HttpResponseBox
         {
             std::shared_ptr<HttpResponse> response;
-            std::weak_ptr<Runtime> runtime;
         };
     } // namespace net_detail
 
@@ -114,18 +113,17 @@ namespace selenite
 
     namespace net_detail
     {
-        void http_response_luau_dtor(lua_State*, void* memory)
+        void http_response_luau_dtor(lua_State* L, void* memory)
         {
             HttpResponseBox* box = static_cast<HttpResponseBox*>(memory);
             std::shared_ptr<HttpResponse> response = std::move(box->response);
-            std::weak_ptr<Runtime> runtime = box->runtime;
             box->~HttpResponseBox();
             if (!response)
             {
                 return;
             }
-            auto cleanup = [response](lua_State* L) { finish_http_drain_waiter(L, response->drain_waiter, false); };
-            if (auto rt = runtime.lock())
+            auto cleanup = [response](lua_State* state) { finish_http_drain_waiter(state, response->drain_waiter, false); };
+            if (auto rt = get_runtime(L))
             {
                 rt->defer_gc_cleanup(std::move(cleanup));
             }
@@ -138,7 +136,7 @@ namespace selenite
         void push_http_response_userdata(lua_State* L, const std::shared_ptr<HttpResponse>& response)
         {
             void* memory = new_userdata_box<HttpResponseBox>(L, &http_response_luau_dtor);
-            new (memory) HttpResponseBox{ response, get_runtime(L) };
+            new (memory) HttpResponseBox{ response };
             lua_getfield(L, LUA_REGISTRYINDEX, "selenite.http.response");
             lua_setmetatable(L, -2);
         }
@@ -271,7 +269,45 @@ namespace selenite
             {
                 status = 200;
             }
-            if (!response->exchange->send(status, std::move(response->headers), std::move(response->body)))
+            if (!response->exchange->send_direct(status, response->headers.data(), response->headers.size(), response->body))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return false;
+            }
+            response->exchange.reset();
+            return true;
+        }
+
+        bool finalize_http_response_view(lua_State* L, const std::shared_ptr<HttpResponse>& response, std::string_view body)
+        {
+            if (!response)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "finished");
+                return false;
+            }
+            if (!response->exchange || response->exchange->is_closed() || response->exchange->is_finished())
+            {
+                response->finished = true;
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return false;
+            }
+            response->finished = true;
+            response->started = true;
+            if (response->defer_send)
+            {
+                response->body.assign(body.data(), body.size());
+                response->deferred = true;
+                return true;
+            }
+            int status = response->status;
+            if (status < 100 || status > 599)
+            {
+                status = 200;
+            }
+            if (!response->exchange->send_direct(status, response->headers.data(), response->headers.size(), body))
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "closed");
@@ -306,8 +342,7 @@ namespace selenite
                 lua_pushstring(L, "response_too_large");
                 return 2;
             }
-            box->response->body.assign(body, len);
-            if (!finalize_http_response(L, box->response))
+            if (!finalize_http_response_view(L, box->response, std::string_view(body != nullptr ? body : "", len)))
             {
                 return 2;
             }
@@ -601,7 +636,8 @@ namespace selenite
                 {
                     status = 200;
                 }
-                if (!box->response->exchange->start_stream(status, box->response->headers))
+                const HttpHeaderList headers(box->response->headers.begin(), box->response->headers.end());
+                if (!box->response->exchange->start_stream(status, headers))
                 {
                     lua_pushnil(L);
                     lua_pushstring(L, "closed");
@@ -648,7 +684,8 @@ namespace selenite
                 {
                     status = 200;
                 }
-                if (!box->response->exchange->start_stream(status, box->response->headers))
+                const HttpHeaderList headers(box->response->headers.begin(), box->response->headers.end());
+                if (!box->response->exchange->start_stream(status, headers))
                 {
                     lua_pushnil(L);
                     lua_pushstring(L, "closed");

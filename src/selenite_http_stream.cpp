@@ -14,9 +14,8 @@ namespace selenite
 {
     namespace http_detail
     {
-        HttpStream::HttpStream(std::weak_ptr<HttpConnection> conn, asio::io_context& io, HttpRequest req)
+        HttpStream::HttpStream(std::weak_ptr<HttpConnection> conn, asio::io_context& io)
             : connection(std::move(conn))
-            , request_data(std::move(req))
             , stream_io(&io)
         {
         }
@@ -49,6 +48,86 @@ namespace selenite
             };
         }
 
+        void HttpStream::handle_send_action_view(HttpConnection& conn, int status, HttpHeaderSpan headers, std::string_view body)
+        {
+            HttpHeaderList owned(headers.begin(), headers.end());
+            handle_send_action(conn, status, owned, std::string(body));
+        }
+
+        bool HttpStream::send_view(int status, HttpHeaderList&& headers, std::string_view body)
+        {
+            if (closed.load() || started.load() || finished.load())
+            {
+                return false;
+            }
+            auto conn = connection.lock();
+            if (!conn)
+            {
+                closed.store(true);
+                return false;
+            }
+            const bool on_io = conn->on_io_thread() && supports_direct_send();
+            if (on_io && !response_compression_available())
+            {
+                started.store(true);
+                finished.store(true);
+                handle_send_action_view(*conn, status, HttpHeaderSpan{ headers.data(), headers.size() }, body);
+                return true;
+            }
+            if (on_io)
+            {
+                const auto limits = conn->current_tunables();
+                if (limits && !limits->compression)
+                {
+                    started.store(true);
+                    finished.store(true);
+                    handle_send_action_view(*conn, status, HttpHeaderSpan{ headers.data(), headers.size() }, body);
+                    return true;
+                }
+            }
+            return send_impl(status, std::move(headers), std::string(body));
+        }
+
+        bool HttpStream::send_direct(int status, std::pair<std::string, std::string>* headers, std::size_t header_count, std::string_view body)
+        {
+            if (closed.load() || started.load() || finished.load())
+            {
+                return false;
+            }
+            auto conn = connection.lock();
+            if (!conn)
+            {
+                closed.store(true);
+                return false;
+            }
+            if (conn->on_io_thread() && supports_direct_send())
+            {
+                bool direct = !response_compression_available();
+                if (!direct)
+                {
+                    const auto limits = conn->current_tunables();
+                    direct = limits && !limits->compression;
+                }
+                if (direct)
+                {
+                    started.store(true);
+                    finished.store(true);
+                    handle_send_action_view(*conn, status, HttpHeaderSpan{ headers, header_count }, body);
+                    return true;
+                }
+            }
+            HttpHeaderList list;
+            if (headers != nullptr && header_count > 0)
+            {
+                list.reserve(header_count);
+                for (std::size_t i = 0; i < header_count; ++i)
+                {
+                    list.emplace_back(std::move(headers[i].first), std::move(headers[i].second));
+                }
+            }
+            return send_view(status, std::move(list), body);
+        }
+
         bool HttpStream::send_impl(int status, HttpHeaderList headers, std::string body)
         {
             if (closed.load() || started.load() || finished.load())
@@ -61,7 +140,7 @@ namespace selenite
                 closed.store(true);
                 return false;
             }
-            const bool on_io = conn->io_context.get_executor().running_in_this_thread();
+            const bool on_io = conn->on_io_thread();
             std::shared_ptr<const HttpServerTunables> limits_holder;
             const HttpServerTunables* limits = nullptr;
             bool compression_enabled = response_compression_available();
@@ -183,7 +262,7 @@ namespace selenite
             bool send_406 = false;
             std::shared_ptr<const HttpServerTunables> limits_holder;
             const HttpServerTunables* limits = nullptr;
-            if (conn->io_context.get_executor().running_in_this_thread())
+            if (conn->on_io_thread())
             {
                 limits = conn->current_tunables().get();
             }
