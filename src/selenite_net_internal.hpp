@@ -364,6 +364,8 @@ namespace selenite
             int ref = LUA_NOREF;
             int handler_arity = -1;
             bool handler_vararg = true;
+            bool literal_path = false;
+            bool any_method = false;
         };
 
         struct MiddlewareEntry

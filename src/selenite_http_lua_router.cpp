@@ -133,6 +133,8 @@ namespace selenite
                 entry.method = std::move(effective);
                 entry.path = join_http_router_path(path, route.path);
                 entry.specificity = route_specificity(entry.path);
+                entry.literal_path = entry.path.find_first_of("{}:?*") == std::string::npos;
+                entry.any_method = entry.method == "*";
                 entry.handler_arity = route.handler_arity;
                 entry.handler_vararg = route.handler_vararg;
                 for (int index = first_function; index < router_index; ++index)
@@ -209,6 +211,8 @@ namespace selenite
             entry.method = ascii_upper(method);
             entry.path = path;
             entry.specificity = route_specificity(path);
+            entry.literal_path = entry.path.find_first_of("{}:?*") == std::string::npos;
+            entry.any_method = entry.method == "*";
             for (int index = first_function; index < last; ++index)
             {
                 lua_pushvalue(L, index);

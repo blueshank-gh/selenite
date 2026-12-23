@@ -904,8 +904,22 @@ namespace selenite
             PathParamMatch match;
             for (const auto& entry : chain->server->routes)
             {
-                if (!route_method_match(entry.method, chain->data->method))
+                if (!entry.any_method && entry.method != chain->data->method)
                 {
+                    continue;
+                }
+                if (entry.literal_path)
+                {
+                    if (entry.path != chain->data->path)
+                    {
+                        continue;
+                    }
+                    if (matched == nullptr || route_more_specific(entry.specificity, matched->specificity))
+                    {
+                        matched = &entry;
+                        match.matched = true;
+                        match.params.clear();
+                    }
                     continue;
                 }
                 PathParamMatch candidate = match_route_path(entry.path, chain->data->path);

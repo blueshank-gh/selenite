@@ -1,10 +1,13 @@
 #include "selenite_socket_stream.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <utility>
 
 #if SELENITE_ENABLE_TLS
+    #include <openssl/crypto.h>
     #include <openssl/err.h>
     #include <openssl/evp.h>
     #include <openssl/x509.h>
@@ -25,6 +28,163 @@ namespace selenite
 #if SELENITE_ENABLE_TLS
     namespace
     {
+        constexpr std::size_t k_tls_alloc_header = 16;
+        constexpr std::size_t k_tls_size_classes[] = { 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192 };
+        constexpr std::size_t k_tls_class_count = sizeof(k_tls_size_classes) / sizeof(k_tls_size_classes[0]);
+        constexpr std::size_t k_tls_max_free_per_class = 256;
+
+        struct TlsBlockHeader
+        {
+            std::size_t size;
+            std::size_t class_index;
+        };
+
+        static_assert(sizeof(TlsBlockHeader) == k_tls_alloc_header);
+
+        thread_local void* g_tls_free_heads[k_tls_class_count] = {};
+        thread_local std::size_t g_tls_free_counts[k_tls_class_count] = {};
+        thread_local bool g_tls_pool_alive = true;
+
+        struct TlsPoolGuard
+        {
+            ~TlsPoolGuard()
+            {
+                g_tls_pool_alive = false;
+                for (std::size_t index = 0; index < k_tls_class_count; ++index)
+                {
+                    void* node = g_tls_free_heads[index];
+                    while (node != nullptr)
+                    {
+                        void* next = *static_cast<void**>(node);
+                        std::free(static_cast<char*>(node) - k_tls_alloc_header);
+                        node = next;
+                    }
+                    g_tls_free_heads[index] = nullptr;
+                    g_tls_free_counts[index] = 0;
+                }
+            }
+        };
+
+        thread_local TlsPoolGuard g_tls_pool_guard;
+
+        std::size_t tls_size_class(std::size_t size)
+        {
+            for (std::size_t index = 0; index < k_tls_class_count; ++index)
+            {
+                if (size <= k_tls_size_classes[index])
+                {
+                    return index;
+                }
+            }
+            return k_tls_class_count;
+        }
+
+        void* tls_alloc(std::size_t size, const char*, int)
+        {
+            if (size == 0)
+            {
+                size = 1;
+            }
+            const std::size_t cls = tls_size_class(size);
+            if (cls >= k_tls_class_count)
+            {
+                auto* header = static_cast<TlsBlockHeader*>(std::malloc(size + k_tls_alloc_header));
+                if (header == nullptr)
+                {
+                    return nullptr;
+                }
+                header->size = size;
+                header->class_index = k_tls_class_count;
+                return reinterpret_cast<char*>(header) + k_tls_alloc_header;
+            }
+            void* payload = nullptr;
+            if (g_tls_pool_alive && g_tls_free_heads[cls] != nullptr)
+            {
+                payload = g_tls_free_heads[cls];
+                g_tls_free_heads[cls] = *static_cast<void**>(payload);
+                --g_tls_free_counts[cls];
+            }
+            else
+            {
+                void* block = std::malloc(k_tls_size_classes[cls] + k_tls_alloc_header);
+                if (block == nullptr)
+                {
+                    return nullptr;
+                }
+                payload = static_cast<char*>(block) + k_tls_alloc_header;
+            }
+            auto* header = reinterpret_cast<TlsBlockHeader*>(static_cast<char*>(payload) - k_tls_alloc_header);
+            header->size = size;
+            header->class_index = cls;
+            return payload;
+        }
+
+        void tls_free(void* pointer, const char*, int)
+        {
+            if (pointer == nullptr)
+            {
+                return;
+            }
+            auto* header = reinterpret_cast<TlsBlockHeader*>(static_cast<char*>(pointer) - k_tls_alloc_header);
+            const std::size_t cls = header->class_index;
+            if (cls >= k_tls_class_count || !g_tls_pool_alive)
+            {
+                std::free(header);
+                return;
+            }
+            if (g_tls_free_counts[cls] >= k_tls_max_free_per_class)
+            {
+                std::free(header);
+                return;
+            }
+            *static_cast<void**>(pointer) = g_tls_free_heads[cls];
+            g_tls_free_heads[cls] = pointer;
+            ++g_tls_free_counts[cls];
+        }
+
+        void* tls_realloc(void* pointer, std::size_t size, const char* file, int line)
+        {
+            if (pointer == nullptr)
+            {
+                return tls_alloc(size, file, line);
+            }
+            if (size == 0)
+            {
+                tls_free(pointer, file, line);
+                return nullptr;
+            }
+            auto* header = reinterpret_cast<TlsBlockHeader*>(static_cast<char*>(pointer) - k_tls_alloc_header);
+            const std::size_t old_size = header->size;
+            const std::size_t old_cls = header->class_index;
+            const std::size_t new_cls = tls_size_class(size);
+            if (old_cls == new_cls && new_cls < k_tls_class_count)
+            {
+                header->size = size;
+                return pointer;
+            }
+            if (old_cls >= k_tls_class_count && new_cls >= k_tls_class_count)
+            {
+                auto* grown = static_cast<TlsBlockHeader*>(std::realloc(header, size + k_tls_alloc_header));
+                if (grown == nullptr)
+                {
+                    return nullptr;
+                }
+                grown->size = size;
+                grown->class_index = k_tls_class_count;
+                return reinterpret_cast<char*>(grown) + k_tls_alloc_header;
+            }
+            void* next = tls_alloc(size, file, line);
+            if (next == nullptr)
+            {
+                return nullptr;
+            }
+            std::memcpy(next, pointer, old_size < size ? old_size : size);
+            tls_free(pointer, file, line);
+            return next;
+        }
+
+        const bool g_tls_allocator_installed = CRYPTO_set_mem_functions(&tls_alloc, &tls_realloc, &tls_free) == 1;
+
         int select_alpn(SSL*, const unsigned char** out, unsigned char* outlen, const unsigned char* in, unsigned int inlen, void* arg)
         {
             const auto* server_wire = static_cast<const std::string*>(arg);

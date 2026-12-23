@@ -1,4 +1,5 @@
 #include "selenite_net_internal.hpp"
+#include "selenite_pool_allocator.hpp"
 
 namespace selenite
 {
@@ -363,7 +364,7 @@ namespace selenite
             HttpRequestEvent event;
             event.target = make_event_target(*state);
             event.exchange = exchange;
-            event.data = std::make_shared<HttpRequestData>();
+            event.data = std::allocate_shared<HttpRequestData>(PoolAllocator<HttpRequestData>());
             HttpRequest* movable = exchange->mutable_request_for_handler();
             if (movable != nullptr && !state->compression_enabled.load(std::memory_order_relaxed) && !movable->upgrade && !movable->extended_connect)
             {
@@ -389,7 +390,7 @@ namespace selenite
             std::shared_ptr<HttpRequestData> data = event->data;
             if (!data)
             {
-                data = std::make_shared<HttpRequestData>();
+                data = std::allocate_shared<HttpRequestData>(PoolAllocator<HttpRequestData>());
                 fill_http_request_data(event->exchange->request(), *data);
             }
             dispatch_http_request_owner(L, std::static_pointer_cast<HttpServerState>(self), event->exchange, data);
@@ -537,14 +538,14 @@ namespace selenite
                 }
             }
 
-            auto response = std::make_shared<HttpResponse>();
+            auto response = std::allocate_shared<HttpResponse>(PoolAllocator<HttpResponse>());
             response->exchange = exchange;
             response->expose_errors = state->tunables.expose_errors;
             response->max_response_bytes = state->tunables.max_response_bytes;
             response->server_state = state;
             response->request_method = data->method;
 
-            auto chain = std::make_shared<HttpChainState>();
+            auto chain = std::allocate_shared<HttpChainState>(PoolAllocator<HttpChainState>());
             chain->server = state;
             chain->rt = rt;
             chain->exchange = exchange;
