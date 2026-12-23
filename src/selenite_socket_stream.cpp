@@ -1,6 +1,7 @@
 #include "selenite_socket_stream.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -35,8 +36,8 @@ namespace selenite
 
         struct TlsBlockHeader
         {
-            std::size_t size;
-            std::size_t class_index;
+            std::uint64_t size;
+            std::uint64_t class_index;
         };
 
         static_assert(sizeof(TlsBlockHeader) == k_tls_alloc_header);
@@ -93,7 +94,7 @@ namespace selenite
                 {
                     return nullptr;
                 }
-                header->size = size;
+                header->size = static_cast<std::uint64_t>(size);
                 header->class_index = k_tls_class_count;
                 return reinterpret_cast<char*>(header) + k_tls_alloc_header;
             }
@@ -114,7 +115,7 @@ namespace selenite
                 payload = static_cast<char*>(block) + k_tls_alloc_header;
             }
             auto* header = reinterpret_cast<TlsBlockHeader*>(static_cast<char*>(payload) - k_tls_alloc_header);
-            header->size = size;
+            header->size = static_cast<std::uint64_t>(size);
             header->class_index = cls;
             return payload;
         }
@@ -126,7 +127,7 @@ namespace selenite
                 return;
             }
             auto* header = reinterpret_cast<TlsBlockHeader*>(static_cast<char*>(pointer) - k_tls_alloc_header);
-            const std::size_t cls = header->class_index;
+            const std::size_t cls = static_cast<std::size_t>(header->class_index);
             if (cls >= k_tls_class_count || !g_tls_pool_alive)
             {
                 std::free(header);
@@ -154,12 +155,12 @@ namespace selenite
                 return nullptr;
             }
             auto* header = reinterpret_cast<TlsBlockHeader*>(static_cast<char*>(pointer) - k_tls_alloc_header);
-            const std::size_t old_size = header->size;
-            const std::size_t old_cls = header->class_index;
+            const std::size_t old_size = static_cast<std::size_t>(header->size);
+            const std::size_t old_cls = static_cast<std::size_t>(header->class_index);
             const std::size_t new_cls = tls_size_class(size);
             if (old_cls == new_cls && new_cls < k_tls_class_count)
             {
-                header->size = size;
+                header->size = static_cast<std::uint64_t>(size);
                 return pointer;
             }
             if (old_cls >= k_tls_class_count && new_cls >= k_tls_class_count)
@@ -169,7 +170,7 @@ namespace selenite
                 {
                     return nullptr;
                 }
-                grown->size = size;
+                grown->size = static_cast<std::uint64_t>(size);
                 grown->class_index = k_tls_class_count;
                 return reinterpret_cast<char*>(grown) + k_tls_alloc_header;
             }
