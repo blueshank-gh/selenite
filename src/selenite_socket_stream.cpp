@@ -42,31 +42,31 @@ namespace selenite
 
         static_assert(sizeof(TlsBlockHeader) == k_tls_alloc_header);
 
-        thread_local void* g_tls_free_heads[k_tls_class_count] = {};
-        thread_local std::size_t g_tls_free_counts[k_tls_class_count] = {};
-        thread_local bool g_tls_pool_alive = true;
-
-        struct TlsPoolGuard
+        struct TlsPool
         {
-            ~TlsPoolGuard()
+            void* free_heads[k_tls_class_count] = {};
+            std::size_t free_counts[k_tls_class_count] = {};
+            bool alive = true;
+
+            ~TlsPool()
             {
-                g_tls_pool_alive = false;
+                alive = false;
                 for (std::size_t index = 0; index < k_tls_class_count; ++index)
                 {
-                    void* node = g_tls_free_heads[index];
+                    void* node = free_heads[index];
                     while (node != nullptr)
                     {
                         void* next = *static_cast<void**>(node);
                         std::free(static_cast<char*>(node) - k_tls_alloc_header);
                         node = next;
                     }
-                    g_tls_free_heads[index] = nullptr;
-                    g_tls_free_counts[index] = 0;
+                    free_heads[index] = nullptr;
+                    free_counts[index] = 0;
                 }
             }
         };
 
-        thread_local TlsPoolGuard g_tls_pool_guard;
+        thread_local TlsPool g_tls_pool;
 
         std::size_t tls_size_class(std::size_t size)
         {
@@ -99,11 +99,11 @@ namespace selenite
                 return reinterpret_cast<char*>(header) + k_tls_alloc_header;
             }
             void* payload = nullptr;
-            if (g_tls_pool_alive && g_tls_free_heads[cls] != nullptr)
+            if (g_tls_pool.alive && g_tls_pool.free_heads[cls] != nullptr)
             {
-                payload = g_tls_free_heads[cls];
-                g_tls_free_heads[cls] = *static_cast<void**>(payload);
-                --g_tls_free_counts[cls];
+                payload = g_tls_pool.free_heads[cls];
+                g_tls_pool.free_heads[cls] = *static_cast<void**>(payload);
+                --g_tls_pool.free_counts[cls];
             }
             else
             {
@@ -128,19 +128,19 @@ namespace selenite
             }
             auto* header = reinterpret_cast<TlsBlockHeader*>(static_cast<char*>(pointer) - k_tls_alloc_header);
             const std::size_t cls = static_cast<std::size_t>(header->class_index);
-            if (cls >= k_tls_class_count || !g_tls_pool_alive)
+            if (cls >= k_tls_class_count || !g_tls_pool.alive)
             {
                 std::free(header);
                 return;
             }
-            if (g_tls_free_counts[cls] >= k_tls_max_free_per_class)
+            if (g_tls_pool.free_counts[cls] >= k_tls_max_free_per_class)
             {
                 std::free(header);
                 return;
             }
-            *static_cast<void**>(pointer) = g_tls_free_heads[cls];
-            g_tls_free_heads[cls] = pointer;
-            ++g_tls_free_counts[cls];
+            *static_cast<void**>(pointer) = g_tls_pool.free_heads[cls];
+            g_tls_pool.free_heads[cls] = pointer;
+            ++g_tls_pool.free_counts[cls];
         }
 
         void* tls_realloc(void* pointer, std::size_t size, const char* file, int line)
