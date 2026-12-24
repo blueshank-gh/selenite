@@ -1,0 +1,165 @@
+schema = 1
+
+[recipe]
+name = "selenite"
+kind = "extension"
+version = "0.7.5-pre"
+description = "Selenite networking runtime for Lua (async, HTTP, WebSocket, RPC, Redis, NATS)"
+license = "Apache-2.0"
+module = "selenite"
+entry_symbol = "luaopen_selenite"
+abi_contract = 1
+
+[source]
+kind = "repo"
+
+[lua]
+families = ["5.1", "5.2", "5.3", "5.4", "5.5", "luajit", "luau"]
+dynamic = true
+
+[build]
+backend = "cmake"
+object = true
+static_runtime = true
+
+[build.cmake]
+target = "selenite_vjit"
+
+[build.cmake.target_by_lua]
+"5.1" = "selenite_v51"
+"5.2" = "selenite_v52"
+"5.3" = "selenite_v53"
+"5.4" = "selenite_v54"
+"5.5" = "selenite_v55"
+luajit = "selenite_vjit"
+luau = "selenite_vluau"
+
+[features.tls]
+description = "Enable TLS through OpenSSL"
+default = true
+
+[features.tls.cmake]
+option = "SELENITE_ENABLE_TLS"
+value = "ON"
+
+[features.sodium]
+description = "Enable selenite.sodium through libsodium"
+default = true
+
+[features.sodium.cmake]
+option = "SELENITE_ENABLE_SODIUM"
+value = "ON"
+
+[features.rtc]
+description = "Enable selenite.rtc through libdatachannel"
+default = true
+
+[features.rtc.cmake]
+option = "SELENITE_ENABLE_RTC"
+value = "ON"
+
+[features.http2]
+description = "Enable HTTP/2 server support through nghttp2"
+default = true
+
+[features.http2.cmake]
+option = "SELENITE_ENABLE_HTTP2"
+value = "ON"
+
+[features.http3]
+description = "Enable experimental HTTP/3 support"
+default = false
+
+[features.http3.cmake]
+option = "SELENITE_ENABLE_HTTP3"
+value = "ON"
+
+[features.zlib]
+description = "Enable zlib HTTP compression"
+default = true
+
+[features.zlib.cmake]
+option = "SELENITE_ENABLE_ZLIB"
+value = "ON"
+
+[features.brotli]
+description = "Enable Brotli HTTP compression"
+default = true
+
+[features.brotli.cmake]
+option = "SELENITE_ENABLE_BROTLI"
+value = "ON"
+
+[features.zstd]
+description = "Enable Zstandard HTTP compression"
+default = true
+
+[features.zstd.cmake]
+option = "SELENITE_ENABLE_ZSTD"
+value = "ON"
+
+[features.static-deps]
+description = "Prefer static native dependencies"
+default = true
+
+[features.static-deps.cmake]
+option = "SELENITE_STATIC_DEPS"
+value = "ON"
+
+[features.static-stdlib]
+description = "Link the GNU C++ runtime and libgcc statically"
+default = true
+
+[features.static-stdlib.cmake]
+option = "SELENITE_STATIC_STDLIB"
+value = "ON"
+
+[features.benchmarks]
+description = "Build Selenite benchmark tools"
+default = false
+
+[features.benchmarks.cmake]
+option = "SELENITE_BUILD_BENCHMARKS"
+value = "ON"
+
+[native_dependencies.libcurl]
+version = ">=8.0.0, <9.0.0"
+
+[native_dependencies.openssl]
+version = ">=3.0.0, <4.0.0"
+feature = "tls"
+
+[native_dependencies.libsodium]
+version = ">=1.0.0, <2.0.0"
+feature = "sodium"
+
+[native_dependencies.libdatachannel]
+version = ">=0.22.0, <0.23.0"
+feature = "rtc"
+
+[native_dependencies.nghttp2]
+version = ">=1.0.0, <2.0.0"
+feature = "http2"
+
+[native_dependencies.ngtcp2]
+version = ">=1.0.0, <2.0.0"
+feature = "http3"
+
+[native_dependencies.nghttp3]
+version = ">=1.0.0, <2.0.0"
+feature = "http3"
+
+[native_dependencies.zlib]
+version = ">=1.3.0, <1.4.0"
+feature = "zlib"
+
+[native_dependencies.brotli]
+version = ">=1.1.0, <1.2.0"
+feature = "brotli"
+
+[native_dependencies.zstd]
+version = ">=1.5.0, <1.6.0"
+feature = "zstd"
+
+[notices]
+files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
