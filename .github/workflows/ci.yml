@@ -253,7 +253,7 @@ jobs:
           import json
           import os
 
-          variants = ["baseline", "no-tls", "no-sodium", "no-rtc", "minimal"] if os.environ.get("INPUT_VARIANTS") == "all" else ["baseline"]
+          variants = ["baseline", "no-tls", "no-sodium", "no-rtc", "no-sql", "minimal"] if os.environ.get("INPUT_VARIANTS") == "all" else ["baseline"]
           groups = ["v51", "v52", "v53", "v54", "v55", "vjit", "vluau", "common"]
 
           def build_matrix(archs, include_non_baseline_arm=True):
@@ -302,12 +302,14 @@ jobs:
       - name: Resolve features
         shell: pwsh
         run: |
-          $tls = if ("${{ matrix.variant }}" -eq "baseline" -or "${{ matrix.variant }}" -eq "no-sodium" -or "${{ matrix.variant }}" -eq "no-rtc") { "ON" } else { "OFF" }
-          $sodium = if ("${{ matrix.variant }}" -eq "baseline" -or "${{ matrix.variant }}" -eq "no-tls" -or "${{ matrix.variant }}" -eq "no-rtc") { "ON" } else { "OFF" }
-          $rtc = if ("${{ matrix.variant }}" -eq "baseline" -or "${{ matrix.variant }}" -eq "no-tls" -or "${{ matrix.variant }}" -eq "no-sodium") { "ON" } else { "OFF" }
+          $tls = if ("${{ matrix.variant }}" -eq "baseline" -or "${{ matrix.variant }}" -eq "no-sodium" -or "${{ matrix.variant }}" -eq "no-rtc" -or "${{ matrix.variant }}" -eq "no-sql") { "ON" } else { "OFF" }
+          $sodium = if ("${{ matrix.variant }}" -eq "baseline" -or "${{ matrix.variant }}" -eq "no-tls" -or "${{ matrix.variant }}" -eq "no-rtc" -or "${{ matrix.variant }}" -eq "no-sql") { "ON" } else { "OFF" }
+          $rtc = if ("${{ matrix.variant }}" -eq "baseline" -or "${{ matrix.variant }}" -eq "no-tls" -or "${{ matrix.variant }}" -eq "no-sodium" -or "${{ matrix.variant }}" -eq "no-sql") { "ON" } else { "OFF" }
+          $sql = if ("${{ matrix.variant }}" -eq "no-sql") { "OFF" } else { "ON" }
           "SELENITE_TLS=$tls" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "SELENITE_SODIUM=$sodium" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "SELENITE_RTC=$rtc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SELENITE_SQL=$sql" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Prepare pinned vcpkg
         shell: pwsh
@@ -444,7 +446,7 @@ jobs:
 
       - name: Configure
         shell: cmd
-        run: call "${{ steps.msvc.outputs.wrapper }}" cmake -S . -B build/windows-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DSELENITE_BUILD_BENCHMARKS=OFF -DSELENITE_ENABLE_TLS=%SELENITE_TLS% -DSELENITE_ENABLE_SODIUM=%SELENITE_SODIUM% -DSELENITE_ENABLE_RTC=%SELENITE_RTC% -DSELENITE_STATIC_DEPS=ON -DSELENITE_REQUIRE_TLS=%SELENITE_TLS% -DSELENITE_REQUIRE_SODIUM=%SELENITE_SODIUM% -DSELENITE_REQUIRE_RTC=%SELENITE_RTC% -DSELENITE_REQUIRE_BROTLI=ON -DSELENITE_REQUIRE_ZSTD=ON
+        run: call "${{ steps.msvc.outputs.wrapper }}" cmake -S . -B build/windows-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DSELENITE_BUILD_BENCHMARKS=OFF -DSELENITE_ENABLE_TLS=%SELENITE_TLS% -DSELENITE_ENABLE_SODIUM=%SELENITE_SODIUM% -DSELENITE_ENABLE_RTC=%SELENITE_RTC% -DSELENITE_ENABLE_POSTGRES=%SELENITE_SQL% -DSELENITE_ENABLE_MYSQL=%SELENITE_SQL% -DSELENITE_STATIC_DEPS=ON -DSELENITE_REQUIRE_TLS=%SELENITE_TLS% -DSELENITE_REQUIRE_SODIUM=%SELENITE_SODIUM% -DSELENITE_REQUIRE_RTC=%SELENITE_RTC% -DSELENITE_REQUIRE_BROTLI=ON -DSELENITE_REQUIRE_ZSTD=ON
 
       - name: Build group
         if: matrix.group != 'all'
@@ -577,12 +579,18 @@ jobs:
             no-tls) tls=OFF; sodium=ON; rtc=ON ;;
             no-sodium) tls=ON; sodium=OFF; rtc=ON ;;
             no-rtc) tls=ON; sodium=ON; rtc=OFF ;;
+            no-sql) tls=ON; sodium=ON; rtc=ON ;;
             minimal) tls=OFF; sodium=OFF; rtc=OFF ;;
             *) echo "unknown variant: ${{ matrix.variant }}" >&2; exit 1 ;;
           esac
+          sql=ON
+          if [ "${{ matrix.variant }}" = "no-sql" ]; then
+            sql=OFF
+          fi
           echo "SELENITE_TLS=$tls" >> "$GITHUB_ENV"
           echo "SELENITE_SODIUM=$sodium" >> "$GITHUB_ENV"
           echo "SELENITE_RTC=$rtc" >> "$GITHUB_ENV"
+          echo "SELENITE_SQL=$sql" >> "$GITHUB_ENV"
 
       - name: Restore vcpkg cache
         id: vcpkg-cache
@@ -708,7 +716,7 @@ jobs:
 
       - name: Configure
         run: |
-          flags=("-DCMAKE_C_COMPILER_LAUNCHER=ccache" "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache" "-DSELENITE_ENABLE_TLS=$SELENITE_TLS" "-DSELENITE_ENABLE_SODIUM=$SELENITE_SODIUM" "-DSELENITE_ENABLE_RTC=$SELENITE_RTC" "-DSELENITE_STATIC_DEPS=ON" "-DSELENITE_CURL_ROOT=$SELENITE_CURL_ROOT" "-DOPENSSL_ROOT_DIR=$SELENITE_OPENSSL_ROOT" "-DSELENITE_BROTLI_ROOT=$SELENITE_BROTLI_ROOT" "-DSELENITE_ZSTD_ROOT=$SELENITE_ZSTD_ROOT" "-DSELENITE_REQUIRE_BROTLI=ON" "-DSELENITE_REQUIRE_ZSTD=ON")
+          flags=("-DCMAKE_C_COMPILER_LAUNCHER=ccache" "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache" "-DSELENITE_ENABLE_TLS=$SELENITE_TLS" "-DSELENITE_ENABLE_SODIUM=$SELENITE_SODIUM" "-DSELENITE_ENABLE_RTC=$SELENITE_RTC" "-DSELENITE_ENABLE_POSTGRES=$SELENITE_SQL" "-DSELENITE_ENABLE_MYSQL=$SELENITE_SQL" "-DSELENITE_STATIC_DEPS=ON" "-DSELENITE_CURL_ROOT=$SELENITE_CURL_ROOT" "-DOPENSSL_ROOT_DIR=$SELENITE_OPENSSL_ROOT" "-DSELENITE_BROTLI_ROOT=$SELENITE_BROTLI_ROOT" "-DSELENITE_ZSTD_ROOT=$SELENITE_ZSTD_ROOT" "-DSELENITE_REQUIRE_BROTLI=ON" "-DSELENITE_REQUIRE_ZSTD=ON")
           if [ "$SELENITE_TLS" = "ON" ]; then
             flags+=("-DSELENITE_REQUIRE_TLS=ON")
           fi
@@ -1015,10 +1023,10 @@ jobs:
           group="${{ matrix.group }}"
           if [ "$group" = "common" ]; then
             ctest --test-dir build/linux-arm --output-on-failure --parallel 1 \
-              -R '^(runtime_io_pool|runtime_event_layer|http_stream_lifecycle|http_stream_compression|h2_client_behaviors|alpn_negotiation|dyn_sol_symbol_resolution)$'
+              -R '^(runtime_io_pool|runtime_event_layer|http_stream_lifecycle|http_stream_compression|h2_client_behaviors|alpn_negotiation|dyn_sol_symbol_resolution|sql_crypto_test|sql_postgres_protocol_test|sql_mysql_protocol_test|socket_tls_upgrade)$'
           elif [ "$group" = "vjit" ]; then
             ctest --test-dir build/linux-arm --output-on-failure --parallel 1 \
-              -E '^(e2e_v5[1-5]_|e2e_luau_|artifact_selenite_v5[1-5]$|artifact_selenite_vluau$|dyn_sol_symbol_resolution$|runtime_event_layer$|runtime_io_pool$|http_stream_lifecycle$|http_stream_compression$|h2_client_behaviors$|alpn_negotiation$|dyn_sol_symbol_resolution_luau$|runtime_event_layer_luau$|runtime_io_pool_luau$)'
+              -E '^(e2e_v5[1-5]_|e2e_luau_|artifact_selenite_v5[1-5]$|artifact_selenite_vluau$|dyn_sol_symbol_resolution$|runtime_event_layer$|runtime_io_pool$|http_stream_lifecycle$|http_stream_compression$|h2_client_behaviors$|alpn_negotiation$|sql_crypto_test$|sql_postgres_protocol_test$|sql_mysql_protocol_test$|socket_tls_upgrade$|dyn_sol_symbol_resolution_luau$|runtime_event_layer_luau$|runtime_io_pool_luau$)'
           elif [ "$group" = "vluau" ]; then
             ctest --test-dir build/linux-arm --output-on-failure --parallel 1 \
               -R '^(e2e_luau_|dyn_sol_symbol_resolution_luau$|runtime_event_layer_luau$|runtime_io_pool_luau$|artifact_selenite_vluau$)'

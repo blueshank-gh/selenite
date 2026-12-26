@@ -3,8 +3,8 @@ schema = 1
 [recipe]
 name = "selenite"
 kind = "extension"
-version = "0.7.5-pre"
-description = "Selenite networking runtime for Lua (async, HTTP, WebSocket, RPC, Redis, NATS)"
+version = "0.8.0-pre"
+description = "Selenite networking runtime for Lua (async, HTTP, WebSocket, RPC, Redis, NATS, SQL)"
 license = "Apache-2.0"
 module = "selenite"
 entry_symbol = "luaopen_selenite"
@@ -56,6 +56,22 @@ default = true
 
 [features.rtc.cmake]
 option = "SELENITE_ENABLE_RTC"
+value = "ON"
+
+[features.postgres]
+description = "Enable the selenite.sql.postgres wire-protocol client"
+default = true
+
+[features.postgres.cmake]
+option = "SELENITE_ENABLE_POSTGRES"
+value = "ON"
+
+[features.mysql]
+description = "Enable the selenite.sql.mysql wire-protocol client"
+default = true
+
+[features.mysql.cmake]
+option = "SELENITE_ENABLE_MYSQL"
 value = "ON"
 
 [features.http2]

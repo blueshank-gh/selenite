@@ -597,6 +597,75 @@ namespace selenite
 #endif
     }
 
+#if SELENITE_ENABLE_TLS
+    bool SocketStream::can_upgrade_client_tls() const
+    {
+        return is_client_ && tls_stream_ == nullptr && socket_.is_open();
+    }
+
+    void SocketStream::async_upgrade_client_tls(
+        std::shared_ptr<asio::ssl::context> tls_context, bool verify_tls, std::string server_name, std::shared_ptr<ClientTlsSession> tls_session,
+        std::function<void(const asio::error_code&)> handler)
+    {
+        if (!can_upgrade_client_tls() || !tls_context)
+        {
+            asio::post(
+                io(), [handler = std::move(handler)]() mutable { handler(asio::error::make_error_code(asio::error::operation_not_supported)); });
+            return;
+        }
+        asio::io_context& context = io();
+        std::unique_ptr<asio::ssl::stream<asio::ip::tcp::socket>> stream;
+        try
+        {
+            stream = std::make_unique<asio::ssl::stream<asio::ip::tcp::socket>>(std::move(socket_), *tls_context);
+        }
+        catch (const std::exception&)
+        {
+            asio::post(
+                context, [handler = std::move(handler)]() mutable { handler(asio::error::make_error_code(asio::error::operation_not_supported)); });
+            return;
+        }
+        tls_context_ = std::move(tls_context);
+        verify_tls_ = verify_tls;
+        server_name_ = std::move(server_name);
+        tls_session_ = std::move(tls_session);
+        tls_stream_ = std::move(stream);
+        SSL_clear_mode(tls_stream_->native_handle(), SSL_MODE_RELEASE_BUFFERS);
+        if (!server_name_.empty())
+        {
+            SSL_set_tlsext_host_name(tls_stream_->native_handle(), server_name_.c_str());
+        }
+        if (verify_tls_)
+        {
+            tls_stream_->set_verify_mode(asio::ssl::verify_peer);
+            if (!server_name_.empty())
+            {
+                tls_stream_->set_verify_callback(asio::ssl::host_name_verification(server_name_));
+            }
+        }
+        else
+        {
+            tls_stream_->set_verify_mode(asio::ssl::verify_none);
+        }
+        if (tls_session_)
+        {
+            attach_client_tls_session(tls_stream_->native_handle(), tls_session_);
+        }
+        auto self = shared_from_this();
+        tls_stream_->async_handshake(asio::ssl::stream_base::client, [self, handler = std::move(handler)](const asio::error_code& error) mutable {
+            if (!error && self->tls_stream_)
+            {
+                if (self->tls_session_)
+                {
+                    capture_client_tls_session(self->tls_stream_->native_handle(), self->tls_session_);
+                }
+                self->alpn_protocol_.clear();
+            }
+            handler(error);
+        });
+    }
+#endif
+
     const std::string& SocketStream::alpn_protocol() const
     {
         return alpn_protocol_;

@@ -9,6 +9,7 @@ local ICONS = {
 	websocket = '<path d="M5 12a7 7 0 0 1 14 0"/><path d="M8 12a4 4 0 0 1 8 0"/><circle cx="12" cy="12" r="1.5"/><path d="M12 14v6"/>',
 	raw = '<path d="M4 7h6a3 3 0 0 1 3 3v4a3 3 0 0 0 3 3h4"/><circle cx="4" cy="7" r="2"/><circle cx="20" cy="17" r="2"/>',
 	rpc = '<path d="M4 8h14"/><path d="M15 5l3 3-3 3"/><path d="M20 16H6"/><path d="M9 13l-3 3 3 3"/>',
+	sql = '<ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/><path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/>',
 	rtc = '<rect x="3" y="6" width="12" height="12" rx="2"/><path d="M15 10l6-3v10l-6-3z"/>',
 	crypto = '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
 	codecs = '<path d="M8 4C6 4 5 5 5 7v3c0 1-1 2-2 2 1 0 2 1 2 2v3c0 2 1 3 3 3"/><path d="M16 4c2 0 3 1 3 3v3c0 1 1 2 2 2-1 0-2 1-2 2v3c0 2-1 3-3 3"/>',
@@ -45,6 +46,12 @@ local FEATURE_CARDS = {
 		title = "RPC, messaging, and Redis",
 		text = "JSON-RPC 2.0 over HTTP, an MQTT 3.1.1 client, NATS core with JetStream, KV, and object store subsets, and a RESP2 and RESP3 client for Redis and Valkey.",
 		links = { { label = "RPC", href = "/docs/RPC" }, { label = "MQ", href = "/docs/MQ" }, { label = "NATS", href = "/docs/NATS" }, { label = "Redis", href = "/docs/Redis" } },
+	},
+	{
+		icon = "sql",
+		title = "SQL",
+		text = "Async Postgres and MySQL/MariaDB wire-protocol clients with TLS, prepared statements, transactions, and parameterized queries.",
+		links = { { label = "SQL guide", href = "/docs/SQL" } },
 	},
 	{
 		icon = "rtc",
@@ -489,7 +496,7 @@ function Views.Landing(site, stats, render_ms, updater)
 	local runtime = tostring(site.runtime_name or _VERSION)
 	local render_label = type(render_ms) == "string" and render_ms or string.format("%.2f ms", render_ms or 0)
 	local out = {
-		head(site, "Selenite - Networking for Lua, with a C++ core", "Selenite is a Lua-agnostic communication library. Async HTTP, WebSocket, raw sockets, RPC, MQTT, NATS, Redis and Valkey, WebRTC, and crypto helpers with a C++ network core."),
+		head(site, "Selenite - Networking for Lua, with a C++ core", "Selenite is a Lua-agnostic communication library. Async HTTP, WebSocket, raw sockets, RPC, MQTT, NATS, Redis and Valkey, SQL, WebRTC, and crypto helpers with a C++ network core."),
 		'<body class="landing-page">',
 		'<a class="skip-link" href="#main">Skip to content</a>',
 		topbar(site, "landing"),
@@ -499,7 +506,7 @@ function Views.Landing(site, stats, render_ms, updater)
 		'<div class="container hero-grid">',
 		'<div class="hero-copy">',
 		'<h1>Networking for Lua,<span class="headline-gradient">with a C++ core.</span></h1>',
-		'<p class="lede">Selenite exposes application-level networking to Lua and keeps the network core in C++. HTTP, WebSocket, raw sockets, RPC, MQTT, NATS, Redis and Valkey, and WebRTC share one owner-thread runtime loop.</p>',
+		'<p class="lede">Selenite exposes application-level networking to Lua and keeps the network core in C++. HTTP, WebSocket, raw sockets, RPC, MQTT, NATS, Redis and Valkey, SQL, and WebRTC share one owner-thread runtime loop.</p>',
 		'<div class="hero-actions"><a class="button button-primary" href="/docs/Getting-Started">Get started', icon("arrow"), '</a><a class="button button-secondary" href="/docs/HTTP">Explore the API</a></div>',
 		'<div class="hero-badges"><span class="badge">Lua 5.1 to 5.5</span><span class="badge">LuaJIT 2.1</span><span class="badge">Luau</span><span class="badge">Windows and Linux</span><span class="badge">x86, x64, ARM & AARCH64</span></div>',
 		"</div>",

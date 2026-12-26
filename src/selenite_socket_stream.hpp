@@ -90,6 +90,12 @@ namespace selenite
 
         asio::io_context& io() override;
         bool using_tls() const;
+#if SELENITE_ENABLE_TLS
+        bool can_upgrade_client_tls() const;
+        void async_upgrade_client_tls(
+            std::shared_ptr<asio::ssl::context> tls_context, bool verify_tls, std::string server_name, std::shared_ptr<ClientTlsSession> tls_session,
+            std::function<void(const asio::error_code&)> handler);
+#endif
         const std::string& alpn_protocol() const;
         bool is_open() const override;
         asio::ip::tcp::socket& lowest_layer();

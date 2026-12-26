@@ -291,6 +291,31 @@ namespace selenite
         std::string message;
     };
 
+    struct SqlClientConnectEvent
+    {
+        EventTarget target;
+        bool reconnect = false;
+    };
+
+    struct SqlClientDisconnectEvent
+    {
+        EventTarget target;
+        std::string code;
+        std::string message;
+    };
+
+    struct SqlClientErrorEvent
+    {
+        EventTarget target;
+        std::string code;
+        std::string message;
+    };
+
+    struct SqlRequestCompletionEvent
+    {
+        EventTarget target;
+    };
+
     struct NatsRequestCompletionEvent
     {
         EventTarget target;
@@ -457,11 +482,11 @@ namespace selenite
         WebSocketDisconnectEvent, WebSocketReconnectEvent, RpcCompletionEvent, RpcNotifyCleanupEvent, RpcRequestDispatchEvent, RpcRequestCancelEvent,
         PromiseDeliveryEvent, PromiseTimeoutEvent, HttpChainCancelEvent, WsHandshakeTimeoutEvent, MqErrorEvent, MqConnectEvent, MqReconnectEvent,
         MqDisconnectEvent, MqPublishCompletionEvent, MqMessageEvent, RedisClientConnectEvent, RedisClientDisconnectEvent, RedisClientErrorEvent,
-        RedisRequestCompletionEvent, RedisSubscriptionMessageEvent, RedisSubscriptionErrorEvent, NatsRequestCompletionEvent, NatsFlushCompletionEvent,
-        NatsPullCompletionEvent, NatsClientErrorEvent, NatsClientDisconnectEvent, NatsClientConnectEvent, NatsMessageEvent, NatsKvResultEvent,
-        NatsConsumeResultEvent, NatsObjectResultEvent, RtcChannelOpenEvent, RtcChannelMessageEvent, RtcChannelCloseEvent, RtcChannelErrorEvent,
-        RtcPeerLocalDescriptionEvent, RtcPeerLocalCandidateEvent, RtcPeerStateEvent, RtcPeerIceStateEvent, RtcPeerGatheringStateEvent,
-        RtcPeerDataChannelEvent, GenericEvent>;
+        RedisRequestCompletionEvent, RedisSubscriptionMessageEvent, RedisSubscriptionErrorEvent, SqlClientConnectEvent, SqlClientDisconnectEvent,
+        SqlClientErrorEvent, SqlRequestCompletionEvent, NatsRequestCompletionEvent, NatsFlushCompletionEvent, NatsPullCompletionEvent,
+        NatsClientErrorEvent, NatsClientDisconnectEvent, NatsClientConnectEvent, NatsMessageEvent, NatsKvResultEvent, NatsConsumeResultEvent,
+        NatsObjectResultEvent, RtcChannelOpenEvent, RtcChannelMessageEvent, RtcChannelCloseEvent, RtcChannelErrorEvent, RtcPeerLocalDescriptionEvent,
+        RtcPeerLocalCandidateEvent, RtcPeerStateEvent, RtcPeerIceStateEvent, RtcPeerGatheringStateEvent, RtcPeerDataChannelEvent, GenericEvent>;
 
     struct EventTargetBase
     {

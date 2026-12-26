@@ -116,6 +116,52 @@ foreach(target selenite_v51 selenite_v52 selenite_v53 selenite_v54 selenite_v55 
     )
 endforeach()
 
+add_executable(selenite_sql_crypto_test
+    sql_crypto_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_sql_crypto.cpp
+)
+target_compile_features(selenite_sql_crypto_test PRIVATE cxx_std_20)
+set_target_properties(selenite_sql_crypto_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+)
+if(MSVC AND SELENITE_MSVC_STATIC_RUNTIME)
+    set_property(TARGET selenite_sql_crypto_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+add_test(NAME sql_crypto_test COMMAND selenite_sql_crypto_test)
+set_tests_properties(sql_crypto_test PROPERTIES TIMEOUT 30)
+
+add_executable(selenite_sql_postgres_protocol_test
+    sql_postgres_protocol_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_sql_postgres_protocol.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_sql_crypto.cpp
+)
+target_include_directories(selenite_sql_postgres_protocol_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(selenite_sql_postgres_protocol_test PRIVATE cxx_std_20)
+set_target_properties(selenite_sql_postgres_protocol_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+)
+if(MSVC AND SELENITE_MSVC_STATIC_RUNTIME)
+    set_property(TARGET selenite_sql_postgres_protocol_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+add_test(NAME sql_postgres_protocol_test COMMAND selenite_sql_postgres_protocol_test)
+set_tests_properties(sql_postgres_protocol_test PROPERTIES TIMEOUT 30)
+
+add_executable(selenite_sql_mysql_protocol_test
+    sql_mysql_protocol_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_sql_mysql_protocol.cpp
+    ${PROJECT_SOURCE_DIR}/src/selenite_sql_crypto.cpp
+)
+target_include_directories(selenite_sql_mysql_protocol_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(selenite_sql_mysql_protocol_test PRIVATE cxx_std_20)
+set_target_properties(selenite_sql_mysql_protocol_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+)
+if(MSVC AND SELENITE_MSVC_STATIC_RUNTIME)
+    set_property(TARGET selenite_sql_mysql_protocol_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+add_test(NAME sql_mysql_protocol_test COMMAND selenite_sql_mysql_protocol_test)
+set_tests_properties(sql_mysql_protocol_test PROPERTIES TIMEOUT 30)
+
 if(SELENITE_ENABLE_TLS)
     add_executable(selenite_alpn_test
         alpn_test.cpp
@@ -157,6 +203,46 @@ if(SELENITE_ENABLE_TLS)
             "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
     )
     set_tests_properties(alpn_negotiation PROPERTIES TIMEOUT 30)
+
+    add_executable(selenite_socket_tls_upgrade_test
+        socket_tls_upgrade_test.cpp
+        ${PROJECT_SOURCE_DIR}/src/selenite_socket_stream.cpp
+    )
+    target_compile_definitions(selenite_socket_tls_upgrade_test PRIVATE
+        SELENITE_ENABLE_TLS=1
+        SELENITE_ENABLE_HTTP2=0
+        ASIO_STANDALONE
+        ASIO_NO_DEPRECATED
+    )
+    if(WIN32)
+        target_compile_definitions(selenite_socket_tls_upgrade_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+    endif()
+    target_include_directories(selenite_socket_tls_upgrade_test PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/third_party/asio/include
+    )
+    target_compile_features(selenite_socket_tls_upgrade_test PRIVATE cxx_std_20)
+    set_target_properties(selenite_socket_tls_upgrade_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+    )
+    if(MSVC AND SELENITE_MSVC_STATIC_RUNTIME)
+        set_property(TARGET selenite_socket_tls_upgrade_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+    target_link_libraries(selenite_socket_tls_upgrade_test PRIVATE
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+    )
+    if(WIN32)
+        target_link_libraries(selenite_socket_tls_upgrade_test PRIVATE ws2_32 mswsock bcrypt)
+    endif()
+
+    add_test(NAME socket_tls_upgrade
+        COMMAND selenite_socket_tls_upgrade_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_cert.pem"
+            "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_key.pem"
+    )
+    set_tests_properties(socket_tls_upgrade PROPERTIES TIMEOUT 30)
 endif()
 
 if(SELENITE_ENABLE_TLS AND SELENITE_ENABLE_HTTP2)
@@ -619,6 +705,10 @@ selenite_add_build_group(common
     selenite_http_stream_compression_test
     selenite_h2_client_test
     selenite_alpn_test
+    selenite_sql_crypto_test
+    selenite_sql_postgres_protocol_test
+    selenite_sql_mysql_protocol_test
+    selenite_socket_tls_upgrade_test
 )
 
 if(SELENITE_TEST_LUA)
@@ -880,6 +970,24 @@ if(SELENITE_TEST_LUA)
             --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_redis.lua"
     )
     set_tests_properties(e2e_redis PROPERTIES TIMEOUT 120)
+    if(SELENITE_ENABLE_POSTGRES)
+        add_test(NAME e2e_postgres
+            COMMAND selenite_e2e_host
+                --lua "${SELENITE_TEST_LUA}"
+                --module $<TARGET_FILE:selenite_vjit>
+                --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_postgres.lua"
+        )
+        set_tests_properties(e2e_postgres PROPERTIES TIMEOUT 120)
+    endif()
+    if(SELENITE_ENABLE_MYSQL)
+        add_test(NAME e2e_mysql
+            COMMAND selenite_e2e_host
+                --lua "${SELENITE_TEST_LUA}"
+                --module $<TARGET_FILE:selenite_vjit>
+                --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_mysql.lua"
+        )
+        set_tests_properties(e2e_mysql PROPERTIES TIMEOUT 120)
+    endif()
     add_test(NAME e2e_buffer
         COMMAND selenite_e2e_host
             --lua "${SELENITE_TEST_LUA}"
@@ -1196,6 +1304,14 @@ else()
     add_test(NAME e2e_nats_auth COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_nats_auth.lua")
     add_test(NAME e2e_redis COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_redis.lua")
     set_tests_properties(e2e_redis PROPERTIES TIMEOUT 120)
+    if(SELENITE_ENABLE_POSTGRES)
+        add_test(NAME e2e_postgres COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_postgres.lua")
+        set_tests_properties(e2e_postgres PROPERTIES TIMEOUT 120)
+    endif()
+    if(SELENITE_ENABLE_MYSQL)
+        add_test(NAME e2e_mysql COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_mysql.lua")
+        set_tests_properties(e2e_mysql PROPERTIES TIMEOUT 120)
+    endif()
     add_test(NAME e2e_buffer COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_buffer.lua")
     add_test(NAME e2e_codecs COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_codecs.lua")
     add_test(NAME e2e_util COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_util.lua")
@@ -1461,6 +1577,12 @@ endif()
         selenite_add_luau_e2e(nats_reconnect e2e_nats_reconnect.lua)
         selenite_add_luau_e2e(nats_auth e2e_nats_auth.lua)
         selenite_add_luau_e2e(redis e2e_redis.lua)
+        if(SELENITE_ENABLE_POSTGRES)
+            selenite_add_luau_e2e(postgres e2e_postgres.lua)
+        endif()
+        if(SELENITE_ENABLE_MYSQL)
+            selenite_add_luau_e2e(mysql e2e_mysql.lua)
+        endif()
         selenite_add_luau_e2e(raw_sharded e2e_raw_sharded.lua)
         selenite_add_luau_e2e(ws_tls e2e_ws_tls.lua)
         selenite_add_luau_e2e(rpc_tls e2e_rpc_tls.lua)
@@ -1478,6 +1600,12 @@ endif()
         set_tests_properties(e2e_luau_runtime_io e2e_luau_endpoint_cache PROPERTIES TIMEOUT 60)
         set_tests_properties(e2e_luau_shutdown e2e_luau_shutdown_gmod e2e_luau_raw_shutdown e2e_luau_raw_shutdown_gmod PROPERTIES TIMEOUT 30)
         set_tests_properties(e2e_luau_mq e2e_luau_mq_reconnect e2e_luau_nats e2e_luau_nats_js e2e_luau_nats_reconnect e2e_luau_nats_auth e2e_luau_redis PROPERTIES TIMEOUT 120)
+        if(TEST e2e_luau_postgres)
+            set_tests_properties(e2e_luau_postgres PROPERTIES TIMEOUT 120)
+        endif()
+        if(TEST e2e_luau_mysql)
+            set_tests_properties(e2e_luau_mysql PROPERTIES TIMEOUT 120)
+        endif()
 
         foreach(_workers 1 2 4)
             selenite_add_luau_e2e(sharded_shutdown_w${_workers} e2e_sharded_shutdown.lua)

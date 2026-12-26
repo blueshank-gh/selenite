@@ -1,11 +1,13 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(selenite VERSION 0.7.5 LANGUAGES C CXX)
-set(SELENITE_VERSION "0.7.5-pre")
+project(selenite VERSION 0.8.0 LANGUAGES C CXX)
+set(SELENITE_VERSION "0.8.0-pre")
 
 option(SELENITE_ENABLE_TLS "Enable TLS support. http/https and ws/wss remain runtime scheme choices; OpenSSL is linked only when this is ON. Default ON; disabled with a warning if OpenSSL is not found." ON)
 option(SELENITE_ENABLE_SODIUM "Enable selenite.sodium backed by libsodium. When ON, libsodium is located and linked; when OFF, the module is absent. Default ON; disabled with a warning if libsodium is not found." ON)
 option(SELENITE_ENABLE_RTC "Enable selenite.rtc backed by libdatachannel (data channels only). Default ON; disabled with a warning if libdatachannel is not found." ON)
+option(SELENITE_ENABLE_POSTGRES "Enable selenite.sql.postgres wire-protocol client. Default ON." ON)
+option(SELENITE_ENABLE_MYSQL "Enable selenite.sql.mysql wire-protocol client. Default ON." ON)
 option(SELENITE_ENABLE_HTTP2 "Enable HTTP/2 server support when TLS and nghttp2 are available. Default ON; disabled with a warning when TLS or nghttp2 is unavailable." ON)
 option(SELENITE_ENABLE_HTTP3 "Enable experimental HTTP/3 server support when TLS, a QUIC-capable TLS backend, ngtcp2, and nghttp3 are available. Default OFF; disabled with a warning when unavailable." OFF)
 option(SELENITE_ENABLE_ZLIB "Enable zlib dependency discovery for HTTP compression. Default ON; disabled with a warning when zlib is unavailable." ON)
@@ -535,6 +537,28 @@ if(SELENITE_ENABLE_SODIUM)
     list(APPEND SELENITE_SODIUM_SOURCES src/selenite_sodium.cpp)
 endif()
 
+set(SELENITE_SQL_SOURCES "")
+if(SELENITE_ENABLE_POSTGRES OR SELENITE_ENABLE_MYSQL)
+    list(APPEND SELENITE_SQL_SOURCES
+        src/selenite_sql.cpp
+        src/selenite_sql_client.cpp
+        src/selenite_sql_lua.cpp
+        src/selenite_sql_crypto.cpp
+    )
+endif()
+if(SELENITE_ENABLE_POSTGRES)
+    list(APPEND SELENITE_SQL_SOURCES
+        src/selenite_sql_postgres.cpp
+        src/selenite_sql_postgres_protocol.cpp
+    )
+endif()
+if(SELENITE_ENABLE_MYSQL)
+    list(APPEND SELENITE_SQL_SOURCES
+        src/selenite_sql_mysql.cpp
+        src/selenite_sql_mysql_protocol.cpp
+    )
+endif()
+
 function(selenite_add_target target lua_define lua_includedir)
     if(LUNAPACK_BUNDLED)
         set(_selenite_target_type OBJECT)
@@ -596,6 +620,7 @@ function(selenite_add_target target lua_define lua_includedir)
         src/selenite_rtc.cpp
         third_party/dyn_sol/dyn_sol_core.cpp
         ${SELENITE_SODIUM_SOURCES}
+        ${SELENITE_SQL_SOURCES}
     )
 
     target_compile_definitions(${target} PRIVATE
@@ -612,6 +637,8 @@ function(selenite_add_target target lua_define lua_includedir)
         SELENITE_ENABLE_ZSTD=$<BOOL:${SELENITE_ENABLE_ZSTD}>
         SELENITE_ENABLE_SODIUM=$<BOOL:${SELENITE_ENABLE_SODIUM}>
         SELENITE_ENABLE_RTC=$<BOOL:${SELENITE_ENABLE_RTC}>
+        SELENITE_ENABLE_POSTGRES=$<BOOL:${SELENITE_ENABLE_POSTGRES}>
+        SELENITE_ENABLE_MYSQL=$<BOOL:${SELENITE_ENABLE_MYSQL}>
         ASIO_STANDALONE
         ASIO_NO_DEPRECATED
     )

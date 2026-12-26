@@ -7,6 +7,7 @@
 #include "selenite_mq.hpp"
 #include "selenite_nats.hpp"
 #include "selenite_redis.hpp"
+#include "selenite_sql.hpp"
 #include "selenite_rtc.hpp"
 #include "selenite_util.hpp"
 #if SELENITE_ENABLE_SODIUM
@@ -57,6 +58,15 @@ namespace selenite
         mq_setup_metatables(L);
         nats_setup_metatables(L);
         redis_setup_metatables(L);
+#if SELENITE_ENABLE_POSTGRES || SELENITE_ENABLE_MYSQL
+        sql_setup_metatables(L);
+    #if SELENITE_ENABLE_POSTGRES
+        sql_postgres_setup_metatables(L);
+    #endif
+    #if SELENITE_ENABLE_MYSQL
+        sql_mysql_setup_metatables(L);
+    #endif
+#endif
         rtc_setup_metatables(L);
 
         lua_createtable(L, 0, 8);
@@ -139,6 +149,24 @@ namespace selenite
         lua_createtable(L, 0, 1);
         set_function(L, "connect", &redis_connect);
         lua_setfield(L, -2, "redis");
+
+#if SELENITE_ENABLE_POSTGRES || SELENITE_ENABLE_MYSQL
+        lua_createtable(L, 0, 4);
+        sql_push_null(L);
+        lua_setfield(L, -2, "null");
+        set_function(L, "bytes", &sql_bytes);
+    #if SELENITE_ENABLE_POSTGRES
+        lua_createtable(L, 0, 1);
+        set_function(L, "connect", &sql_postgres_connect);
+        lua_setfield(L, -2, "postgres");
+    #endif
+    #if SELENITE_ENABLE_MYSQL
+        lua_createtable(L, 0, 1);
+        set_function(L, "connect", &sql_mysql_connect);
+        lua_setfield(L, -2, "mysql");
+    #endif
+        lua_setfield(L, -2, "sql");
+#endif
 
         lua_createtable(L, 0, 1);
         set_function(L, "peer", &rtc_peer);
