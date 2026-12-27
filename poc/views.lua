@@ -48,16 +48,16 @@ local FEATURE_CARDS = {
 		links = { { label = "RPC", href = "/docs/RPC" }, { label = "MQ", href = "/docs/MQ" }, { label = "NATS", href = "/docs/NATS" }, { label = "Redis", href = "/docs/Redis" } },
 	},
 	{
-		icon = "sql",
-		title = "SQL",
-		text = "Async Postgres and MySQL/MariaDB wire-protocol clients with TLS, prepared statements, transactions, and parameterized queries.",
-		links = { { label = "SQL guide", href = "/docs/SQL" } },
-	},
-	{
 		icon = "rtc",
 		title = "WebRTC data channels",
 		text = "Peer-to-peer data channels through libdatachannel without tying the host to a signaling stack.",
 		links = { { label = "RTC guide", href = "/docs/RTC" } },
+	},
+	{
+		icon = "sql",
+		title = "SQL client connectors",
+		text = "Async Postgres and MySQL/MariaDB wire-protocol clients with TLS, prepared statements, transactions, and parameterized queries.",
+		links = { { label = "SQL guide", href = "/docs/SQL" } },
 	},
 	{
 		icon = "crypto",
