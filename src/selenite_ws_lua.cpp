@@ -173,6 +173,7 @@ namespace selenite
             std::shared_ptr<WsSocketState> socket = std::static_pointer_cast<WsSocketState>(self);
             if (std::holds_alternative<WebSocketOpenEvent>(payload))
             {
+                socket->link_status.store(k_ws_link_connected);
                 if (socket->is_server && socket->self_ref == LUA_NOREF)
                 {
                     push_state_userdata(L, socket, "selenite.ws.socket", false);
@@ -199,6 +200,10 @@ namespace selenite
             }
             if (std::holds_alternative<WebSocketDisconnectEvent>(payload))
             {
+                if (!socket->is_server)
+                {
+                    socket->link_status.store(k_ws_link_connecting);
+                }
                 {
                     std::lock_guard<std::mutex> lock(socket->mutex);
                     if (socket->connection && !socket->connection->is_open())
@@ -211,6 +216,10 @@ namespace selenite
             }
             if (std::holds_alternative<WebSocketReconnectEvent>(payload))
             {
+                if (!socket->is_server)
+                {
+                    socket->link_status.store(k_ws_link_connected);
+                }
                 invoke_aux_self(L, socket, socket->on_reconnect_ref, nullptr);
                 return true;
             }
@@ -219,31 +228,48 @@ namespace selenite
                 {
                     std::lock_guard<std::mutex> lock(socket->mutex);
                     socket->connection.reset();
+                    if (!socket->is_server)
+                    {
+                        socket->connector.reset();
+                    }
                 }
                 invoke_aux_self(L, socket, socket->on_close_ref, nullptr);
-                socket->closed.store(true);
-                socket->release_refs(L);
-                if (auto locked = socket->runtime.lock())
+                if (socket->is_server)
                 {
-                    locked->remove_aux_handle(socket->id, L);
+                    socket->link_status.store(k_ws_link_closed);
+                    socket->closed.store(true);
+                    socket->release_refs(L);
+                    if (auto locked = socket->runtime.lock())
+                    {
+                        locked->remove_aux_handle(socket->id, L);
+                    }
+                }
+                else
+                {
+                    socket->link_status.store(k_ws_link_disconnected);
                 }
                 return true;
             }
             return false;
         }
 
-        WsCallbacks make_ws_callbacks(const std::shared_ptr<WsSocketState>& socket)
+        bool ws_socket_generation_current(const std::shared_ptr<WsSocketState>& socket, std::uint64_t generation)
+        {
+            return socket->is_server || socket->connect_generation.load(std::memory_order_relaxed) == generation;
+        }
+
+        WsCallbacks make_ws_callbacks(const std::shared_ptr<WsSocketState>& socket, std::uint64_t generation = 0)
         {
             WsCallbacks callbacks;
             std::weak_ptr<WsSocketState> weak_socket = socket;
-            callbacks.on_open = [weak_socket]() {
+            callbacks.on_open = [weak_socket, generation]() {
                 auto socket = weak_socket.lock();
                 if (!socket)
                 {
                     return;
                 }
                 auto rt = socket->runtime.lock();
-                if (!rt || socket->closed.load())
+                if (!rt || socket->closed.load() || !ws_socket_generation_current(socket, generation))
                 {
                     return;
                 }
@@ -251,14 +277,14 @@ namespace selenite
                 event.target = make_event_target(*socket);
                 rt->post_event(make_stabilized_event(std::move(event)));
             };
-            callbacks.on_message = [weak_socket](std::string payload, bool binary) {
+            callbacks.on_message = [weak_socket, generation](std::string payload, bool binary) {
                 auto socket = weak_socket.lock();
                 if (!socket)
                 {
                     return;
                 }
                 auto rt = socket->runtime.lock();
-                if (!rt || socket->closed.load())
+                if (!rt || socket->closed.load() || !ws_socket_generation_current(socket, generation))
                 {
                     return;
                 }
@@ -268,14 +294,14 @@ namespace selenite
                 event.binary = binary;
                 rt->post_event(make_stabilized_event(std::move(event)));
             };
-            callbacks.on_error = [weak_socket](const std::string& code, const std::string& message) {
+            callbacks.on_error = [weak_socket, generation](const std::string& code, const std::string& message) {
                 auto socket = weak_socket.lock();
                 if (!socket)
                 {
                     return;
                 }
                 auto rt = socket->runtime.lock();
-                if (!rt || socket->closed.load())
+                if (!rt || socket->closed.load() || !ws_socket_generation_current(socket, generation))
                 {
                     return;
                 }
@@ -285,14 +311,14 @@ namespace selenite
                 event.message = message;
                 rt->post_event(make_stabilized_event(std::move(event)));
             };
-            callbacks.on_close = [weak_socket]() {
+            callbacks.on_close = [weak_socket, generation]() {
                 auto socket = weak_socket.lock();
                 if (!socket)
                 {
                     return;
                 }
                 auto rt = socket->runtime.lock();
-                if (!rt || socket->closed.load())
+                if (!rt || socket->closed.load() || !ws_socket_generation_current(socket, generation))
                 {
                     return;
                 }
@@ -300,14 +326,14 @@ namespace selenite
                 event.target = make_event_target(*socket);
                 rt->post_event(make_stabilized_event(std::move(event)));
             };
-            callbacks.on_disconnect = [weak_socket]() {
+            callbacks.on_disconnect = [weak_socket, generation]() {
                 auto socket = weak_socket.lock();
                 if (!socket)
                 {
                     return;
                 }
                 auto rt = socket->runtime.lock();
-                if (!rt || socket->closed.load())
+                if (!rt || socket->closed.load() || !ws_socket_generation_current(socket, generation))
                 {
                     return;
                 }
@@ -315,14 +341,14 @@ namespace selenite
                 event.target = make_event_target(*socket);
                 rt->post_event(make_stabilized_event(std::move(event)));
             };
-            callbacks.on_reconnect = [weak_socket]() {
+            callbacks.on_reconnect = [weak_socket, generation]() {
                 auto socket = weak_socket.lock();
                 if (!socket)
                 {
                     return;
                 }
                 auto rt = socket->runtime.lock();
-                if (!rt || socket->closed.load())
+                if (!rt || socket->closed.load() || !ws_socket_generation_current(socket, generation))
                 {
                     return;
                 }
@@ -331,6 +357,77 @@ namespace selenite
                 rt->post_event(make_stabilized_event(std::move(event)));
             };
             return callbacks;
+        }
+
+        bool ws_start_client_connect(const std::shared_ptr<WsSocketState>& state, const std::shared_ptr<Runtime>& rt)
+        {
+            const std::uint64_t generation = state->connect_generation.load(std::memory_order_relaxed);
+            WsClientOptions options = state->client_options;
+            options.callbacks = make_ws_callbacks(state, generation);
+            RuntimeIoBinding ws_binding = rt->io_pool.choose_binding();
+            auto client = std::make_shared<WsClient>(
+                std::move(ws_binding), std::move(options)
+#if SELENITE_ENABLE_TLS
+                                           ,
+                rt->tls_context_cache
+#endif
+            );
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->connector = client;
+            }
+            std::weak_ptr<WsSocketState> weak_state = state;
+            std::weak_ptr<Runtime> weak_rt = rt;
+            try
+            {
+                client->connect(
+                    [weak_state, generation](std::shared_ptr<WsConnection> connection) {
+                        if (auto locked = weak_state.lock())
+                        {
+                            if (locked->closed.load() || locked->connect_generation.load(std::memory_order_relaxed) != generation)
+                            {
+                                connection->close();
+                                return;
+                            }
+                            std::lock_guard<std::mutex> lock(locked->mutex);
+                            locked->connection = std::move(connection);
+                        }
+                    },
+                    [weak_state, weak_rt, generation](const std::string& code, const std::string& message) {
+                        if (auto locked = weak_state.lock())
+                        {
+                            if (locked->closed.load() || locked->connect_generation.load(std::memory_order_relaxed) != generation)
+                            {
+                                return;
+                            }
+                            if (!locked->is_server)
+                            {
+                                locked->link_status.store(k_ws_link_disconnected);
+                            }
+                            if (auto runtime = weak_rt.lock())
+                            {
+                                if (!runtime->closed.load())
+                                {
+                                    WebSocketErrorEvent event;
+                                    event.target = make_event_target(*locked);
+                                    event.code = code;
+                                    event.message = message;
+                                    runtime->post_event(make_stabilized_event(std::move(event)));
+                                }
+                            }
+                        }
+                    });
+            }
+            catch (const std::exception&)
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                if (state->connector == client)
+                {
+                    state->connector.reset();
+                }
+                return false;
+            }
+            return true;
         }
 
         std::shared_ptr<WsSocketState> make_server_ws_socket(
@@ -739,6 +836,89 @@ namespace selenite
             return 1;
         }
 
+        int ws_socket_connect(lua_State* L)
+        {
+            auto state = static_cast<StateBox<WsSocketState>*>(luaL_checkudata(L, 1, "selenite.ws.socket"))->state;
+            if (state->closed.load())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
+            if (state->is_server)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "unsupported");
+                return 2;
+            }
+            int expected = k_ws_link_disconnected;
+            if (!state->link_status.compare_exchange_strong(expected, k_ws_link_connecting))
+            {
+                lua_pushboolean(L, 0);
+                return 1;
+            }
+            std::shared_ptr<Runtime> rt = state->runtime.lock();
+            if (!rt)
+            {
+                state->link_status.store(k_ws_link_disconnected);
+                lua_pushnil(L);
+                lua_pushstring(L, "no runtime");
+                return 2;
+            }
+            state->connect_generation.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->connection.reset();
+                state->protocol.clear();
+                state->compression_extension.clear();
+            }
+            if (!ws_start_client_connect(state, rt))
+            {
+                state->link_status.store(k_ws_link_disconnected);
+                lua_pushnil(L);
+                lua_pushstring(L, "thread_error");
+                return 2;
+            }
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+
+        int ws_socket_disconnect(lua_State* L)
+        {
+            auto state = static_cast<StateBox<WsSocketState>*>(luaL_checkudata(L, 1, "selenite.ws.socket"))->state;
+            if (state->closed.load())
+            {
+                lua_pushboolean(L, 0);
+                return 1;
+            }
+            if (state->is_server)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "unsupported");
+                return 2;
+            }
+            int status = state->link_status.load();
+            while (status == k_ws_link_connecting || status == k_ws_link_connected)
+            {
+                if (state->link_status.compare_exchange_weak(status, k_ws_link_disconnected))
+                {
+                    state->connect_generation.fetch_add(1, std::memory_order_relaxed);
+                    state->stop_transport();
+                    {
+                        std::lock_guard<std::mutex> lock(state->mutex);
+                        state->connection.reset();
+                        state->connector.reset();
+                        state->protocol.clear();
+                        state->compression_extension.clear();
+                    }
+                    lua_pushboolean(L, 1);
+                    return 1;
+                }
+            }
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+
         int ws_socket_close(lua_State* L)
         {
             auto state = static_cast<StateBox<WsSocketState>*>(luaL_checkudata(L, 1, "selenite.ws.socket"))->state;
@@ -747,6 +927,8 @@ namespace selenite
                 lua_pushboolean(L, 0);
                 return 1;
             }
+            state->link_status.store(k_ws_link_closed);
+            state->connect_generation.fetch_add(1, std::memory_order_relaxed);
             state->stop_transport();
             state->release_refs(L);
             if (auto rt = state->runtime.lock())
@@ -754,6 +936,29 @@ namespace selenite
                 rt->remove_aux_handle(state->id, L);
             }
             lua_pushboolean(L, 1);
+            return 1;
+        }
+
+        int ws_socket_status(lua_State* L)
+        {
+            auto state = static_cast<StateBox<WsSocketState>*>(luaL_checkudata(L, 1, "selenite.ws.socket"))->state;
+            const int status = state->link_status.load();
+            if (state->closed.load() || status == k_ws_link_closed)
+            {
+                lua_pushstring(L, "closed");
+            }
+            else if (status == k_ws_link_disconnected)
+            {
+                lua_pushstring(L, "disconnected");
+            }
+            else if (status == k_ws_link_connected)
+            {
+                lua_pushstring(L, "connected");
+            }
+            else
+            {
+                lua_pushstring(L, "connecting");
+            }
             return 1;
         }
 
@@ -872,6 +1077,18 @@ namespace selenite
                 else if (std::strcmp(key, "send_binary") == 0)
                 {
                     fn = &ws_socket_send_binary;
+                }
+                else if (std::strcmp(key, "connect") == 0)
+                {
+                    fn = &ws_socket_connect;
+                }
+                else if (std::strcmp(key, "disconnect") == 0)
+                {
+                    fn = &ws_socket_disconnect;
+                }
+                else if (std::strcmp(key, "status") == 0)
+                {
+                    fn = &ws_socket_status;
                 }
                 else if (std::strcmp(key, "close") == 0)
                 {
@@ -1136,62 +1353,13 @@ namespace selenite
             table_string(L, options_index, "cert_pem", client_options.cert_pem);
             table_string(L, options_index, "key_pem", client_options.key_pem);
         }
-        client_options.callbacks = make_ws_callbacks(state);
+        state->client_options = std::move(client_options);
+        state->client_options.callbacks = WsCallbacks{};
 
         rt->add_aux_handle(state);
         push_state_userdata(L, state, "selenite.ws.socket");
 
-        RuntimeIoBinding ws_binding = rt->io_pool.choose_binding();
-        auto client = std::make_shared<WsClient>(
-            std::move(ws_binding), std::move(client_options)
-#if SELENITE_ENABLE_TLS
-                                       ,
-            rt->tls_context_cache
-#endif
-        );
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            state->connector = client;
-        }
-        std::weak_ptr<WsSocketState> weak_state = state;
-        std::weak_ptr<Runtime> weak_rt = rt;
-        try
-        {
-            client->connect(
-                [weak_state](std::shared_ptr<WsConnection> connection) {
-                    if (auto locked = weak_state.lock())
-                    {
-                        if (locked->closed.load())
-                        {
-                            connection->close();
-                            return;
-                        }
-                        std::lock_guard<std::mutex> lock(locked->mutex);
-                        locked->connection = std::move(connection);
-                    }
-                },
-                [weak_state, weak_rt](const std::string& code, const std::string& message) {
-                    if (auto locked = weak_state.lock())
-                    {
-                        if (locked->closed.load())
-                        {
-                            return;
-                        }
-                        if (auto runtime = weak_rt.lock())
-                        {
-                            if (!runtime->closed.load())
-                            {
-                                WebSocketErrorEvent event;
-                                event.target = make_event_target(*locked);
-                                event.code = code;
-                                event.message = message;
-                                runtime->post_event(make_stabilized_event(std::move(event)));
-                            }
-                        }
-                    }
-                });
-        }
-        catch (const std::exception&)
+        if (!ws_start_client_connect(state, rt))
         {
             rt->remove_aux_handle(state->id, L);
             state->release_refs(L);

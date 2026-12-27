@@ -55,8 +55,10 @@ assert(server:id() > 0, "listener id missing")
 -- give the listener a moment to bind before connecting
 selenite.util.sleep(0.05)
 
+local connect_calls = 0
 local client = selenite.raw.tcp_connect("127.0.0.1", 19091, {
     on_connect = function(self)
+        connect_calls = connect_calls + 1
         self:send("hello selenite")
     end,
     on_data = function(self, chunk)
@@ -90,7 +92,23 @@ assert(active[1] == accepted_socket, "listener connection identity mismatch")
 assert(active[1]:id() == accepted_socket:id(), "listener connection id mismatch")
 print("raw listener connections ok")
 
-client:close()
+assert(client:status() == "connected", "raw client status not connected")
+assert(client:disconnect() == true, "raw disconnect failed")
+assert(client:disconnect() == false, "second raw disconnect should be false")
+assert(client:status() == "disconnected", "raw disconnect status")
+local disconnected_send, disconnected_send_err = client:send("x")
+assert(disconnected_send == nil and disconnected_send_err == "not_connected", "raw send while disconnected")
+tcp_received = nil
+assert(client:connect() == true, "raw connect failed")
+assert(client:connect() == false, "second raw connect should be false")
+assert(pump_until(function()
+    return client:status() == "connected" and tcp_received == "hello selenite"
+end, 5.0), "raw client did not reconnect")
+assert(connect_calls == 2, "raw connect callback count after reconnect")
+assert(client:close() == true, "raw client close failed")
+assert(client:status() == "closed", "raw client status after close")
+local closed_connect, closed_connect_err = client:connect()
+assert(closed_connect == nil and closed_connect_err == "closed", "raw connect after close")
 assert(pump_until(function() return #server:connections() == 0 end, 5.0), "listener connections did not drain")
 server:close()
 pump_until(function() return false end, 0.02)

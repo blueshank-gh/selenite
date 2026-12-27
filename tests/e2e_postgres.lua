@@ -660,8 +660,8 @@ assert(pump_until(function()
 end, 5.0), "wrong password should report auth_error")
 assert(wrong_code == "auth_error", "wrong password code: " .. tostring(wrong_code))
 assert(pump_until(function()
-    return wrong_client:status() == "closed"
-end, 2.0), "wrong password client closed")
+    return wrong_client:status() == "disconnected"
+end, 2.0), "wrong password client disconnected")
 
 local clear_client = connect_client("postgres://user:pass@127.0.0.1:" .. tostring(PORT) .. "/mydb", {
     application_name = "myapp",
@@ -1048,7 +1048,7 @@ else
     assert(pump_until(function()
         return tls_error_code ~= nil
     end, 5.0), "sslmode require should report tls_error")
-    assert(tls_client:status() == "closed", "tls client closed after tls error")
+    assert(tls_client:status() == "disconnected", "tls client disconnected after tls error")
 end
 
 local timeout_events = {}
@@ -1067,8 +1067,8 @@ local timeout_res, timeout_err = selenite.util.await(function()
 end, 3.0)
 assert(timeout_res == nil and timeout_err ~= nil and timeout_err.code == "timeout", "query timeout error")
 assert(pump_until(function()
-    return timeout_client:status() == "closed"
-end, 2.0), "timeout closes connection")
+    return timeout_client:status() == "disconnected"
+end, 2.0), "timeout disconnects connection")
 assert(pump_until(function()
     local has_error, has_disconnect = false, false
     for i = 1, #timeout_events do
@@ -1092,8 +1092,8 @@ local drop_res, drop_err = selenite.util.await(function()
 end, 5.0)
 assert(drop_res == nil and drop_err ~= nil and drop_err.code == "connection_closed", "drop error")
 assert(pump_until(function()
-    return drop_client:status() == "closed"
-end, 2.0), "drop closes client")
+    return drop_client:status() == "disconnected"
+end, 2.0), "drop disconnects client")
 assert(pump_until(function()
     return #drop_errors > 0
 end, 2.0), "on_disconnect called on drop")
@@ -1142,12 +1142,38 @@ reconnect_client:close()
 local closed_on_error, closed_on_error_err = reconnect_client:on_error(function() end)
 assert(closed_on_error == nil and closed_on_error_err == "closed", "on_error after close")
 
+local manual_connect_calls = 0
+local manual_disconnect_calls = 0
+assert(client:on_connect(function()
+    manual_connect_calls = manual_connect_calls + 1
+end) == client, "on_connect returns client")
+assert(client:on_disconnect(function()
+    manual_disconnect_calls = manual_disconnect_calls + 1
+end) == client, "on_disconnect returns client")
+assert(client:disconnect() == true, "disconnect returns true")
+assert(client:disconnect() == false, "second disconnect returns false")
+assert(client:status() == "disconnected", "disconnect status")
+local disconnected_query, disconnected_query_err = client:query("SELECT 1")
+assert(disconnected_query == nil and disconnected_query_err == "not_connected", "query while disconnected")
+assert(client:connect() == true, "connect returns true")
+assert(client:connect() == false, "second connect returns false")
+assert(pump_until(function()
+    return client:is_connected()
+end, 5.0), "client did not reconnect after disconnect")
+assert(manual_connect_calls == 1, "manual connect callback")
+assert(manual_disconnect_calls == 0, "manual disconnect callback")
+local after_manual_connect = assert(await_query(client, "SELECT 7"))
+assert(after_manual_connect[1].value == 7, "query after manual connect")
+
 assert(client:close() == true, "client close true")
 assert(client:close() == false, "client close false")
 local closed_query, closed_query_err = client:query("SELECT 1")
 assert(closed_query == nil and closed_query_err == "closed", "query after close")
 local closed_info, closed_info_err = client:info()
 assert(closed_info == nil and closed_info_err == "closed", "info after close")
+local closed_connect, closed_connect_err = client:connect()
+assert(closed_connect == nil and closed_connect_err == "closed", "connect after close")
+assert(client:disconnect() == false, "disconnect after close")
 
 listener:close()
 print("E2E_POSTGRES_OK")

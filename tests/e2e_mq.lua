@@ -728,7 +728,7 @@ assert(refused_error.code == "mqtt_refused", "refusal code: " .. tostring(refuse
 assert(refused_error.mqtt_code == 0x87, "refusal mqtt code: " .. tostring(refused_error.mqtt_code))
 assert(refused_error.reason_code == 0x87, "refusal reason code: " .. tostring(refused_error.reason_code))
 refused_status = refused:status()
-assert(refused_status == "closed", "refused status: " .. tostring(refused_status))
+assert(refused_status == "disconnected", "refused status: " .. tostring(refused_status))
 assert(refused:close() == true, "refused close failed")
 print("mq mqtt5 reason codes ok")
 

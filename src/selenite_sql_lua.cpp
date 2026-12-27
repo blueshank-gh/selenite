@@ -1017,7 +1017,7 @@ namespace selenite
                     lua_pushboolean(L, 0);
                     return 1;
                 }
-                client->link_status.store(2);
+                client->link_status.store(k_sql_link_closed);
                 client->stop_transport();
                 client->release_refs(L);
                 if (auto rt = client->runtime.lock())
@@ -1025,6 +1025,53 @@ namespace selenite
                     rt->remove_aux_handle(client->id, L);
                 }
                 lua_pushboolean(L, 1);
+                return 1;
+            }
+
+            int sql_client_connect(lua_State* L)
+            {
+                auto client = check_client(L, 1);
+                if (client->closed.load())
+                {
+                    lua_pushnil(L);
+                    lua_pushstring(L, "closed");
+                    return 2;
+                }
+                int expected = k_sql_link_disconnected;
+                if (!client->link_status.compare_exchange_strong(expected, k_sql_link_connecting))
+                {
+                    lua_pushboolean(L, 0);
+                    return 1;
+                }
+                auto self = client;
+                asio::post(client->binding.io(), [self]() { self->start_manual_connect(); });
+                lua_pushboolean(L, 1);
+                return 1;
+            }
+
+            int sql_client_disconnect(lua_State* L)
+            {
+                auto client = check_client(L, 1);
+                if (client->closed.load())
+                {
+                    lua_pushboolean(L, 0);
+                    return 1;
+                }
+                int status = client->link_status.load();
+                while (status == k_sql_link_connecting || status == k_sql_link_connected)
+                {
+                    if (client->link_status.compare_exchange_weak(status, k_sql_link_disconnected))
+                    {
+                        client->connected.store(false);
+                        client->io_closed.store(true);
+                        client->connect_generation.fetch_add(1, std::memory_order_relaxed);
+                        auto self = client;
+                        asio::post(client->binding.io(), [self]() { self->manual_disconnect(); });
+                        lua_pushboolean(L, 1);
+                        return 1;
+                    }
+                }
+                lua_pushboolean(L, 0);
                 return 1;
             }
 
@@ -1062,6 +1109,14 @@ namespace selenite
                 else if (std::strcmp(key, "transaction") == 0)
                 {
                     fn = &sql_client_transaction;
+                }
+                else if (std::strcmp(key, "connect") == 0)
+                {
+                    fn = &sql_client_connect;
+                }
+                else if (std::strcmp(key, "disconnect") == 0)
+                {
+                    fn = &sql_client_disconnect;
                 }
                 else if (std::strcmp(key, "on_connect") == 0)
                 {
@@ -1116,11 +1171,16 @@ namespace selenite
                     fn = [](lua_State* L) {
                         auto client = check_client(L, 1);
                         const char* status = "connecting";
-                        if (client->closed.load() || client->link_status.load() == 2)
+                        const int link = client->link_status.load();
+                        if (client->closed.load() || link == k_sql_link_closed)
                         {
                             status = "closed";
                         }
-                        else if (client->link_status.load() == 1)
+                        else if (link == k_sql_link_disconnected)
+                        {
+                            status = "disconnected";
+                        }
+                        else if (link == k_sql_link_connected)
                         {
                             status = "connected";
                         }

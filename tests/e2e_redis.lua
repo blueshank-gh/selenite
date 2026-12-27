@@ -740,6 +740,15 @@ assert(received[1].channel == "news.tech" and received[1].payload == "hello" and
 local subscribed = subscription:on_message(function() end)
 assert(subscribed == subscription, "subscription on_message set failed")
 assert(subscription:on_message(nil) == subscription, "subscription on_message clear failed")
+local sub_subscribes = server.stats.subscribes
+assert(subscription:disconnect() == true, "subscription disconnect failed")
+assert(subscription:disconnect() == false, "second subscription disconnect should be false")
+assert(subscription:status() == "disconnected", "subscription disconnect status")
+assert(subscription:connect() == true, "subscription connect failed")
+assert(subscription:connect() == false, "second subscription connect should be false")
+assert(pump_until(function()
+    return subscription:status() == "connected" and server.stats.subscribes > sub_subscribes
+end, 5.0), "subscription did not reconnect")
 assert(subscription:unsubscribe() == true, "unsubscribe failed")
 assert(subscription:unsubscribe() == false, "second unsubscribe should be false")
 
@@ -880,8 +889,33 @@ end, 5.0), "malformed reply did not report protocol_error")
 malformed_client:close()
 print("redis protocol limits ok")
 
+local manual_connect_calls = 0
+local manual_disconnect_calls = 0
+assert(client:on_connect(function()
+    manual_connect_calls = manual_connect_calls + 1
+end) == client, "client on_connect returns client")
+assert(client:on_disconnect(function()
+    manual_disconnect_calls = manual_disconnect_calls + 1
+end) == client, "client on_disconnect returns client")
+assert(client:disconnect() == true, "client disconnect failed")
+assert(client:disconnect() == false, "second client disconnect should be false")
+assert(client:status() == "disconnected", "client disconnect status")
+local disconnected_call, disconnected_call_err = client:call("PING")
+assert(disconnected_call == nil and disconnected_call_err == "not_connected", "call while disconnected")
+assert(client:connect() == true, "client connect failed")
+assert(client:connect() == false, "second client connect should be false")
+assert(pump_until(function()
+    return client:is_connected()
+end, 5.0), "client did not reconnect after disconnect")
+assert(manual_connect_calls == 1, "manual redis connect callback")
+assert(manual_disconnect_calls == 0, "manual redis disconnect callback")
+local manual_pong, manual_pong_err = await_call(client, "PING")
+assert(manual_pong == "PONG" and manual_pong_err == nil, "PING after manual reconnect failed")
+
 assert(client:close() == true, "client close failed")
 assert(client:close() == false, "second client close should be false")
 assert(client:status() == "closed", "client status after close")
+local closed_connect, closed_connect_err = client:connect()
+assert(closed_connect == nil and closed_connect_err == "closed", "client connect after close")
 listener:close()
 print("e2e redis ok")

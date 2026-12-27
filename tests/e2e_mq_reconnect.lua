@@ -570,14 +570,62 @@ assert(pump_until(function()
     return plain_disconnected >= 1
 end, 5.0), "plain on_disconnect did not fire")
 assert(pump_until(function()
-    return plain:status() == "closed"
-end, 5.0), "plain status did not close")
+    return plain:status() == "disconnected"
+end, 5.0), "plain status did not disconnect")
 pump_until(function()
     return false
 end, 0.2)
 assert(plain_reconnected == 0, "reconnect=false still reconnected")
 assert(plain:close() == true, "plain close failed")
 print("mq reconnect=false ok")
+
+local manual_messages = {}
+local manual_connect_calls = 0
+local manual = selenite.mq.connect("mqtt://127.0.0.1:" .. tostring(PORT), {
+    client_id = "selenite_e2e_manual",
+    reconnect = false,
+})
+assert(manual ~= nil, "manual connect returned nil")
+assert(pump_until(function()
+    return manual:status() == "connected"
+end, 5.0), "manual client did not connect")
+assert(manual:on_connect(function()
+    manual_connect_calls = manual_connect_calls + 1
+end) == manual, "manual on_connect returns client")
+local manual_subscribes = stats.subscribes
+local manual_sub = manual:subscribe("depth/manual", {
+    qos = 0,
+    on_message = function(_, topic, payload)
+        manual_messages[#manual_messages + 1] = { topic = topic, payload = payload }
+    end,
+})
+assert(manual_sub ~= nil, "manual subscribe failed")
+assert(pump_until(function()
+    return stats.subscribes > manual_subscribes
+end, 5.0), "manual subscribe not recorded")
+pump_until(function()
+    return false
+end, 0.05)
+assert(manual:disconnect() == true, "manual disconnect failed")
+assert(manual:disconnect() == false, "second manual disconnect should be false")
+assert(manual:status() == "disconnected", "manual disconnect status")
+local offline_publish, offline_publish_err = manual:publish("depth/manual", "offline")
+assert(offline_publish == nil and offline_publish_err == "not_connected", "publish while disconnected")
+local manual_subscribes_after = stats.subscribes
+assert(manual:connect() == true, "manual connect failed")
+assert(manual:connect() == false, "second manual connect should be false")
+assert(pump_until(function()
+    return manual:status() == "connected" and stats.subscribes > manual_subscribes_after
+end, 5.0), "manual client did not reconnect")
+assert(manual_connect_calls == 1, "manual mq connect callback")
+assert(manual:publish("depth/manual", "after") == true, "manual publish failed")
+assert(pump_until(function()
+    return #manual_messages >= 1
+end, 5.0), "manual delivery after reconnect timed out")
+assert(manual_messages[1].topic == "depth/manual" and manual_messages[1].payload == "after", "manual payload")
+assert(manual:close() == true, "manual close failed")
+local manual_closed_connect, manual_closed_connect_err = manual:connect()
+assert(manual_closed_connect == nil and manual_closed_connect_err == "closed", "manual connect after close")
 
 local connects_before_close = stats.connects
 assert(client:close() == true, "client close failed")

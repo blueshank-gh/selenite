@@ -33,6 +33,11 @@ namespace selenite
         struct RedisRequest;
         struct RedisSubscription;
 
+        constexpr int k_redis_link_connecting = 0;
+        constexpr int k_redis_link_connected = 1;
+        constexpr int k_redis_link_closed = 2;
+        constexpr int k_redis_link_disconnected = 3;
+
         struct RedisAuxGuard
         {
             std::weak_ptr<Runtime> runtime;
@@ -210,6 +215,10 @@ namespace selenite
             void do_write();
             void close_socket();
             void shutdown_on_io();
+            void manual_disconnect();
+            void start_manual_connect();
+            bool request_connect();
+            bool request_disconnect();
             void terminate(const char* code, const std::string& message, bool notify_error, bool retryable = true);
             bool schedule_reconnect(const char* code);
             void start_reconnect();
@@ -306,6 +315,10 @@ namespace selenite
             void do_write();
             void close_socket();
             void shutdown_on_io();
+            void manual_disconnect();
+            void start_manual_connect();
+            bool request_connect();
+            bool request_disconnect();
             void terminate(const char* code, const std::string& message, bool notify_disconnect, bool retryable = true);
             bool schedule_reconnect(const char* code);
             void start_reconnect();
@@ -652,13 +665,110 @@ namespace selenite
         {
             io_closed.store(true);
             connected.store(false);
-            link_status.store(2);
+            link_status.store(k_redis_link_closed);
             close_socket();
             fail_pending_requests("connection_closed", "client closed");
             outbound.reset_generation();
             inbound.clear();
             scanner.reset();
             handshake_complete = false;
+        }
+
+        void RedisClientState::manual_disconnect()
+        {
+            if (closed.load())
+            {
+                return;
+            }
+            io_closed.store(true);
+            connected.store(false);
+            close_socket();
+            fail_pending_requests("connection_closed", "client disconnected");
+            outbound.reset_generation();
+            inbound.clear();
+            scanner.reset();
+            handshake_complete = false;
+            ever_connected = false;
+            reconnecting = false;
+            reconnect_attempts = 0;
+            terminating.store(false);
+        }
+
+        void RedisClientState::start_manual_connect()
+        {
+            if (closed.load())
+            {
+                return;
+            }
+            ever_connected = false;
+            reconnecting = false;
+            reconnect_attempts = 0;
+            terminating.store(false);
+            io_closed.store(false);
+            connected.store(false);
+            handshake_complete = false;
+            inbound.clear();
+            scanner.reset();
+            outbound.reset_generation();
+            connect_timer.cancel();
+            if (stream)
+            {
+                stream->close();
+                stream.reset();
+            }
+            start_connect();
+        }
+
+        bool RedisClientState::request_connect()
+        {
+            if (closed.load())
+            {
+                return false;
+            }
+            int expected = k_redis_link_disconnected;
+            if (!link_status.compare_exchange_strong(expected, k_redis_link_connecting))
+            {
+                return false;
+            }
+            auto self = shared_from_this();
+            asio::post(binding.io(), [self]() { self->start_manual_connect(); });
+            for (auto& weak : subscriptions)
+            {
+                if (auto sub = weak.lock())
+                {
+                    sub->request_connect();
+                }
+            }
+            return true;
+        }
+
+        bool RedisClientState::request_disconnect()
+        {
+            if (closed.load())
+            {
+                return false;
+            }
+            int status = link_status.load();
+            while (status == k_redis_link_connecting || status == k_redis_link_connected)
+            {
+                if (link_status.compare_exchange_weak(status, k_redis_link_disconnected))
+                {
+                    connected.store(false);
+                    io_closed.store(true);
+                    connect_generation.fetch_add(1, std::memory_order_relaxed);
+                    auto self = shared_from_this();
+                    asio::post(binding.io(), [self]() { self->manual_disconnect(); });
+                    for (auto& weak : subscriptions)
+                    {
+                        if (auto sub = weak.lock())
+                        {
+                            sub->request_disconnect();
+                        }
+                    }
+                    return true;
+                }
+            }
+            return false;
         }
 
         void RedisClientState::stop_transport()
@@ -777,13 +887,14 @@ namespace selenite
             stream = std::make_shared<SocketStream>(std::move(socket), true, verify_tls, server_name);
 #endif
             auto self = shared_from_this();
-            stream->async_handshake([self](const asio::error_code& ec) {
+            const std::uint64_t generation = connect_generation.load(std::memory_order_relaxed);
+            stream->async_handshake([self, generation](const asio::error_code& ec) {
+                if (self->io_closed.load() || self->closed.load() || self->connect_generation.load(std::memory_order_relaxed) != generation)
+                {
+                    return;
+                }
                 if (ec)
                 {
-                    if (self->io_closed.load() || self->closed.load())
-                    {
-                        return;
-                    }
                     self->terminate("tls_error", ec.message(), false, false);
                     return;
                 }
@@ -821,7 +932,7 @@ namespace selenite
             active_protocol.store(handshake.active_protocol());
             connected.store(true);
             io_closed.store(false);
-            link_status.store(1);
+            link_status.store(k_redis_link_connected);
             reconnect_attempts = 0;
             reconnecting = false;
             connect_timer.cancel();
@@ -842,13 +953,14 @@ namespace selenite
                 return;
             }
             auto self = shared_from_this();
-            stream->async_read_some(asio::buffer(read_buffer), [self](const asio::error_code& ec, std::size_t n) {
+            const std::uint64_t generation = connect_generation.load(std::memory_order_relaxed);
+            stream->async_read_some(asio::buffer(read_buffer), [self, generation](const asio::error_code& ec, std::size_t n) {
+                if (self->io_closed.load() || self->closed.load() || self->connect_generation.load(std::memory_order_relaxed) != generation)
+                {
+                    return;
+                }
                 if (ec)
                 {
-                    if (self->io_closed.load() || self->closed.load())
-                    {
-                        return;
-                    }
                     self->terminate("connection_closed", ec.message(), true);
                     return;
                 }
@@ -1007,11 +1119,12 @@ namespace selenite
             }
             ++reconnect_attempts;
             reconnecting = true;
-            link_status.store(0);
+            link_status.store(k_redis_link_connecting);
             auto self = shared_from_this();
+            const std::uint64_t generation = connect_generation.load(std::memory_order_relaxed);
             reconnect_timer.expires_after(std::chrono::milliseconds(delay));
-            reconnect_timer.async_wait([self](const asio::error_code& ec) {
-                if (ec || self->closed.load())
+            reconnect_timer.async_wait([self, generation](const asio::error_code& ec) {
+                if (ec || self->closed.load() || self->connect_generation.load(std::memory_order_relaxed) != generation)
                 {
                     return;
                 }
@@ -1024,13 +1137,13 @@ namespace selenite
         {
             if (closed.load())
             {
-                link_status.store(2);
+                link_status.store(k_redis_link_closed);
                 return;
             }
             std::shared_ptr<Runtime> rt = runtime.lock();
             if (!rt)
             {
-                link_status.store(2);
+                link_status.store(k_redis_link_disconnected);
                 return;
             }
             terminating.store(false);
@@ -1070,7 +1183,7 @@ namespace selenite
             handshake_complete = false;
             if (closed.load())
             {
-                link_status.store(2);
+                link_status.store(k_redis_link_closed);
                 return;
             }
             if (code != nullptr)
@@ -1083,11 +1196,11 @@ namespace selenite
             }
             if (!retryable || !schedule_reconnect(code))
             {
-                link_status.store(2);
+                link_status.store(k_redis_link_disconnected);
             }
             else
             {
-                link_status.store(0);
+                link_status.store(k_redis_link_connecting);
             }
         }
 
@@ -1167,13 +1280,97 @@ namespace selenite
         {
             io_closed.store(true);
             connected.store(false);
-            link_status.store(2);
+            link_status.store(k_redis_link_closed);
             close_socket();
             outbound.reset_generation();
             inbound.clear();
             scanner.reset();
             handshake_complete = false;
             subscribed = false;
+        }
+
+        void RedisSubscription::manual_disconnect()
+        {
+            if (closed.load())
+            {
+                return;
+            }
+            io_closed.store(true);
+            connected.store(false);
+            close_socket();
+            outbound.reset_generation();
+            inbound.clear();
+            scanner.reset();
+            handshake_complete = false;
+            subscribed = false;
+            ever_connected = false;
+            reconnecting = false;
+            reconnect_attempts = 0;
+            terminating.store(false);
+        }
+
+        void RedisSubscription::start_manual_connect()
+        {
+            if (closed.load())
+            {
+                return;
+            }
+            ever_connected = false;
+            reconnecting = false;
+            reconnect_attempts = 0;
+            terminating.store(false);
+            io_closed.store(false);
+            connected.store(false);
+            handshake_complete = false;
+            subscribed = false;
+            inbound.clear();
+            scanner.reset();
+            outbound.reset_generation();
+            connect_timer.cancel();
+            if (stream)
+            {
+                stream->close();
+                stream.reset();
+            }
+            start_connect();
+        }
+
+        bool RedisSubscription::request_connect()
+        {
+            if (closed.load())
+            {
+                return false;
+            }
+            int expected = k_redis_link_disconnected;
+            if (!link_status.compare_exchange_strong(expected, k_redis_link_connecting))
+            {
+                return false;
+            }
+            auto self = shared_from_this();
+            asio::post(binding.io(), [self]() { self->start_manual_connect(); });
+            return true;
+        }
+
+        bool RedisSubscription::request_disconnect()
+        {
+            if (closed.load())
+            {
+                return false;
+            }
+            int status = link_status.load();
+            while (status == k_redis_link_connecting || status == k_redis_link_connected)
+            {
+                if (link_status.compare_exchange_weak(status, k_redis_link_disconnected))
+                {
+                    connected.store(false);
+                    io_closed.store(true);
+                    connect_generation.fetch_add(1, std::memory_order_relaxed);
+                    auto self = shared_from_this();
+                    asio::post(binding.io(), [self]() { self->manual_disconnect(); });
+                    return true;
+                }
+            }
+            return false;
         }
 
         void RedisSubscription::stop_transport()
@@ -1359,13 +1556,14 @@ namespace selenite
             stream = std::make_shared<SocketStream>(std::move(socket), true, verify_tls, server_name);
 #endif
             auto self = shared_from_this();
-            stream->async_handshake([self](const asio::error_code& ec) {
+            const std::uint64_t generation = connect_generation.load(std::memory_order_relaxed);
+            stream->async_handshake([self, generation](const asio::error_code& ec) {
+                if (self->io_closed.load() || self->closed.load() || self->connect_generation.load(std::memory_order_relaxed) != generation)
+                {
+                    return;
+                }
                 if (ec)
                 {
-                    if (self->io_closed.load() || self->closed.load())
-                    {
-                        return;
-                    }
                     self->terminate("tls_error", ec.message(), true, false);
                     return;
                 }
@@ -1401,7 +1599,7 @@ namespace selenite
             ever_connected = true;
             connected.store(true);
             io_closed.store(false);
-            link_status.store(1);
+            link_status.store(k_redis_link_connected);
             reconnect_attempts = 0;
             reconnecting = false;
             connect_timer.cancel();
@@ -1421,13 +1619,14 @@ namespace selenite
                 return;
             }
             auto self = shared_from_this();
-            stream->async_read_some(asio::buffer(read_buffer), [self](const asio::error_code& ec, std::size_t n) {
+            const std::uint64_t generation = connect_generation.load(std::memory_order_relaxed);
+            stream->async_read_some(asio::buffer(read_buffer), [self, generation](const asio::error_code& ec, std::size_t n) {
+                if (self->io_closed.load() || self->closed.load() || self->connect_generation.load(std::memory_order_relaxed) != generation)
+                {
+                    return;
+                }
                 if (ec)
                 {
-                    if (self->io_closed.load() || self->closed.load())
-                    {
-                        return;
-                    }
                     self->terminate("connection_closed", ec.message(), false);
                     return;
                 }
@@ -1601,11 +1800,12 @@ namespace selenite
             }
             ++reconnect_attempts;
             reconnecting = true;
-            link_status.store(0);
+            link_status.store(k_redis_link_connecting);
             auto self = shared_from_this();
+            const std::uint64_t generation = connect_generation.load(std::memory_order_relaxed);
             reconnect_timer.expires_after(std::chrono::milliseconds(delay));
-            reconnect_timer.async_wait([self](const asio::error_code& ec) {
-                if (ec || self->closed.load())
+            reconnect_timer.async_wait([self, generation](const asio::error_code& ec) {
+                if (ec || self->closed.load() || self->connect_generation.load(std::memory_order_relaxed) != generation)
                 {
                     return;
                 }
@@ -1618,13 +1818,13 @@ namespace selenite
         {
             if (closed.load())
             {
-                link_status.store(2);
+                link_status.store(k_redis_link_closed);
                 return;
             }
             std::shared_ptr<Runtime> rt = runtime.lock();
             if (!rt)
             {
-                link_status.store(2);
+                link_status.store(k_redis_link_disconnected);
                 return;
             }
             terminating.store(false);
@@ -1665,14 +1865,14 @@ namespace selenite
             subscribed = false;
             if (closed.load())
             {
-                link_status.store(2);
+                link_status.store(k_redis_link_closed);
                 return;
             }
             (void)notify_error;
             const bool will_retry = retryable && schedule_reconnect(code);
             if (!will_retry)
             {
-                link_status.store(2);
+                link_status.store(k_redis_link_disconnected);
                 if (code != nullptr)
                 {
                     post_error(code, message);
@@ -1927,6 +2127,26 @@ namespace selenite
             return state_gc<RedisSubscription>(L);
         }
 
+        int redis_subscription_connect(lua_State* L)
+        {
+            auto state = static_cast<StateBox<RedisSubscription>*>(luaL_checkudata(L, 1, "selenite.redis.subscription"))->state;
+            if (state->closed.load())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
+            lua_pushboolean(L, state->request_connect() ? 1 : 0);
+            return 1;
+        }
+
+        int redis_subscription_disconnect(lua_State* L)
+        {
+            auto state = static_cast<StateBox<RedisSubscription>*>(luaL_checkudata(L, 1, "selenite.redis.subscription"))->state;
+            lua_pushboolean(L, state->request_disconnect() ? 1 : 0);
+            return 1;
+        }
+
         int redis_subscription_index(lua_State* L)
         {
             const char* key = lua_tolstring(L, 2, nullptr);
@@ -1944,6 +2164,38 @@ namespace selenite
                 else if (std::strcmp(key, "unsubscribe") == 0 || std::strcmp(key, "close") == 0)
                 {
                     fn = &redis_subscription_unsubscribe;
+                }
+                else if (std::strcmp(key, "connect") == 0)
+                {
+                    fn = &redis_subscription_connect;
+                }
+                else if (std::strcmp(key, "disconnect") == 0)
+                {
+                    fn = &redis_subscription_disconnect;
+                }
+                else if (std::strcmp(key, "status") == 0)
+                {
+                    fn = [](lua_State* L) {
+                        auto state = static_cast<StateBox<RedisSubscription>*>(luaL_checkudata(L, 1, "selenite.redis.subscription"))->state;
+                        const int status = state->link_status.load();
+                        if (state->closed.load() || status == k_redis_link_closed)
+                        {
+                            lua_pushstring(L, "closed");
+                        }
+                        else if (status == k_redis_link_disconnected)
+                        {
+                            lua_pushstring(L, "disconnected");
+                        }
+                        else if (status == k_redis_link_connected && state->connected.load())
+                        {
+                            lua_pushstring(L, "connected");
+                        }
+                        else
+                        {
+                            lua_pushstring(L, "connecting");
+                        }
+                        return 1;
+                    };
                 }
                 else if (std::strcmp(key, "id") == 0)
                 {
@@ -2205,6 +2457,42 @@ namespace selenite
             return redis_client_subscribe_impl(L, true);
         }
 
+        int redis_client_connect(lua_State* L)
+        {
+            auto state = static_cast<StateBox<RedisClientState>*>(luaL_checkudata(L, 1, "selenite.redis.client"))->state;
+            if (state->closed.load())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
+            lua_pushboolean(L, state->request_connect() ? 1 : 0);
+            return 1;
+        }
+
+        int redis_client_disconnect(lua_State* L)
+        {
+            auto state = static_cast<StateBox<RedisClientState>*>(luaL_checkudata(L, 1, "selenite.redis.client"))->state;
+            lua_pushboolean(L, state->request_disconnect() ? 1 : 0);
+            return 1;
+        }
+
+        int redis_client_set_handler(lua_State* L, int RedisClientState::* slot)
+        {
+            auto state = static_cast<StateBox<RedisClientState>*>(luaL_checkudata(L, 1, "selenite.redis.client"))->state;
+            if (state->closed.load())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
+            int ref = lua_capture_optional_handler(L, 2);
+            unref_ref(L, state.get()->*slot);
+            state.get()->*slot = ref;
+            lua_pushvalue(L, 1);
+            return 1;
+        }
+
         int redis_client_close(lua_State* L)
         {
             auto state = static_cast<StateBox<RedisClientState>*>(luaL_checkudata(L, 1, "selenite.redis.client"))->state;
@@ -2213,7 +2501,7 @@ namespace selenite
                 lua_pushboolean(L, 0);
                 return 1;
             }
-            state->link_status.store(2);
+            state->link_status.store(k_redis_link_closed);
             state->stop_transport();
             state->release_refs(L);
             if (auto rt = state->runtime.lock())
@@ -2247,6 +2535,30 @@ namespace selenite
                 {
                     fn = &redis_client_psubscribe;
                 }
+                else if (std::strcmp(key, "connect") == 0)
+                {
+                    fn = &redis_client_connect;
+                }
+                else if (std::strcmp(key, "disconnect") == 0)
+                {
+                    fn = &redis_client_disconnect;
+                }
+                else if (std::strcmp(key, "on_connect") == 0)
+                {
+                    fn = [](lua_State* L) { return redis_client_set_handler(L, &RedisClientState::on_connect_ref); };
+                }
+                else if (std::strcmp(key, "on_disconnect") == 0)
+                {
+                    fn = [](lua_State* L) { return redis_client_set_handler(L, &RedisClientState::on_disconnect_ref); };
+                }
+                else if (std::strcmp(key, "on_reconnect") == 0)
+                {
+                    fn = [](lua_State* L) { return redis_client_set_handler(L, &RedisClientState::on_reconnect_ref); };
+                }
+                else if (std::strcmp(key, "on_error") == 0)
+                {
+                    fn = [](lua_State* L) { return redis_client_set_handler(L, &RedisClientState::on_error_ref); };
+                }
                 else if (std::strcmp(key, "close") == 0)
                 {
                     fn = &redis_client_close;
@@ -2272,11 +2584,15 @@ namespace selenite
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<RedisClientState>*>(luaL_checkudata(L, 1, "selenite.redis.client"))->state;
                         const int status = state->link_status.load();
-                        if (state->closed.load() || status == 2)
+                        if (state->closed.load() || status == k_redis_link_closed)
                         {
                             lua_pushstring(L, "closed");
                         }
-                        else if (status == 1 && state->connected.load())
+                        else if (status == k_redis_link_disconnected)
+                        {
+                            lua_pushstring(L, "disconnected");
+                        }
+                        else if (status == k_redis_link_connected && state->connected.load())
                         {
                             lua_pushstring(L, "connected");
                         }

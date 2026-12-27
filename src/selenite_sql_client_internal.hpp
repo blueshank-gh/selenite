@@ -24,6 +24,11 @@ namespace selenite
 {
     namespace sql_detail
     {
+        constexpr int k_sql_link_connecting = 0;
+        constexpr int k_sql_link_connected = 1;
+        constexpr int k_sql_link_closed = 2;
+        constexpr int k_sql_link_disconnected = 3;
+
         struct SqlAwaitCompletion
         {
             enum class Kind
@@ -231,6 +236,8 @@ namespace selenite
             void do_write();
             void close_socket();
             void shutdown_on_io();
+            void manual_disconnect();
+            void start_manual_connect();
             void terminate(const SqlError& error, bool notify_disconnect, bool retryable);
             bool schedule_reconnect(const std::string& code);
             void start_reconnect();

@@ -124,6 +124,11 @@ namespace selenite
         }
     };
 
+    constexpr int k_handle_link_connecting = 0;
+    constexpr int k_handle_link_connected = 1;
+    constexpr int k_handle_link_closed = 2;
+    constexpr int k_handle_link_disconnected = 3;
+
     struct Handle : std::enable_shared_from_this<Handle>
     {
         handle_kind kind = handle_kind::tcp_socket;
@@ -132,6 +137,15 @@ namespace selenite
         std::weak_ptr<Runtime> runtime;
         std::shared_ptr<Runtime> runtime_keepalive;
         std::atomic<bool> closed{ false };
+        std::atomic<int> link_status{ k_handle_link_connecting };
+        std::atomic<std::uint64_t> attempt_generation{ 0 };
+        bool tcp_client = false;
+        bool connect_tls = false;
+        bool connect_verify_tls = true;
+        std::string connect_host;
+        int connect_port = 0;
+        std::string connect_server_name;
+        long connect_timeout_ms = 0;
 
         // Owner-thread only. Registry references created with luaL_ref.
         int self_ref = LUA_NOREF;
@@ -182,6 +196,7 @@ namespace selenite
 
         void close_transport();
         void cancel_io();
+        void start_tcp_connect();
         void async_read_some(asio::mutable_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
         void async_write(asio::const_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
         void queue_write(std::string message);

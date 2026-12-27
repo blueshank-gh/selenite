@@ -649,7 +649,7 @@ namespace selenite
             }
             if (auto* event = std::get_if<NatsClientConnectEvent>(&payload))
             {
-                if (event->reconnect)
+                if (event->reconnect || !client->subscriptions_by_sid.empty())
                 {
                     std::vector<std::pair<std::uint64_t, std::string>> lines;
                     for (const auto& entry : client->subscriptions_by_sid)
@@ -686,6 +686,9 @@ namespace selenite
                             });
                         }
                     }
+                }
+                if (event->reconnect)
+                {
                     invoke_client_self(L, client, client->on_reconnect_ref, nullptr);
                 }
                 else
@@ -890,7 +893,7 @@ namespace selenite
             fail_all_requests("connection_closed", message.empty() ? "connection closed" : message);
             if (closed.load())
             {
-                link_status.store(2);
+                link_status.store(k_nats_link_closed);
                 return;
             }
             if (code != nullptr)
@@ -903,7 +906,7 @@ namespace selenite
             }
             if (!schedule_reconnect(code))
             {
-                link_status.store(2);
+                link_status.store(k_nats_link_disconnected);
             }
         }
 
@@ -945,11 +948,12 @@ namespace selenite
             }
             ++reconnect_attempts;
             reconnecting = true;
-            link_status.store(0);
+            link_status.store(k_nats_link_connecting);
             auto self = shared_from_this();
+            const std::uint64_t generation = connect_generation.load(std::memory_order_relaxed);
             reconnect_timer.expires_after(std::chrono::milliseconds(delay));
-            reconnect_timer.async_wait([self](const asio::error_code& ec) {
-                if (ec || self->closed.load())
+            reconnect_timer.async_wait([self, generation](const asio::error_code& ec) {
+                if (ec || self->closed.load() || self->connect_generation.load(std::memory_order_relaxed) != generation)
                 {
                     return;
                 }
@@ -962,12 +966,13 @@ namespace selenite
         {
             if (closed.load())
             {
+                link_status.store(k_nats_link_closed);
                 return;
             }
             std::shared_ptr<Runtime> rt = runtime.lock();
             if (!rt)
             {
-                link_status.store(2);
+                link_status.store(k_nats_link_disconnected);
                 return;
             }
             terminating.store(false);
@@ -1004,11 +1009,115 @@ namespace selenite
         {
             io_closed.store(true);
             connected.store(false);
-            link_status.store(2);
+            link_status.store(k_nats_link_closed);
             outbound.reset_generation();
             close_socket();
             fail_all_requests("connection_closed", "client closed");
             clear_secrets();
+        }
+
+        void NatsClientState::manual_disconnect()
+        {
+            if (closed.load())
+            {
+                return;
+            }
+            io_closed.store(true);
+            connected.store(false);
+            close_socket();
+            outbound.reset_generation();
+            inbound.clear();
+            fail_all_requests("connection_closed", "client disconnected");
+            ping_markers.clear();
+            connect_sent = false;
+            has_pending_msg = false;
+            pending_sid = 0;
+            pending_subject.clear();
+            pending_reply.clear();
+            pending_size = 0;
+            pending_header_size = 0;
+            pending_has_headers = false;
+            ever_connected = false;
+            reconnecting = false;
+            reconnect_attempts = 0;
+            terminating.store(false);
+        }
+
+        void NatsClientState::start_manual_connect()
+        {
+            if (closed.load())
+            {
+                return;
+            }
+            ever_connected = false;
+            reconnecting = false;
+            reconnect_attempts = 0;
+            terminating.store(false);
+            io_closed.store(false);
+            connected.store(false);
+            connect_sent = false;
+            inbound.clear();
+            has_pending_msg = false;
+            pending_sid = 0;
+            pending_subject.clear();
+            pending_reply.clear();
+            pending_size = 0;
+            pending_header_size = 0;
+            pending_has_headers = false;
+            outbound.reset_generation();
+            ping_markers.clear();
+            asio::error_code ec;
+#if SELENITE_ENABLE_TLS
+            if (tls_stream)
+            {
+                tls_stream->lowest_layer().close(ec);
+                tls_stream.reset();
+            }
+#endif
+            if (tcp_socket.is_open())
+            {
+                tcp_socket.close(ec);
+            }
+            tcp_socket = asio::ip::tcp::socket(binding.io());
+            start_connect();
+        }
+
+        bool NatsClientState::request_connect()
+        {
+            if (closed.load())
+            {
+                return false;
+            }
+            int expected = k_nats_link_disconnected;
+            if (!link_status.compare_exchange_strong(expected, k_nats_link_connecting))
+            {
+                return false;
+            }
+            auto self = shared_from_this();
+            asio::post(binding.io(), [self]() { self->start_manual_connect(); });
+            return true;
+        }
+
+        bool NatsClientState::request_disconnect()
+        {
+            if (closed.load())
+            {
+                return false;
+            }
+            int status = link_status.load();
+            while (status == k_nats_link_connecting || status == k_nats_link_connected)
+            {
+                if (link_status.compare_exchange_weak(status, k_nats_link_disconnected))
+                {
+                    connected.store(false);
+                    io_closed.store(true);
+                    connect_generation.fetch_add(1, std::memory_order_relaxed);
+                    auto self = shared_from_this();
+                    asio::post(binding.io(), [self]() { self->manual_disconnect(); });
+                    return true;
+                }
+            }
+            return false;
         }
 
         void NatsClientState::stop_transport()
@@ -1116,10 +1225,15 @@ namespace selenite
                 return;
             }
             auto self = shared_from_this();
-            async_read_some(asio::buffer(read_buffer), [self](const asio::error_code& ec, std::size_t n) {
+            const std::uint64_t generation = connect_generation.load(std::memory_order_relaxed);
+            async_read_some(asio::buffer(read_buffer), [self, generation](const asio::error_code& ec, std::size_t n) {
+                if (self->io_closed.load() || self->closed.load() || self->connect_generation.load(std::memory_order_relaxed) != generation)
+                {
+                    return;
+                }
                 if (ec)
                 {
-                    if (ec == asio::error::operation_aborted || self->io_closed.load())
+                    if (ec == asio::error::operation_aborted)
                     {
                         return;
                     }
@@ -1386,7 +1500,7 @@ namespace selenite
                     {
                         connect_timer.cancel();
                         reconnect_attempts = 0;
-                        link_status.store(1);
+                        link_status.store(k_nats_link_connected);
                         bool was_reconnect = reconnecting && ever_connected;
                         reconnecting = false;
                         ever_connected = true;
@@ -1662,7 +1776,12 @@ namespace selenite
                     attach_client_tls_session(stream->native_handle(), tls_session);
                     tls_stream = std::move(stream);
                     auto self = shared_from_this();
-                    tls_stream->async_handshake(asio::ssl::stream_base::client, [self](const asio::error_code& ec) {
+                    const std::uint64_t generation = connect_generation.load(std::memory_order_relaxed);
+                    tls_stream->async_handshake(asio::ssl::stream_base::client, [self, generation](const asio::error_code& ec) {
+                        if (self->io_closed.load() || self->closed.load() || self->connect_generation.load(std::memory_order_relaxed) != generation)
+                        {
+                            return;
+                        }
                         if (ec)
                         {
                             self->terminate("tls_error", ec.message(), false);
@@ -2382,6 +2501,42 @@ namespace selenite
             return 1;
         }
 
+        int nats_client_connect(lua_State* L)
+        {
+            auto state = static_cast<StateBox<NatsClientState>*>(luaL_checkudata(L, 1, "selenite.nats.client"))->state;
+            if (state->closed.load())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
+            lua_pushboolean(L, state->request_connect() ? 1 : 0);
+            return 1;
+        }
+
+        int nats_client_disconnect(lua_State* L)
+        {
+            auto state = static_cast<StateBox<NatsClientState>*>(luaL_checkudata(L, 1, "selenite.nats.client"))->state;
+            lua_pushboolean(L, state->request_disconnect() ? 1 : 0);
+            return 1;
+        }
+
+        int nats_client_set_handler(lua_State* L, int NatsClientState::* slot)
+        {
+            auto state = static_cast<StateBox<NatsClientState>*>(luaL_checkudata(L, 1, "selenite.nats.client"))->state;
+            if (state->closed.load())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
+            int ref = lua_capture_optional_handler(L, 2);
+            unref_ref(L, state.get()->*slot);
+            state.get()->*slot = ref;
+            lua_pushvalue(L, 1);
+            return 1;
+        }
+
         int nats_client_close(lua_State* L)
         {
             auto state = static_cast<StateBox<NatsClientState>*>(luaL_checkudata(L, 1, "selenite.nats.client"))->state;
@@ -2390,7 +2545,7 @@ namespace selenite
                 lua_pushboolean(L, 0);
                 return 1;
             }
-            state->link_status.store(2);
+            state->link_status.store(k_nats_link_closed);
             state->stop_transport();
             state->release_refs(L);
             if (auto rt = state->runtime.lock())
@@ -2435,6 +2590,30 @@ namespace selenite
                 {
                     fn = &object_handle_new;
                 }
+                else if (std::strcmp(key, "connect") == 0)
+                {
+                    fn = &nats_client_connect;
+                }
+                else if (std::strcmp(key, "disconnect") == 0)
+                {
+                    fn = &nats_client_disconnect;
+                }
+                else if (std::strcmp(key, "on_connect") == 0)
+                {
+                    fn = [](lua_State* L) { return nats_client_set_handler(L, &NatsClientState::on_connect_ref); };
+                }
+                else if (std::strcmp(key, "on_disconnect") == 0)
+                {
+                    fn = [](lua_State* L) { return nats_client_set_handler(L, &NatsClientState::on_disconnect_ref); };
+                }
+                else if (std::strcmp(key, "on_reconnect") == 0)
+                {
+                    fn = [](lua_State* L) { return nats_client_set_handler(L, &NatsClientState::on_reconnect_ref); };
+                }
+                else if (std::strcmp(key, "on_error") == 0)
+                {
+                    fn = [](lua_State* L) { return nats_client_set_handler(L, &NatsClientState::on_error_ref); };
+                }
                 else if (std::strcmp(key, "close") == 0)
                 {
                     fn = &nats_client_close;
@@ -2460,11 +2639,15 @@ namespace selenite
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<NatsClientState>*>(luaL_checkudata(L, 1, "selenite.nats.client"))->state;
                         int status = state->link_status.load();
-                        if (state->closed.load() || status == 2)
+                        if (state->closed.load() || status == k_nats_link_closed)
                         {
                             lua_pushstring(L, "closed");
                         }
-                        else if (status == 1 && state->connected.load())
+                        else if (status == k_nats_link_disconnected)
+                        {
+                            lua_pushstring(L, "disconnected");
+                        }
+                        else if (status == k_nats_link_connected && state->connected.load())
                         {
                             lua_pushstring(L, "connected");
                         }

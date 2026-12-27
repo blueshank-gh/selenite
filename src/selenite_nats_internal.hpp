@@ -430,6 +430,11 @@ namespace selenite
             std::shared_ptr<NatsObjectOp> op;
         };
 
+        constexpr int k_nats_link_connecting = 0;
+        constexpr int k_nats_link_connected = 1;
+        constexpr int k_nats_link_closed = 2;
+        constexpr int k_nats_link_disconnected = 3;
+
         struct NatsClientState : AuxHandle, std::enable_shared_from_this<NatsClientState>
         {
             explicit NatsClientState(RuntimeIoBinding io_binding)
@@ -560,6 +565,10 @@ namespace selenite
             void async_write_all(asio::const_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
             void close_socket();
             void shutdown_on_io();
+            void manual_disconnect();
+            void start_manual_connect();
+            bool request_connect();
+            bool request_disconnect();
             void terminate(const char* code, const std::string& message, bool notify_disconnect);
             bool schedule_reconnect(const char* code);
             void start_reconnect();

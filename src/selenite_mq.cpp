@@ -33,6 +33,11 @@ namespace selenite
 
     namespace mq_detail
     {
+        constexpr int k_mq_link_connecting = 0;
+        constexpr int k_mq_link_connected = 1;
+        constexpr int k_mq_link_closed = 2;
+        constexpr int k_mq_link_disconnected = 3;
+
         void push_mq_error_table(
             lua_State* L, const std::string& code, const std::string& message, std::uint64_t handle, int mqtt_code, bool has_mqtt_code,
             int reason_code = -1)
@@ -137,6 +142,9 @@ namespace selenite
             OutboundBuffer outbound;
             bool awaiting_pingresp = false;
             bool close_after_flush = false;
+            bool manual_disconnect_graceful = false;
+            bool manual_disconnect_pending = false;
+            bool pending_connect_after_disconnect = false;
 #if SELENITE_ENABLE_TLS
             std::shared_ptr<asio::ssl::context> tls_context;
             std::shared_ptr<ClientTlsSession> tls_session = std::make_shared<ClientTlsSession>();
@@ -156,6 +164,11 @@ namespace selenite
             void async_write_all(asio::const_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
             void close_socket();
             void shutdown_on_io();
+            void manual_disconnect();
+            void finish_manual_disconnect();
+            void start_manual_connect();
+            bool request_connect();
+            bool request_disconnect();
             void schedule_keepalive();
             void terminate(const char* code, const std::string& message, bool notify_disconnect, bool retryable = true, int reason_code = -1);
             std::uint16_t allocate_packet_id_locked();
@@ -551,7 +564,7 @@ namespace selenite
             fail_pending_publishes(message);
             if (closed.load())
             {
-                link_status.store(2);
+                link_status.store(k_mq_link_closed);
                 return;
             }
             if (code != nullptr)
@@ -564,11 +577,11 @@ namespace selenite
             }
             if (!retryable || !schedule_reconnect(code))
             {
-                link_status.store(2);
+                link_status.store(k_mq_link_disconnected);
             }
             else
             {
-                link_status.store(0);
+                link_status.store(k_mq_link_connecting);
             }
         }
 
@@ -607,11 +620,12 @@ namespace selenite
             }
             ++reconnect_attempts;
             reconnecting = true;
-            link_status.store(0);
+            link_status.store(k_mq_link_connecting);
             auto self = shared_from_this();
+            const std::uint64_t generation = connect_generation.load(std::memory_order_relaxed);
             reconnect_timer.expires_after(std::chrono::milliseconds(delay));
-            reconnect_timer.async_wait([self](const asio::error_code& ec) {
-                if (ec || self->closed.load())
+            reconnect_timer.async_wait([self, generation](const asio::error_code& ec) {
+                if (ec || self->closed.load() || self->connect_generation.load(std::memory_order_relaxed) != generation)
                 {
                     return;
                 }
@@ -624,13 +638,13 @@ namespace selenite
         {
             if (closed.load())
             {
-                link_status.store(2);
+                link_status.store(k_mq_link_closed);
                 return;
             }
             std::shared_ptr<Runtime> rt = runtime.lock();
             if (!rt)
             {
-                link_status.store(2);
+                link_status.store(k_mq_link_disconnected);
                 return;
             }
             terminating.store(false);
@@ -717,7 +731,14 @@ namespace selenite
                 if (close_after_flush && !outbound.in_flight())
                 {
                     io_closed.store(true);
-                    close_socket();
+                    if (manual_disconnect_pending)
+                    {
+                        finish_manual_disconnect();
+                    }
+                    else
+                    {
+                        close_socket();
+                    }
                 }
                 return;
             }
@@ -729,7 +750,7 @@ namespace selenite
                 if (generation != self->outbound.generation())
                 {
                     self->outbound.complete_write(n, generation);
-                    if (!self->io_closed.load() && self->connected.load() && self->outbound.has_pending())
+                    if (!self->io_closed.load() && (self->connected.load() || self->manual_disconnect_pending) && self->outbound.has_pending())
                     {
                         self->do_write();
                     }
@@ -751,7 +772,14 @@ namespace selenite
                     if (self->close_after_flush)
                     {
                         self->io_closed.store(true);
-                        self->close_socket();
+                        if (self->manual_disconnect_pending)
+                        {
+                            self->finish_manual_disconnect();
+                        }
+                        else
+                        {
+                            self->close_socket();
+                        }
                     }
                     return;
                 }
@@ -776,11 +804,174 @@ namespace selenite
             {
                 io_closed.store(true);
                 connected.store(false);
-                link_status.store(2);
+                link_status.store(k_mq_link_closed);
                 outbound.reset_generation();
                 close_socket();
                 fail_pending_publishes("client closed");
             }
+        }
+
+        void MqClientState::manual_disconnect()
+        {
+            if (closed.load())
+            {
+                return;
+            }
+            const bool was_connected = manual_disconnect_graceful;
+            manual_disconnect_graceful = false;
+            connected.store(false);
+            connect_generation.fetch_add(1, std::memory_order_relaxed);
+            awaiting_pingresp = false;
+            connect_timer.cancel();
+            keepalive_timer.cancel();
+            inbound.clear();
+            fail_pending_publishes("client disconnected");
+            {
+                std::lock_guard<std::mutex> lock(pending_mutex);
+                pending_subacks.clear();
+                pending_unsubacks.clear();
+                if (clean_session)
+                {
+                    inbound_qos2.clear();
+                }
+            }
+            ever_connected = false;
+            reconnecting = false;
+            reconnect_attempts = 0;
+            session_present = false;
+            terminating.store(false);
+            if (was_connected && tcp_socket.is_open())
+            {
+                io_closed.store(false);
+                outbound.reset_generation();
+                std::string body;
+                if (protocol_version == 5)
+                {
+                    body.push_back(static_cast<char>(0x00));
+                    append_varint(body, 0);
+                }
+                close_after_flush = true;
+                manual_disconnect_pending = true;
+                queue_packet(build_packet(0xE0, body));
+                return;
+            }
+            io_closed.store(true);
+            close_after_flush = false;
+            outbound.reset_generation();
+            close_socket();
+            asio::error_code ec;
+#if SELENITE_ENABLE_TLS
+            if (tls_stream)
+            {
+                tls_stream->lowest_layer().close(ec);
+                tls_stream.reset();
+            }
+#endif
+            if (tcp_socket.is_open())
+            {
+                tcp_socket.close(ec);
+            }
+            tcp_socket = asio::ip::tcp::socket(binding.io());
+        }
+
+        void MqClientState::finish_manual_disconnect()
+        {
+            manual_disconnect_pending = false;
+            close_after_flush = false;
+            close_socket();
+            if (pending_connect_after_disconnect)
+            {
+                pending_connect_after_disconnect = false;
+                start_manual_connect();
+            }
+        }
+
+        void MqClientState::start_manual_connect()
+        {
+            if (closed.load())
+            {
+                return;
+            }
+            if (manual_disconnect_pending)
+            {
+                pending_connect_after_disconnect = true;
+                return;
+            }
+            ever_connected = false;
+            reconnecting = false;
+            reconnect_attempts = 0;
+            session_present = false;
+            terminating.store(false);
+            io_closed.store(false);
+            connected.store(false);
+            close_after_flush = false;
+            awaiting_pingresp = false;
+            connect_timer.cancel();
+            keepalive_timer.cancel();
+            outbound.reset_generation();
+            inbound.clear();
+            {
+                std::lock_guard<std::mutex> lock(pending_mutex);
+                pending_subacks.clear();
+                pending_unsubacks.clear();
+                if (clean_session)
+                {
+                    inbound_qos2.clear();
+                }
+            }
+            asio::error_code ec;
+#if SELENITE_ENABLE_TLS
+            if (tls_stream)
+            {
+                tls_stream->lowest_layer().close(ec);
+                tls_stream.reset();
+            }
+#endif
+            if (tcp_socket.is_open())
+            {
+                tcp_socket.close(ec);
+            }
+            tcp_socket = asio::ip::tcp::socket(binding.io());
+            start_connect();
+        }
+
+        bool MqClientState::request_connect()
+        {
+            if (closed.load())
+            {
+                return false;
+            }
+            int expected = k_mq_link_disconnected;
+            if (!link_status.compare_exchange_strong(expected, k_mq_link_connecting))
+            {
+                return false;
+            }
+            auto self = shared_from_this();
+            asio::post(binding.io(), [self]() { self->start_manual_connect(); });
+            return true;
+        }
+
+        bool MqClientState::request_disconnect()
+        {
+            if (closed.load())
+            {
+                return false;
+            }
+            int status = link_status.load();
+            while (status == k_mq_link_connecting || status == k_mq_link_connected)
+            {
+                if (link_status.compare_exchange_weak(status, k_mq_link_disconnected))
+                {
+                    manual_disconnect_graceful = status == k_mq_link_connected;
+                    connected.store(false);
+                    io_closed.store(true);
+                    connect_generation.fetch_add(1, std::memory_order_relaxed);
+                    auto self = shared_from_this();
+                    asio::post(binding.io(), [self]() { self->manual_disconnect(); });
+                    return true;
+                }
+            }
+            return false;
         }
 
         void MqClientState::start_read()
@@ -795,10 +986,15 @@ namespace selenite
                 return;
             }
             auto self = shared_from_this();
-            async_read_some(asio::buffer(read_buffer), [self](const asio::error_code& ec, std::size_t n) {
+            const std::uint64_t generation = connect_generation.load(std::memory_order_relaxed);
+            async_read_some(asio::buffer(read_buffer), [self, generation](const asio::error_code& ec, std::size_t n) {
+                if (self->io_closed.load() || self->closed.load() || self->connect_generation.load(std::memory_order_relaxed) != generation)
+                {
+                    return;
+                }
                 if (ec)
                 {
-                    if (ec == asio::error::operation_aborted || self->io_closed.load())
+                    if (ec == asio::error::operation_aborted)
                     {
                         return;
                     }
@@ -859,7 +1055,7 @@ namespace selenite
                     reconnect_attempts = 0;
                     reconnecting = false;
                     terminating.store(false);
-                    link_status.store(1);
+                    link_status.store(k_mq_link_connected);
                     if (was_reconnect)
                     {
                         if (!session_present)
@@ -871,6 +1067,10 @@ namespace selenite
                     else
                     {
                         ever_connected = true;
+                        if (!session_present)
+                        {
+                            resubscribe_all_on_io();
+                        }
                         post_connect();
                     }
                     schedule_keepalive();
@@ -1310,7 +1510,12 @@ namespace selenite
                     attach_client_tls_session(stream->native_handle(), tls_session);
                     tls_stream = std::move(stream);
                     auto self = shared_from_this();
-                    tls_stream->async_handshake(asio::ssl::stream_base::client, [self](const asio::error_code& ec) {
+                    const std::uint64_t generation = connect_generation.load(std::memory_order_relaxed);
+                    tls_stream->async_handshake(asio::ssl::stream_base::client, [self, generation](const asio::error_code& ec) {
+                        if (self->io_closed.load() || self->closed.load() || self->connect_generation.load(std::memory_order_relaxed) != generation)
+                        {
+                            return;
+                        }
                         if (ec)
                         {
                             self->terminate("tls_error", ec.message(), false);
@@ -1887,6 +2092,42 @@ namespace selenite
             return 2;
         }
 
+        int mq_client_connect(lua_State* L)
+        {
+            auto state = static_cast<StateBox<MqClientState>*>(luaL_checkudata(L, 1, "selenite.mq.client"))->state;
+            if (state->closed.load())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
+            lua_pushboolean(L, state->request_connect() ? 1 : 0);
+            return 1;
+        }
+
+        int mq_client_disconnect(lua_State* L)
+        {
+            auto state = static_cast<StateBox<MqClientState>*>(luaL_checkudata(L, 1, "selenite.mq.client"))->state;
+            lua_pushboolean(L, state->request_disconnect() ? 1 : 0);
+            return 1;
+        }
+
+        int mq_client_set_handler(lua_State* L, int MqClientState::* slot)
+        {
+            auto state = static_cast<StateBox<MqClientState>*>(luaL_checkudata(L, 1, "selenite.mq.client"))->state;
+            if (state->closed.load())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
+            int ref = lua_capture_optional_handler(L, 2);
+            unref_ref(L, state.get()->*slot);
+            state.get()->*slot = ref;
+            lua_pushvalue(L, 1);
+            return 1;
+        }
+
         int mq_client_close(lua_State* L)
         {
             auto state = static_cast<StateBox<MqClientState>*>(luaL_checkudata(L, 1, "selenite.mq.client"))->state;
@@ -1895,7 +2136,7 @@ namespace selenite
                 lua_pushboolean(L, 0);
                 return 1;
             }
-            state->link_status.store(2);
+            state->link_status.store(k_mq_link_closed);
             state->stop_transport();
             state->release_refs(L);
             if (auto rt = state->runtime.lock())
@@ -1924,6 +2165,30 @@ namespace selenite
                 {
                     fn = &mq_client_unsubscribe;
                 }
+                else if (std::strcmp(key, "connect") == 0)
+                {
+                    fn = &mq_client_connect;
+                }
+                else if (std::strcmp(key, "disconnect") == 0)
+                {
+                    fn = &mq_client_disconnect;
+                }
+                else if (std::strcmp(key, "on_connect") == 0)
+                {
+                    fn = [](lua_State* L) { return mq_client_set_handler(L, &MqClientState::on_connect_ref); };
+                }
+                else if (std::strcmp(key, "on_disconnect") == 0)
+                {
+                    fn = [](lua_State* L) { return mq_client_set_handler(L, &MqClientState::on_disconnect_ref); };
+                }
+                else if (std::strcmp(key, "on_reconnect") == 0)
+                {
+                    fn = [](lua_State* L) { return mq_client_set_handler(L, &MqClientState::on_reconnect_ref); };
+                }
+                else if (std::strcmp(key, "on_error") == 0)
+                {
+                    fn = [](lua_State* L) { return mq_client_set_handler(L, &MqClientState::on_error_ref); };
+                }
                 else if (std::strcmp(key, "close") == 0)
                 {
                     fn = &mq_client_close;
@@ -1949,11 +2214,15 @@ namespace selenite
                     fn = [](lua_State* L) {
                         auto state = static_cast<StateBox<MqClientState>*>(luaL_checkudata(L, 1, "selenite.mq.client"))->state;
                         int status = state->link_status.load();
-                        if (state->closed.load() || status == 2)
+                        if (state->closed.load() || status == k_mq_link_closed)
                         {
                             lua_pushstring(L, "closed");
                         }
-                        else if (status == 1 && state->connected.load())
+                        else if (status == k_mq_link_disconnected)
+                        {
+                            lua_pushstring(L, "disconnected");
+                        }
+                        else if (status == k_mq_link_connected && state->connected.load())
                         {
                             lua_pushstring(L, "connected");
                         }

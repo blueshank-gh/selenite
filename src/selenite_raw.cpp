@@ -364,6 +364,111 @@ namespace selenite
             return set_handler(L, &Handle::on_error_ref);
         }
 
+        int handle_connect(lua_State* L)
+        {
+            std::shared_ptr<Handle> h = check_handle(L, 1);
+            if (h->closed.load())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
+            if (h->kind != handle_kind::tcp_socket || !h->tcp_client)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "unsupported");
+                return 2;
+            }
+            int expected = k_handle_link_disconnected;
+            if (!h->link_status.compare_exchange_strong(expected, k_handle_link_connecting))
+            {
+                lua_pushboolean(L, 0);
+                return 1;
+            }
+            std::shared_ptr<Runtime> rt = h->runtime.lock();
+            if (!rt || rt->closed.load())
+            {
+                h->link_status.store(k_handle_link_disconnected);
+                lua_pushnil(L);
+                lua_pushstring(L, "closed");
+                return 2;
+            }
+            h->post_transport([h]() { h->start_tcp_connect(); });
+            lua_pushboolean(L, 1);
+            return 1;
+        }
+
+        int handle_disconnect(lua_State* L)
+        {
+            std::shared_ptr<Handle> h = check_handle(L, 1);
+            if (h->closed.load())
+            {
+                lua_pushboolean(L, 0);
+                return 1;
+            }
+            if (h->kind != handle_kind::tcp_socket || !h->tcp_client)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "unsupported");
+                return 2;
+            }
+            int status = h->link_status.load();
+            while (status == k_handle_link_connecting || status == k_handle_link_connected)
+            {
+                if (h->link_status.compare_exchange_weak(status, k_handle_link_disconnected))
+                {
+                    h->attempt_generation.fetch_add(1, std::memory_order_relaxed);
+                    h->post_transport([h]() {
+                        h->outbound.reset_generation();
+                        h->close_transport();
+                    });
+                    lua_pushboolean(L, 1);
+                    return 1;
+                }
+            }
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+
+        int handle_status(lua_State* L)
+        {
+            std::shared_ptr<Handle> h = check_handle(L, 1);
+            if (h->closed.load())
+            {
+                lua_pushstring(L, "closed");
+                return 1;
+            }
+            if (h->kind == handle_kind::tcp_listener)
+            {
+                lua_pushstring(L, "listening");
+                return 1;
+            }
+            if (h->kind == handle_kind::udp_socket)
+            {
+                lua_pushstring(L, "bound");
+                return 1;
+            }
+            if (!h->tcp_client)
+            {
+                lua_pushstring(L, "connected");
+                return 1;
+            }
+            const int status = h->link_status.load();
+            if (status == k_handle_link_disconnected)
+            {
+                lua_pushstring(L, "disconnected");
+            }
+            else if (status == k_handle_link_connected)
+            {
+                lua_pushstring(L, "connected");
+            }
+            else
+            {
+                lua_pushstring(L, "connecting");
+            }
+            return 1;
+        }
+
         int handle_close(lua_State* L)
         {
             std::shared_ptr<Handle> h = check_handle(L, 1);
@@ -372,6 +477,8 @@ namespace selenite
                 lua_pushboolean(L, 0);
                 return 1;
             }
+            h->link_status.store(k_handle_link_closed);
+            h->attempt_generation.fetch_add(1, std::memory_order_relaxed);
             std::shared_ptr<Runtime> rt = h->runtime.lock();
             if (rt)
             {
@@ -454,6 +561,12 @@ namespace selenite
                 lua_pushstring(L, "not_tcp");
                 return 2;
             }
+            if (h->tcp_client && h->link_status.load() != k_handle_link_connected)
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "not_connected");
+                return 2;
+            }
             std::size_t len = 0;
             const char* data = luaL_checklstring(L, 2, &len);
             std::string message(data, len);
@@ -521,6 +634,169 @@ namespace selenite
         }
     } // namespace
 
+    void Handle::start_tcp_connect()
+    {
+        if (closed.load() || !tcp_client)
+        {
+            return;
+        }
+        auto self = shared_from_this();
+        std::shared_ptr<Runtime> rt = runtime.lock();
+        if (!rt || rt->closed.load())
+        {
+            link_status.store(k_handle_link_disconnected, std::memory_order_relaxed);
+            return;
+        }
+        const std::uint64_t attempt = attempt_generation.fetch_add(1, std::memory_order_relaxed) + 1;
+        link_status.store(k_handle_link_connecting, std::memory_order_relaxed);
+        asio::error_code cleanup_ec;
+        read_timer.cancel();
+        write_timer.cancel();
+#if SELENITE_ENABLE_TLS
+        if (tls_stream)
+        {
+            tls_stream->lowest_layer().close(cleanup_ec);
+            tls_stream.reset();
+        }
+#endif
+        if (tcp_socket.is_open())
+        {
+            tcp_socket.close(cleanup_ec);
+        }
+        outbound.reset_generation();
+        read_timed_out.store(false);
+        write_timed_out.store(false);
+
+        RawSocketOptions sockopts = load_raw_options(*this);
+        sockopts.connect_timeout_ms = connect_timeout_ms;
+        std::string hoststr = connect_host;
+        std::string server_name_value = connect_server_name;
+        int port = connect_port;
+        bool tls_requested = connect_tls;
+        bool verify_tls = connect_verify_tls;
+
+        auto connect_timer = std::make_shared<asio::steady_timer>(transport_io());
+        auto connect_timed_out = std::make_shared<std::atomic<bool>>(false);
+        auto stop_timer = [connect_timer]() { connect_timer->cancel(); };
+        if (sockopts.connect_timeout_ms > 0)
+        {
+            connect_timer->expires_after(std::chrono::milliseconds(sockopts.connect_timeout_ms));
+            connect_timer->async_wait([rt, self, connect_timer, connect_timed_out, attempt](const asio::error_code& ec) {
+                if (ec || self->closed.load() || self->attempt_generation.load(std::memory_order_relaxed) != attempt
+                    || connect_timed_out->exchange(true))
+                {
+                    return;
+                }
+                post_timeout_event(rt, self, "connect timed out");
+                self->link_status.store(k_handle_link_disconnected, std::memory_order_relaxed);
+                self->close_transport();
+            });
+        }
+
+        auto resolver = std::make_shared<asio::ip::tcp::resolver>(transport_io());
+        std::string service = std::to_string(port);
+        resolver->async_resolve(
+            hoststr, service,
+            [rt, self, resolver, server_name_value, tls_requested, verify_tls, sockopts, connect_timer, connect_timed_out, stop_timer,
+             attempt](const asio::error_code& ec, asio::ip::tcp::resolver::results_type results) {
+                stop_timer();
+                if (self->closed.load() || self->attempt_generation.load(std::memory_order_relaxed) != attempt || connect_timed_out->load())
+                {
+                    return;
+                }
+                if (ec)
+                {
+                    self->link_status.store(k_handle_link_disconnected, std::memory_order_relaxed);
+                    post_error_event(rt, self, "dns_error", ec.message());
+                    return;
+                }
+                auto endpoints = std::make_shared<asio::ip::tcp::resolver::results_type>(std::move(results));
+                if (endpoints->empty())
+                {
+                    self->link_status.store(k_handle_link_disconnected, std::memory_order_relaxed);
+                    post_error_event(rt, self, "dns_error", "no endpoints");
+                    return;
+                }
+
+                asio::error_code option_ec;
+                self->tcp_socket.open(endpoints->begin()->endpoint().protocol(), option_ec);
+                if (!option_ec)
+                {
+                    apply_tcp_options(self->tcp_socket, sockopts, option_ec);
+                }
+                if (option_ec)
+                {
+                    self->link_status.store(k_handle_link_disconnected, std::memory_order_relaxed);
+                    post_error_event(rt, self, "socket_error", option_ec.message());
+                    return;
+                }
+
+                asio::async_connect(
+                    self->tcp_socket, *endpoints,
+                    [rt, self, endpoints, server_name_value, tls_requested, verify_tls, connect_timer, connect_timed_out, stop_timer,
+                     attempt](const asio::error_code& connectec, const asio::ip::tcp::endpoint&) {
+                        stop_timer();
+                        if (self->closed.load() || self->attempt_generation.load(std::memory_order_relaxed) != attempt || connect_timed_out->load())
+                        {
+                            return;
+                        }
+                        if (connectec)
+                        {
+                            self->link_status.store(k_handle_link_disconnected, std::memory_order_relaxed);
+                            post_error_event(rt, self, "connect_error", connectec.message());
+                            return;
+                        }
+#if SELENITE_ENABLE_TLS
+                        if (tls_requested)
+                        {
+                            try
+                            {
+                                auto stream = std::make_unique<asio::ssl::stream<asio::ip::tcp::socket>>(
+                                    std::move(self->tcp_socket), *self->tls_context);
+                                if (!server_name_value.empty())
+                                {
+                                    SSL_set_tlsext_host_name(stream->native_handle(), server_name_value.c_str());
+                                }
+                                if (verify_tls)
+                                {
+                                    stream->set_verify_mode(asio::ssl::verify_peer);
+                                    stream->set_verify_callback(asio::ssl::host_name_verification(server_name_value));
+                                }
+                                else
+                                {
+                                    stream->set_verify_mode(asio::ssl::verify_none);
+                                }
+                                self->tls_stream = std::move(stream);
+                                self->tls_stream->async_handshake(asio::ssl::stream_base::client, [rt, self, attempt](const asio::error_code& hec) {
+                                    if (self->closed.load() || self->attempt_generation.load(std::memory_order_relaxed) != attempt)
+                                    {
+                                        return;
+                                    }
+                                    if (hec)
+                                    {
+                                        self->link_status.store(k_handle_link_disconnected, std::memory_order_relaxed);
+                                        post_error_event(rt, self, "tls_error", hec.message());
+                                        self->close_transport();
+                                        return;
+                                    }
+                                    self->link_status.store(k_handle_link_connected, std::memory_order_relaxed);
+                                    post_connect_event(rt, self);
+                                });
+                            }
+                            catch (const std::exception& e)
+                            {
+                                self->link_status.store(k_handle_link_disconnected, std::memory_order_relaxed);
+                                post_error_event(rt, self, "tls_error", e.what());
+                            }
+                            return;
+                        }
+#endif
+                        self->link_status.store(k_handle_link_connected, std::memory_order_relaxed);
+                        post_connect_event(rt, self);
+                    });
+            });
+    }
+
     void push_handle_userdata(lua_State* L, const std::shared_ptr<Handle>& h, bool weak)
     {
         void* memory = new_userdata_box<HandleBox>(L, &handle_luau_dtor);
@@ -546,6 +822,12 @@ namespace selenite
                 fn = &handle_send;
             else if (std::strcmp(key, "send_to") == 0)
                 fn = &handle_send_to;
+            else if (std::strcmp(key, "connect") == 0)
+                fn = &handle_connect;
+            else if (std::strcmp(key, "disconnect") == 0)
+                fn = &handle_disconnect;
+            else if (std::strcmp(key, "status") == 0)
+                fn = &handle_status;
             else if (std::strcmp(key, "close") == 0)
                 fn = &handle_close;
             else if (std::strcmp(key, "id") == 0)
@@ -619,11 +901,12 @@ namespace selenite
         const std::size_t slice = outbound.next_slice_size(kCoalesceLimit);
         const std::uint64_t generation = outbound.generation();
         auto self = shared_from_this();
+        const std::uint64_t attempt = attempt_generation.load(std::memory_order_relaxed);
         if (self->write_timeout_ms > 0)
         {
             self->write_timer.expires_after(std::chrono::milliseconds(self->write_timeout_ms));
-            self->write_timer.async_wait([self](const asio::error_code& ec) {
-                if (ec || self->closed.load() || self->write_timed_out.load())
+            self->write_timer.async_wait([self, attempt](const asio::error_code& ec) {
+                if (ec || self->closed.load() || self->attempt_generation.load(std::memory_order_relaxed) != attempt || self->write_timed_out.load())
                 {
                     return;
                 }
@@ -637,11 +920,16 @@ namespace selenite
                 self->cancel_io();
             });
         }
-        self->async_write(asio::buffer(self->outbound.active_data(), slice), [self, generation](const asio::error_code& ec, std::size_t n) {
+        self->async_write(asio::buffer(self->outbound.active_data(), slice), [self, generation, attempt](const asio::error_code& ec, std::size_t n) {
             self->write_timer.cancel();
             if (self->write_timed_out.load())
             {
                 self->outbound.discard_all();
+                return;
+            }
+            if (self->attempt_generation.load(std::memory_order_relaxed) != attempt)
+            {
+                self->outbound.complete_write(n, generation);
                 return;
             }
             if (ec)
@@ -678,11 +966,12 @@ namespace selenite
     void Handle::do_read()
     {
         auto self = shared_from_this();
+        const std::uint64_t attempt = attempt_generation.load(std::memory_order_relaxed);
         if (self->read_timeout_ms > 0)
         {
             self->read_timer.expires_after(std::chrono::milliseconds(self->read_timeout_ms));
-            self->read_timer.async_wait([self](const asio::error_code& ec) {
-                if (ec || self->closed.load() || self->read_timed_out.load())
+            self->read_timer.async_wait([self, attempt](const asio::error_code& ec) {
+                if (ec || self->closed.load() || self->attempt_generation.load(std::memory_order_relaxed) != attempt || self->read_timed_out.load())
                 {
                     return;
                 }
@@ -696,9 +985,9 @@ namespace selenite
                 self->cancel_io();
             });
         }
-        self->async_read_some(asio::buffer(read_buffer), [self](const asio::error_code& ec, std::size_t n) {
+        self->async_read_some(asio::buffer(read_buffer), [self, attempt](const asio::error_code& ec, std::size_t n) {
             self->read_timer.cancel();
-            if (self->read_timed_out.load())
+            if (self->closed.load() || self->attempt_generation.load(std::memory_order_relaxed) != attempt || self->read_timed_out.load())
             {
                 return;
             }
@@ -709,7 +998,7 @@ namespace selenite
             }
             if (ec)
             {
-                if (ec == asio::error::operation_aborted || self->closed.load())
+                if (ec == asio::error::operation_aborted)
                 {
                     return;
                 }
@@ -1089,114 +1378,14 @@ namespace selenite
         {
             server_name = hoststr;
         }
-        h->post_transport([rt, h, hoststr = std::move(hoststr), server_name = std::move(server_name), port, tls_requested, verify_tls, sockopts]() {
-            auto connect_timer = std::make_shared<asio::steady_timer>(h->transport_io());
-            auto connect_timed_out = std::make_shared<std::atomic<bool>>(false);
-            auto stop_timer = [connect_timer]() { connect_timer->cancel(); };
-            if (sockopts.connect_timeout_ms > 0)
-            {
-                connect_timer->expires_after(std::chrono::milliseconds(sockopts.connect_timeout_ms));
-                connect_timer->async_wait([rt, h, connect_timer, connect_timed_out](const asio::error_code& ec) {
-                    if (ec || h->closed.load() || connect_timed_out->exchange(true))
-                    {
-                        return;
-                    }
-                    post_timeout_event(rt, h, "connect timed out");
-                    h->close_transport();
-                });
-            }
-
-            auto resolver = std::make_shared<asio::ip::tcp::resolver>(h->transport_io());
-            std::string service = std::to_string(port);
-            resolver->async_resolve(
-                hoststr, service,
-                [rt, h, resolver, server_name, tls_requested, verify_tls, sockopts, connect_timer, connect_timed_out,
-                 stop_timer](const asio::error_code& ec, asio::ip::tcp::resolver::results_type results) {
-                    stop_timer();
-                    if (connect_timed_out->load())
-                    {
-                        return;
-                    }
-                    if (ec)
-                    {
-                        post_error_event(rt, h, "dns_error", ec.message());
-                        return;
-                    }
-                    auto endpoints = std::make_shared<asio::ip::tcp::resolver::results_type>(std::move(results));
-                    if (endpoints->empty())
-                    {
-                        post_error_event(rt, h, "dns_error", "no endpoints");
-                        return;
-                    }
-
-                    asio::error_code option_ec;
-                    h->tcp_socket.open(endpoints->begin()->endpoint().protocol(), option_ec);
-                    if (!option_ec)
-                    {
-                        apply_tcp_options(h->tcp_socket, sockopts, option_ec);
-                    }
-                    if (option_ec)
-                    {
-                        post_error_event(rt, h, "socket_error", option_ec.message());
-                        return;
-                    }
-
-                    asio::async_connect(
-                        h->tcp_socket, *endpoints,
-                        [rt, h, endpoints, server_name, tls_requested, verify_tls, connect_timer, connect_timed_out,
-                         stop_timer](const asio::error_code& connectec, const asio::ip::tcp::endpoint&) {
-                            stop_timer();
-                            if (connect_timed_out->load())
-                            {
-                                return;
-                            }
-                            if (connectec)
-                            {
-                                post_error_event(rt, h, "connect_error", connectec.message());
-                                return;
-                            }
-#if SELENITE_ENABLE_TLS
-                            if (tls_requested)
-                            {
-                                try
-                                {
-                                    auto stream = std::make_unique<asio::ssl::stream<asio::ip::tcp::socket>>(
-                                        std::move(h->tcp_socket), *h->tls_context);
-                                    if (!server_name.empty())
-                                    {
-                                        SSL_set_tlsext_host_name(stream->native_handle(), server_name.c_str());
-                                    }
-                                    if (verify_tls)
-                                    {
-                                        stream->set_verify_mode(asio::ssl::verify_peer);
-                                        stream->set_verify_callback(asio::ssl::host_name_verification(server_name));
-                                    }
-                                    else
-                                    {
-                                        stream->set_verify_mode(asio::ssl::verify_none);
-                                    }
-                                    h->tls_stream = std::move(stream);
-                                    h->tls_stream->async_handshake(asio::ssl::stream_base::client, [rt, h](const asio::error_code& hec) {
-                                        if (hec)
-                                        {
-                                            post_error_event(rt, h, "tls_error", hec.message());
-                                            h->close_transport();
-                                            return;
-                                        }
-                                        post_connect_event(rt, h);
-                                    });
-                                }
-                                catch (const std::exception& e)
-                                {
-                                    post_error_event(rt, h, "tls_error", e.what());
-                                }
-                                return;
-                            }
-#endif
-                            post_connect_event(rt, h);
-                        });
-                });
-        });
+        h->tcp_client = true;
+        h->connect_host = hoststr;
+        h->connect_port = port;
+        h->connect_tls = tls_requested;
+        h->connect_verify_tls = verify_tls;
+        h->connect_server_name = std::move(server_name);
+        h->connect_timeout_ms = sockopts.connect_timeout_ms;
+        h->post_transport([h]() { h->start_tcp_connect(); });
         return 1;
     }
 

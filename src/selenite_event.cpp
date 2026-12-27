@@ -181,8 +181,12 @@ namespace selenite
                     {
                         return;
                     }
-                    invoke_self(L, handle, handle->on_connect_ref, nullptr);
                     if (!handle->closed.load())
+                    {
+                        handle->link_status.store(k_handle_link_connected);
+                    }
+                    invoke_self(L, handle, handle->on_connect_ref, nullptr);
+                    if (!handle->closed.load() && handle->link_status.load() == k_handle_link_connected)
                     {
                         handle->start_read();
                     }
@@ -199,8 +203,19 @@ namespace selenite
                         return;
                     }
                     invoke_self(L, handle, handle->on_close_ref, nullptr);
+                    if (handle->kind == handle_kind::tcp_socket && handle->tcp_client && !handle->closed.load())
+                    {
+                        handle->link_status.store(k_handle_link_disconnected);
+                        handle->attempt_generation.fetch_add(1, std::memory_order_relaxed);
+                        handle->post_transport([handle]() {
+                            handle->outbound.reset_generation();
+                            handle->close_transport();
+                        });
+                        return;
+                    }
                     if (!handle->closed.exchange(true))
                     {
+                        handle->link_status.store(k_handle_link_closed);
                         unref_all(L, *handle);
                         if (std::shared_ptr<Runtime> locked = handle->runtime.lock())
                         {

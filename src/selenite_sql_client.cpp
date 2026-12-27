@@ -736,7 +736,7 @@ namespace selenite
             io_closed.store(false);
             tls_active.store(false);
             tls_upgrading.store(false);
-            link_status.store(0);
+            link_status.store(k_sql_link_connecting);
             ever_connected = ever_connected && reconnecting;
             if (!reconnecting)
             {
@@ -928,7 +928,7 @@ namespace selenite
             reconnecting = false;
             reconnect_attempts = 0;
             terminating.store(false);
-            link_status.store(1);
+            link_status.store(k_sql_link_connected);
             post_connect_event(reconnect_flag);
             pump_commands();
         }
@@ -1348,7 +1348,7 @@ namespace selenite
             driver.reset();
             if (closed.load())
             {
-                link_status.store(2);
+                link_status.store(k_sql_link_closed);
                 return;
             }
             post_error_event(error);
@@ -1358,11 +1358,11 @@ namespace selenite
             }
             if (!retryable || !schedule_reconnect(error.code))
             {
-                link_status.store(2);
+                link_status.store(k_sql_link_disconnected);
             }
             else
             {
-                link_status.store(0);
+                link_status.store(k_sql_link_connecting);
             }
         }
 
@@ -1396,9 +1396,10 @@ namespace selenite
             }
             reconnecting = true;
             auto self = shared_from_this();
+            const std::uint64_t generation = connect_generation.load(std::memory_order_relaxed);
             reconnect_timer.expires_after(std::chrono::milliseconds(delay_ms));
-            reconnect_timer.async_wait([self](const asio::error_code& ec) {
-                if (ec || self->closed.load())
+            reconnect_timer.async_wait([self, generation](const asio::error_code& ec) {
+                if (ec || self->closed.load() || self->connect_generation.load(std::memory_order_relaxed) != generation)
                 {
                     return;
                 }
@@ -1423,7 +1424,7 @@ namespace selenite
         {
             io_closed.store(true);
             connected.store(false);
-            link_status.store(2);
+            link_status.store(k_sql_link_closed);
             close_socket();
             outbound.discard_all();
             outbound.reset_generation();
@@ -1441,6 +1442,53 @@ namespace selenite
             transaction_busy.store(false);
             tx_status_code.store(0);
             driver.reset();
+        }
+
+        void SqlClientState::manual_disconnect()
+        {
+            if (closed.load())
+            {
+                return;
+            }
+            io_closed.store(true);
+            connected.store(false);
+            close_socket();
+            outbound.discard_all();
+            outbound.reset_generation();
+            tls_active.store(false);
+            SqlError closed_error = sql_make_error("connection_closed", "client disconnected", driver_name);
+            if (command_in_flight)
+            {
+                command_in_flight = false;
+                ++command_generation;
+                SqlCommand command = std::move(current_command);
+                fail_command_handles(command, closed_error, false);
+            }
+            fail_queued_commands(closed_error);
+            invalidate_all_handles(closed_error);
+            transaction_busy.store(false);
+            tx_status_code.store(0);
+            driver.reset();
+            ever_connected = false;
+            reconnecting = false;
+            was_reconnect = false;
+            reconnect_attempts = 0;
+            terminating.store(false);
+        }
+
+        void SqlClientState::start_manual_connect()
+        {
+            if (closed.load())
+            {
+                return;
+            }
+            ever_connected = false;
+            reconnecting = false;
+            was_reconnect = false;
+            reconnect_attempts = 0;
+            terminating.store(false);
+            io_closed.store(false);
+            start_connect();
         }
 
         void SqlClientState::stop_transport()

@@ -83,6 +83,41 @@ client:close()
 assert(client:is_closed(), "client socket not closed after close")
 assert(not client:is_open(), "client socket still open after close")
 assert(pump_until(function() return #server:connections() == 0 end, 5.0), "websocket server connections did not drain")
+
+local manual_events = {}
+local manual_socket = selenite.ws.connect(url, {
+    on_open = function()
+        manual_events[#manual_events + 1] = "open"
+    end,
+    on_message = function(_, message)
+        manual_events[#manual_events + 1] = message
+    end,
+    on_error = function(_, err)
+        manual_events[#manual_events + 1] = tostring(err.code)
+    end,
+})
+assert(manual_socket ~= nil, "manual websocket connect returned nil")
+assert(pump_until(function()
+    return manual_socket:status() == "connected" and #manual_events >= 1
+end, 5.0), "manual websocket did not open")
+assert(manual_socket:disconnect() == true, "websocket disconnect failed")
+assert(manual_socket:disconnect() == false, "second websocket disconnect should be false")
+assert(manual_socket:status() == "disconnected", "websocket disconnect status")
+assert(manual_socket:is_closed(), "websocket not closed after disconnect")
+assert(manual_socket:connect() == true, "websocket connect failed")
+assert(manual_socket:connect() == false, "second websocket connect should be false")
+assert(pump_until(function()
+    return manual_socket:status() == "connected" and #manual_events >= 2
+end, 5.0), "manual websocket did not reconnect")
+assert(manual_events[2] == "open", "manual websocket second open event")
+manual_socket:send("again")
+assert(pump_until(function()
+    return manual_events[#manual_events] == "echo:again"
+end, 5.0), "manual websocket echo after reconnect")
+manual_socket:close()
+local manual_closed_connect, manual_closed_connect_err = manual_socket:connect()
+assert(manual_closed_connect == nil and manual_closed_connect_err == "closed", "websocket connect after close")
+assert(pump_until(function() return #server:connections() == 0 end, 5.0), "manual websocket did not drain")
 server:close()
 pump_until(function() return false end, 0.1)
 

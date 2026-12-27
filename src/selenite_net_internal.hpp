@@ -512,11 +512,19 @@ namespace selenite
             bool dispatch_event(Runtime& runtime, const std::shared_ptr<AuxHandle>& self, EventPayload& payload, lua_State* L) override;
         };
 
+        constexpr int k_ws_link_connecting = 0;
+        constexpr int k_ws_link_connected = 1;
+        constexpr int k_ws_link_closed = 2;
+        constexpr int k_ws_link_disconnected = 3;
+
         struct WsSocketState : AuxHandle
         {
             std::mutex mutex;
             std::shared_ptr<WsConnection> connection;
             std::shared_ptr<WsClient> connector;
+            WsClientOptions client_options;
+            std::atomic<int> link_status{ k_ws_link_connecting };
+            std::atomic<std::uint64_t> connect_generation{ 1 };
             bool is_server = false;
             std::string protocol;
             std::string compression_extension;

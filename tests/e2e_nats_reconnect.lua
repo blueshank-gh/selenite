@@ -405,13 +405,57 @@ assert(pump_until(function()
     return plain_disconnected >= 1
 end, 5.0), "second on_disconnect did not fire")
 assert(pump_until(function()
-    return plain:status() == "closed"
-end, 5.0), "second client status did not close")
+    return plain:status() == "disconnected"
+end, 5.0), "second client status did not disconnect")
 pump_until(function()
     return false
 end, 0.2)
 assert(plain_reconnected == 0, "reconnect=false still reconnected")
 assert(plain:close() == true, "second client close failed")
+
+local manual_messages = {}
+local manual_connect_calls = 0
+local manual = selenite.nats.connect("nats://127.0.0.1:" .. tostring(PORT), {
+    name = "selenite_e2e_manual",
+    reconnect = false,
+})
+assert(manual ~= nil, "manual nats connect returned nil")
+assert(pump_until(function()
+    return manual:status() == "connected"
+end, 5.0), "manual nats client did not connect")
+assert(manual:on_connect(function()
+    manual_connect_calls = manual_connect_calls + 1
+end) == manual, "manual on_connect returns client")
+local manual_subs = stats.subs
+local manual_sub = manual:subscribe("depth.manual", {
+    on_message = function(_, msg)
+        manual_messages[#manual_messages + 1] = msg.data
+    end,
+})
+assert(manual_sub ~= nil, "manual nats subscribe failed")
+assert(pump_until(function()
+    return stats.subs > manual_subs
+end, 5.0), "manual nats subscribe not recorded")
+assert(manual:disconnect() == true, "manual nats disconnect failed")
+assert(manual:disconnect() == false, "second manual nats disconnect should be false")
+assert(manual:status() == "disconnected", "manual nats disconnect status")
+local manual_publish, manual_publish_err = manual:publish("depth.manual", "offline")
+assert(manual_publish == nil and manual_publish_err == "not_connected", "manual nats publish while disconnected")
+local manual_subs_after = stats.subs
+assert(manual:connect() == true, "manual nats connect failed")
+assert(manual:connect() == false, "second manual nats connect should be false")
+assert(pump_until(function()
+    return manual:status() == "connected" and stats.subs > manual_subs_after
+end, 5.0), "manual nats client did not reconnect")
+assert(manual_connect_calls == 1, "manual nats connect callback")
+assert(manual:publish("depth.manual", "after") == true, "manual nats publish failed")
+assert(pump_until(function()
+    return #manual_messages >= 1
+end, 5.0), "manual nats delivery timed out")
+assert(manual_messages[1] == "after", "manual nats payload")
+assert(manual:close() == true, "manual nats close failed")
+local manual_closed_connect, manual_closed_connect_err = manual:connect()
+assert(manual_closed_connect == nil and manual_closed_connect_err == "closed", "manual nats connect after close")
 
 listener:close()
 
