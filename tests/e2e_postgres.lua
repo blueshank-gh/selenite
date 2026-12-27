@@ -1098,14 +1098,21 @@ assert(pump_until(function()
     return #drop_errors > 0
 end, 2.0), "on_disconnect called on drop")
 
-local reconnected = 0
+local reconnect_calls = {}
 local reconnect_client = connect_client("postgres://user:pass@127.0.0.1:" .. tostring(PORT) .. "/db", {
     reconnect = true,
     reconnect_delay_ms = 20,
     on_reconnect = function()
-        reconnected = reconnected + 1
+        reconnect_calls[#reconnect_calls + 1] = "options"
     end,
 })
+assert(reconnect_client:on_reconnect(function()
+    reconnect_calls[#reconnect_calls + 1] = "method"
+end) == reconnect_client, "on_reconnect returns client")
+assert(reconnect_client:on_connect(false) == reconnect_client, "on_connect clear returns client")
+assert(reconnect_client:on_disconnect(nil) == reconnect_client, "on_disconnect clear returns client")
+assert(reconnect_client:on_error(false) == reconnect_client, "on_error clear returns client")
+assert(reconnect_client:on_notice(nil) == reconnect_client, "on_notice clear returns client")
 local reconnect_req, reconnect_req_err = reconnect_client:query("SELECT DROP")
 assert(reconnect_req ~= nil, "reconnect drop query: " .. tostring(reconnect_req_err))
 local reconnect_res, reconnect_err = selenite.util.await(function()
@@ -1113,11 +1120,27 @@ local reconnect_res, reconnect_err = selenite.util.await(function()
 end, 5.0)
 assert(reconnect_res == nil and reconnect_err ~= nil and reconnect_err.code == "connection_closed", "reconnect drop error")
 assert(pump_until(function()
-    return reconnected > 0 and reconnect_client:is_connected()
+    return #reconnect_calls > 0 and reconnect_client:is_connected()
 end, 5.0), "client did not reconnect")
 local after_reconnect = assert(await_query(reconnect_client, "SELECT 7"))
 assert(after_reconnect[1].value == 7, "query after reconnect")
+assert(#reconnect_calls == 1 and reconnect_calls[1] == "method", "on_reconnect method callback")
+assert(reconnect_client:on_reconnect(false) == reconnect_client, "on_reconnect clear returns client")
+local reconnect_req2, reconnect_req2_err = reconnect_client:query("SELECT DROP")
+assert(reconnect_req2 ~= nil, "second reconnect drop query: " .. tostring(reconnect_req2_err))
+local reconnect_res2, reconnect_err2 = selenite.util.await(function()
+    return reconnect_req2:await()
+end, 5.0)
+assert(reconnect_res2 == nil and reconnect_err2 ~= nil and reconnect_err2.code == "connection_closed", "second reconnect drop error")
+assert(pump_until(function()
+    return reconnect_client:is_connected()
+end, 5.0), "client did not reconnect after callback clear")
+local after_reconnect2 = assert(await_query(reconnect_client, "SELECT 7"))
+assert(after_reconnect2[1].value == 7, "query after second reconnect")
+assert(#reconnect_calls == 1, "cleared on_reconnect not called")
 reconnect_client:close()
+local closed_on_error, closed_on_error_err = reconnect_client:on_error(function() end)
+assert(closed_on_error == nil and closed_on_error_err == "closed", "on_error after close")
 
 assert(client:close() == true, "client close true")
 assert(client:close() == false, "client close false")

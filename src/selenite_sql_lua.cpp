@@ -1027,6 +1027,22 @@ namespace selenite
                 lua_pushboolean(L, 1);
                 return 1;
             }
+
+            int sql_client_set_handler(lua_State* L, int SqlClientState::* slot)
+            {
+                auto client = check_client(L, 1);
+                if (client->closed.load())
+                {
+                    lua_pushnil(L);
+                    lua_pushstring(L, "closed");
+                    return 2;
+                }
+                const int ref = lua_capture_optional_handler(L, 2);
+                unref_ref(L, client.get()->*slot);
+                client.get()->*slot = ref;
+                lua_pushvalue(L, 1);
+                return 1;
+            }
         } // namespace
 
         int sql_client_index(lua_State* L)
@@ -1046,6 +1062,26 @@ namespace selenite
                 else if (std::strcmp(key, "transaction") == 0)
                 {
                     fn = &sql_client_transaction;
+                }
+                else if (std::strcmp(key, "on_connect") == 0)
+                {
+                    fn = [](lua_State* L) { return sql_client_set_handler(L, &SqlClientState::on_connect_ref); };
+                }
+                else if (std::strcmp(key, "on_disconnect") == 0)
+                {
+                    fn = [](lua_State* L) { return sql_client_set_handler(L, &SqlClientState::on_disconnect_ref); };
+                }
+                else if (std::strcmp(key, "on_reconnect") == 0)
+                {
+                    fn = [](lua_State* L) { return sql_client_set_handler(L, &SqlClientState::on_reconnect_ref); };
+                }
+                else if (std::strcmp(key, "on_error") == 0)
+                {
+                    fn = [](lua_State* L) { return sql_client_set_handler(L, &SqlClientState::on_error_ref); };
+                }
+                else if (std::strcmp(key, "on_notice") == 0)
+                {
+                    fn = [](lua_State* L) { return sql_client_set_handler(L, &SqlClientState::on_notice_ref); };
                 }
                 else if (std::strcmp(key, "close") == 0)
                 {
