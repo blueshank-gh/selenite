@@ -47,12 +47,7 @@ namespace selenite
                 std::lock_guard<std::mutex> lock(handle->await.mutex);
                 completion = handle->await.completion;
             }
-            auto cleanup = [&]() {
-                unref_ref(L, handle->await.on_response_ref);
-                unref_ref(L, handle->await.on_error_ref);
-                handle->await.on_response_ref = LUA_NOREF;
-                handle->await.on_error_ref = LUA_NOREF;
-            };
+            auto cleanup = [&]() { handle->release_refs(L); };
             if (completion.kind == SqlAwaitCompletion::Kind::success)
             {
                 if (handle->aux_kind() == SqlAuxKind::request)

@@ -24,10 +24,29 @@ namespace selenite
                 return static_cast<StateBox<SqlAuxBase>*>(luaL_checkudata(L, index, metatable))->state;
             }
 
+            bool aux_has_callbacks(const SqlAuxBase& handle)
+            {
+                return (handle.await.on_response_ref != LUA_NOREF && handle.await.on_response_ref != LUA_REFNIL)
+                    || (handle.await.on_error_ref != LUA_NOREF && handle.await.on_error_ref != LUA_REFNIL);
+            }
+
+            void anchor_aux_self(lua_State* L, const std::shared_ptr<SqlAuxBase>& handle, int index)
+            {
+                if (!handle || handle->await.finished.load())
+                {
+                    return;
+                }
+                lua_pushvalue(L, index);
+                unref_self_reference(L, handle->self_ref);
+                handle->self_ref = register_self_reference(L, -1, false);
+                lua_pop(L, 1);
+            }
+
             template<typename T> void push_aux(lua_State* L, const std::shared_ptr<T>& handle, const char* metatable)
             {
                 std::shared_ptr<SqlAuxBase> base = handle;
-                push_state_userdata<SqlAuxBase>(L, base, metatable);
+                const bool anchor = base && !base->await.finished.load() && aux_has_callbacks(*base);
+                push_state_userdata<SqlAuxBase>(L, base, metatable, !anchor);
             }
 
             void lua_pusherror_table(lua_State* L, const char* code, const char* message, std::uint64_t handle)
@@ -203,6 +222,10 @@ namespace selenite
                 const int ref = lua_capture_optional_handler(L, 2);
                 unref_ref(L, handle->await.*slot);
                 handle->await.*slot = ref;
+                if (ref != LUA_NOREF && ref != LUA_REFNIL)
+                {
+                    anchor_aux_self(L, handle, 1);
+                }
                 lua_pushvalue(L, 1);
                 return 1;
             }

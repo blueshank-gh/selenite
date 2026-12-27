@@ -885,10 +885,20 @@ client:query("SELECT 6", nil, {
         option_err = e
     end,
 })
+collectgarbage("collect")
 assert(pump_until(function()
     return option_result ~= nil or option_err ~= nil
 end, 5.0), "option on_response not called")
 assert(option_err == nil and option_result[1].value == 6, "option callback result")
+local method_result = nil
+client:query("SELECT 7"):on_response(function(value)
+    method_result = value
+end)
+collectgarbage("collect")
+assert(pump_until(function()
+    return method_result ~= nil
+end, 5.0), "method on_response not called")
+assert(method_result[1].value == 7, "method callback result")
 
 local prepare_ok = nil
 local prepare_err = nil
@@ -930,6 +940,7 @@ cb_tx:commit({
         commit_err = e
     end,
 })
+collectgarbage("collect")
 assert(pump_until(function()
     return commit_result ~= nil or commit_err ~= nil
 end, 5.0), "commit callback not called")
