@@ -8,8 +8,8 @@
 
 #include "dyn_sol/dyn_sol.hpp"
 
+#include <cstdio>
 #include <exception>
-#include <iostream>
 #include <string>
 
 #if defined(__linux__) && defined(__GNUC__) && !defined(__clang__)
@@ -32,6 +32,14 @@ namespace
     {
     }
 #endif
+
+    void report_error(const std::string& message)
+    {
+        std::fwrite("ERR: ", 1, 5, stderr);
+        std::fwrite(message.data(), 1, message.size(), stderr);
+        std::fputc('\n', stderr);
+        std::fflush(stderr);
+    }
 } // namespace
 
 #if defined(_WIN32)
@@ -88,7 +96,7 @@ SELENITE_EXPORT int luaopen_selenite(lua_State* L)
         }
         if (failed)
         {
-            std::cerr << "ERR: " << message << std::endl;
+            report_error(message);
             lua_pushlstring(L, message.data(), message.size());
         }
     }
@@ -167,7 +175,7 @@ GMOD_DLL_EXPORT int gmod13_open([[maybe_unused]] lua_State* L)
         }
         if (failed)
         {
-            std::cerr << "ERR: " << message << std::endl;
+            report_error(message);
             lua_pushlstring(L, message.data(), message.size());
         }
     }

@@ -1,5 +1,6 @@
 #include "selenite_sql_mysql_protocol.hpp"
 #include "selenite_sql_crypto.hpp"
+#include "selenite_sql_number.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -180,8 +181,7 @@ namespace selenite::sql_mysql_protocol
             {
                 ++begin;
             }
-            const auto result = std::from_chars(begin, end, value, std::chars_format::general);
-            if (result.ec != std::errc() || result.ptr != end)
+            if (!sql_detail::parse_decimal_double(begin, end, value))
             {
                 return false;
             }

@@ -1,6 +1,7 @@
 #include "selenite_sql_postgres_protocol.hpp"
 
 #include "selenite_sql_crypto.hpp"
+#include "selenite_sql_number.hpp"
 
 #include <array>
 #include <charconv>
@@ -196,8 +197,7 @@ namespace selenite::sql_postgres_protocol
             double value = 0.0;
             const char* first = text.data();
             const char* last = text.data() + text.size();
-            const auto result = std::from_chars(first, last, value, std::chars_format::general);
-            if (result.ec != std::errc() || result.ptr != last || !std::isfinite(value))
+            if (!sql_detail::parse_decimal_double(first, last, value))
             {
                 return false;
             }

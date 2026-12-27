@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(selenite VERSION 0.8.0 LANGUAGES C CXX)
-set(SELENITE_VERSION "0.8.0-pre")
+project(selenite VERSION 0.8.1 LANGUAGES C CXX)
+set(SELENITE_VERSION "0.8.1-pre")
 
 option(SELENITE_ENABLE_TLS "Enable TLS support. http/https and ws/wss remain runtime scheme choices; OpenSSL is linked only when this is ON. Default ON; disabled with a warning if OpenSSL is not found." ON)
 option(SELENITE_ENABLE_SODIUM "Enable selenite.sodium backed by libsodium. When ON, libsodium is located and linked; when OFF, the module is absent. Default ON; disabled with a warning if libsodium is not found." ON)
@@ -750,7 +750,18 @@ function(selenite_add_target target lua_define lua_includedir)
         endif()
     endif()
 
+    if(MSVC AND NOT _selenite_target_type STREQUAL "OBJECT")
+        set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:/Gw>")
+        target_compile_options(${target} PRIVATE "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:/Zc:inline>")
+    endif()
+
     if(UNIX AND NOT APPLE)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:-g0>")
+            target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:-ffunction-sections>" "$<$<CONFIG:Release>:-fdata-sections>")
+            target_link_options(${target} PRIVATE "$<$<CONFIG:Release>:-Wl,--gc-sections>")
+        endif()
         target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS})
         target_link_options(${target} PRIVATE "-Wl,--exclude-libs,ALL")
         target_link_options(${target} PRIVATE "$<$<CONFIG:Release>:-Wl,-s>")

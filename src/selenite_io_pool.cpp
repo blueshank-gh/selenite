@@ -5,9 +5,10 @@
 #include "selenite_io_pool.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
-#include <fstream>
-#include <sstream>
+#include <cstring>
+#include <string_view>
 #include <thread>
 
 #if defined(_WIN32)
@@ -72,12 +73,25 @@ namespace selenite
 #if defined(__linux__)
         bool read_first_line(const std::string& path, std::string& out)
         {
-            std::ifstream stream(path);
-            if (!stream)
+            std::FILE* file = std::fopen(path.c_str(), "rb");
+            if (file == nullptr)
             {
                 return false;
             }
-            std::getline(stream, out);
+            char buffer[4096];
+            const char* line = std::fgets(buffer, sizeof(buffer), file);
+            std::fclose(file);
+            if (line == nullptr)
+            {
+                out.clear();
+                return false;
+            }
+            std::size_t length = std::strlen(buffer);
+            while (length > 0 && (buffer[length - 1] == '\n' || buffer[length - 1] == '\r'))
+            {
+                --length;
+            }
+            out.assign(buffer, length);
             return !out.empty();
         }
 
@@ -93,10 +107,24 @@ namespace selenite
 
         bool parse_cpu_max(const std::string& line, std::size_t& out)
         {
-            std::istringstream stream(line);
-            std::string quota_text;
-            long long period = 0;
-            if (!(stream >> quota_text >> period) || period <= 0)
+            const char* cursor = line.c_str();
+            while (*cursor == ' ' || *cursor == '\t')
+            {
+                ++cursor;
+            }
+            const char* token_end = cursor;
+            while (*token_end != '\0' && *token_end != ' ' && *token_end != '\t')
+            {
+                ++token_end;
+            }
+            if (token_end == cursor)
+            {
+                return false;
+            }
+            const std::string quota_text(cursor, token_end);
+            char* period_end = nullptr;
+            const long long period = std::strtoll(token_end, &period_end, 10);
+            if (period_end == token_end || period <= 0)
             {
                 return false;
             }
@@ -226,43 +254,56 @@ namespace selenite
             std::string cgroup_v2_path;
             std::string cgroup_v1_cpu_path;
             bool has_v1_cpu = false;
+            std::FILE* file = std::fopen("/proc/self/cgroup", "rb");
+            if (file != nullptr)
             {
-                std::ifstream stream("/proc/self/cgroup");
-                std::string line;
-                while (std::getline(stream, line))
+                char buffer[8192];
+                while (std::fgets(buffer, sizeof(buffer), file) != nullptr)
                 {
+                    std::string_view line(buffer, std::strlen(buffer));
+                    while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
+                    {
+                        line.remove_suffix(1);
+                    }
                     const std::size_t first_colon = line.find(':');
-                    if (first_colon == std::string::npos)
+                    if (first_colon == std::string_view::npos)
                     {
                         continue;
                     }
                     const std::size_t second_colon = line.find(':', first_colon + 1);
-                    if (second_colon == std::string::npos)
+                    if (second_colon == std::string_view::npos)
                     {
                         continue;
                     }
-                    const std::string hierarchy = line.substr(0, first_colon);
-                    const std::string controllers = line.substr(first_colon + 1, second_colon - first_colon - 1);
-                    const std::string path = line.substr(second_colon + 1);
+                    const std::string_view hierarchy = line.substr(0, first_colon);
+                    const std::string_view controllers = line.substr(first_colon + 1, second_colon - first_colon - 1);
+                    const std::string_view path = line.substr(second_colon + 1);
                     if (hierarchy == "0" && controllers.empty())
                     {
-                        cgroup_v2_path = path;
+                        cgroup_v2_path.assign(path.data(), path.size());
                     }
                     if (!has_v1_cpu)
                     {
-                        std::istringstream controller_stream(controllers);
-                        std::string controller;
-                        while (std::getline(controller_stream, controller, ','))
+                        std::size_t start = 0;
+                        for (;;)
                         {
-                            if (controller == "cpu")
+                            const std::size_t comma = controllers.find(',', start);
+                            const std::size_t end = comma == std::string_view::npos ? controllers.size() : comma;
+                            if (controllers.substr(start, end - start) == "cpu")
                             {
                                 has_v1_cpu = true;
-                                cgroup_v1_cpu_path = path;
+                                cgroup_v1_cpu_path.assign(path.data(), path.size());
                                 break;
                             }
+                            if (comma == std::string_view::npos)
+                            {
+                                break;
+                            }
+                            start = comma + 1;
                         }
                     }
                 }
+                std::fclose(file);
             }
 
             std::size_t budget = 0;

@@ -7,17 +7,14 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
-#include <iomanip>
 #include <limits>
-#include <locale>
 #include <memory>
 #include <optional>
 #include <random>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -62,15 +59,12 @@ namespace selenite
                 return value < 0 ? "-Infinity" : "Infinity";
             }
             char buffer[64];
-            const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::general);
-            if (result.ec == std::errc())
+            const int written = std::snprintf(buffer, sizeof(buffer), "%.17g", value);
+            if (written > 0 && static_cast<std::size_t>(written) < sizeof(buffer))
             {
-                return std::string(buffer, result.ptr);
+                return std::string(buffer, static_cast<std::size_t>(written));
             }
-            std::ostringstream stream;
-            stream.imbue(std::locale::classic());
-            stream << std::setprecision(17) << value;
-            return stream.str();
+            return {};
         }
 
         std::string build_startup_message(const std::string& user, const std::string& database, const std::string& application_name)
