@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(selenite VERSION 0.8.1 LANGUAGES C CXX)
-set(SELENITE_VERSION "0.8.1-pre")
+project(selenite VERSION 0.9.0 LANGUAGES C CXX)
+set(SELENITE_VERSION "0.9.0-pre")
 
 option(SELENITE_ENABLE_TLS "Enable TLS support. http/https and ws/wss remain runtime scheme choices; OpenSSL is linked only when this is ON. Default ON; disabled with a warning if OpenSSL is not found." ON)
 option(SELENITE_ENABLE_SODIUM "Enable selenite.sodium backed by libsodium. When ON, libsodium is located and linked; when OFF, the module is absent. Default ON; disabled with a warning if libsodium is not found." ON)
@@ -578,6 +578,11 @@ function(selenite_add_target target lua_define lua_includedir)
         src/selenite_raw.cpp
         src/selenite_buffer.cpp
         src/selenite_codecs.cpp
+        src/selenite_codecs_toml.cpp
+        src/selenite_codecs_yaml.cpp
+        src/selenite_hash.cpp
+        src/selenite_compression.cpp
+        src/selenite_archive.cpp
         src/selenite_net.cpp
         src/selenite_net_util.cpp
         src/selenite_http_options.cpp
@@ -654,6 +659,8 @@ function(selenite_add_target target lua_define lua_includedir)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/asio/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llhttp/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann_json/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/tomlplusplus/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/fkyaml/include
     )
 
     target_compile_features(${target} PRIVATE cxx_std_20)
@@ -727,7 +734,7 @@ function(selenite_add_target target lua_define lua_includedir)
 
     if(SELENITE_ENABLE_BROTLI)
         target_include_directories(${target} PRIVATE ${SELENITE_BROTLI_INCLUDE_DIR})
-        target_link_libraries(${target} PRIVATE ${SELENITE_BROTLI_ENCODER_LIBRARY} ${SELENITE_BROTLI_COMMON_LIBRARY})
+        target_link_libraries(${target} PRIVATE ${SELENITE_BROTLI_ENCODER_LIBRARY} ${SELENITE_BROTLI_DECODER_LIBRARY} ${SELENITE_BROTLI_COMMON_LIBRARY})
     endif()
 
     if(SELENITE_ENABLE_ZSTD)

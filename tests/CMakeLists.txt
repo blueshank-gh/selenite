@@ -1000,6 +1000,24 @@ if(SELENITE_TEST_LUA)
             --module $<TARGET_FILE:selenite_vjit>
             --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_codecs.lua"
     )
+    add_test(NAME e2e_hash
+        COMMAND selenite_e2e_host
+            --lua "${SELENITE_TEST_LUA}"
+            --module $<TARGET_FILE:selenite_vjit>
+            --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_hash.lua"
+    )
+    add_test(NAME e2e_compression
+        COMMAND selenite_e2e_host
+            --lua "${SELENITE_TEST_LUA}"
+            --module $<TARGET_FILE:selenite_vjit>
+            --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_compression.lua"
+    )
+    add_test(NAME e2e_archive
+        COMMAND selenite_e2e_host
+            --lua "${SELENITE_TEST_LUA}"
+            --module $<TARGET_FILE:selenite_vjit>
+            --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_archive.lua"
+    )
     add_test(NAME e2e_util
         COMMAND selenite_e2e_host
             --lua "${SELENITE_TEST_LUA}"
@@ -1314,6 +1332,9 @@ else()
     endif()
     add_test(NAME e2e_buffer COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_buffer.lua")
     add_test(NAME e2e_codecs COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_codecs.lua")
+    add_test(NAME e2e_hash COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_hash.lua")
+    add_test(NAME e2e_compression COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_compression.lua")
+    add_test(NAME e2e_archive COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_archive.lua")
     add_test(NAME e2e_util COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_util.lua")
     add_test(NAME e2e_security COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_security.lua")
     add_test(NAME e2e_robustness COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_robustness.lua")
@@ -1407,6 +1428,9 @@ endif()
         "promise|e2e_promise.lua|none"
         "buffer|e2e_buffer.lua|none"
         "codecs|e2e_codecs.lua|none"
+        "hash|e2e_hash.lua|none"
+        "compression|e2e_compression.lua|none"
+        "archive|e2e_archive.lua|none"
         "util|e2e_util.lua|none"
         "rpc|e2e_rpc.lua|none"
         "rpc_async|e2e_rpc_async.lua|none"

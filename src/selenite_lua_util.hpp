@@ -144,6 +144,103 @@ namespace selenite
 #endif
         }
 
+        inline int abs_index(lua_State* L, int index)
+        {
+            return index > 0 || index <= LUA_REGISTRYINDEX ? index : lua_gettop(L) + index + 1;
+        }
+
+        inline bool option_bool(lua_State* L, int table_index, const char* name, bool fallback, bool& out, std::string& error)
+        {
+            out = fallback;
+            if (table_index == 0 || !lua_istable(L, table_index))
+            {
+                return true;
+            }
+            table_index = abs_index(L, table_index);
+            lua_getfield(L, table_index, name);
+            const int type = lua_type(L, -1);
+            if (type == LUA_TNIL)
+            {
+                lua_pop(L, 1);
+                return true;
+            }
+            if (type != LUA_TBOOLEAN)
+            {
+                lua_pop(L, 1);
+                error = std::string(name) + " must be a boolean";
+                return false;
+            }
+            out = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+            return true;
+        }
+
+        inline bool option_integer(
+            lua_State* L, int table_index, const char* name, long long fallback, long long min_value, long long max_value, long long& out,
+            bool& present, std::string& error)
+        {
+            out = fallback;
+            present = false;
+            if (table_index == 0 || !lua_istable(L, table_index))
+            {
+                return true;
+            }
+            table_index = abs_index(L, table_index);
+            lua_getfield(L, table_index, name);
+            const int type = lua_type(L, -1);
+            if (type == LUA_TNIL)
+            {
+                lua_pop(L, 1);
+                return true;
+            }
+            long long value = 0;
+            if (!lua_to_int64(L, -1, value))
+            {
+                lua_pop(L, 1);
+                error = std::string(name) + " must be an integer";
+                return false;
+            }
+            lua_pop(L, 1);
+            if (value < min_value || value > max_value)
+            {
+                error = std::string(name) + " is out of range";
+                return false;
+            }
+            out = value;
+            present = true;
+            return true;
+        }
+
+        inline bool option_string(lua_State* L, int table_index, const char* name, std::string& out, bool& present, std::string& error)
+        {
+            out.clear();
+            present = false;
+            if (table_index == 0 || !lua_istable(L, table_index))
+            {
+                return true;
+            }
+            table_index = abs_index(L, table_index);
+            lua_getfield(L, table_index, name);
+            const int type = lua_type(L, -1);
+            if (type == LUA_TNIL)
+            {
+                lua_pop(L, 1);
+                return true;
+            }
+            if (type != LUA_TSTRING)
+            {
+                lua_pop(L, 1);
+                error = std::string(name) + " must be a string";
+                return false;
+            }
+            std::size_t length = 0;
+            const char* data = lua_tolstring(L, -1, &length);
+            out.assign(data != nullptr ? data : "", length);
+            lua_pop(L, 1);
+            present = true;
+            return true;
+        }
+
         inline int lua_arity_from_debug(lua_State* L, int func_index, bool* is_vararg = nullptr)
         {
             int top = lua_gettop(L);

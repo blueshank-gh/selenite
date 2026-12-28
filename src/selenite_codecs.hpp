@@ -10,6 +10,10 @@ namespace selenite
 {
     int json_encode(lua_State* L);
     int json_decode(lua_State* L);
+    int toml_encode(lua_State* L);
+    int toml_decode(lua_State* L);
+    int yaml_encode(lua_State* L);
+    int yaml_decode(lua_State* L);
 
     bool json_encode_value(lua_State* L, int index, bool pretty, bool sort_keys, std::string& out, std::string& error, std::string* code = nullptr);
 

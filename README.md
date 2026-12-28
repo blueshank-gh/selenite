@@ -14,7 +14,7 @@
 
 Selenite is a Lua-agnostic communication library.\
 Exposes application-level networking to Lua and keeps the network core in C++.\
-Providing runtime dispatch, raw TCP and UDP, HTTP, WebSocket, RPC, MQTT, NATS, Redis, Postgres and MySQL/MariaDB SQL clients, WebRTC data channels, binary buffers, codecs, and small crypto helpers.
+Providing runtime dispatch, raw TCP and UDP, HTTP, WebSocket, RPC, MQTT, NATS, Redis, Postgres and MySQL/MariaDB SQL clients, WebRTC data channels, binary buffers, compression, archive containers, codecs, hashing, and small crypto helpers.
 
 > [!WARNING]
 > Selenite is in early development.\

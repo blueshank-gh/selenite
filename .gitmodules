@@ -10,3 +10,11 @@
 	path = third_party/nlohmann_json
 	url = https://github.com/nlohmann/json.git
 	shallow = true
+[submodule "third_party/tomlplusplus"]
+	path = third_party/tomlplusplus
+	url = https://github.com/marzer/tomlplusplus.git
+	shallow = true
+[submodule "third_party/fkyaml"]
+	path = third_party/fkyaml
+	url = https://github.com/fktn-k/fkYAML.git
+	shallow = true

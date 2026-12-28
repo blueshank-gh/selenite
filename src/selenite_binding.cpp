@@ -1,6 +1,9 @@
 #include "selenite_runtime.hpp"
+#include "selenite_archive.hpp"
 #include "selenite_buffer.hpp"
 #include "selenite_codecs.hpp"
+#include "selenite_compression.hpp"
+#include "selenite_hash.hpp"
 #include "selenite_net.hpp"
 #include "selenite_sessions.hpp"
 #include "selenite_rpc.hpp"
@@ -69,7 +72,7 @@ namespace selenite
 #endif
         rtc_setup_metatables(L);
 
-        lua_createtable(L, 0, 8);
+        lua_createtable(L, 0, 11);
         lua_pushstring(L, SELENITE_VERSION);
         lua_setfield(L, -2, "version");
         lua_createtable(L, 0, 6);
@@ -100,6 +103,15 @@ namespace selenite
         set_function(L, "resolve", &util_address_resolve);
         lua_setfield(L, -2, "address");
         lua_setfield(L, -2, "util");
+
+        hash_push_module(L);
+        lua_setfield(L, -2, "hash");
+
+        compression_push_module(L);
+        lua_setfield(L, -2, "compression");
+
+        archive_push_module(L);
+        lua_setfield(L, -2, "archive");
 
         lua_createtable(L, 0, 3);
         set_function(L, "tcp_connect", &raw_tcp_connect);
@@ -229,11 +241,19 @@ namespace selenite
         lua_setfield(L, -2, "sodium");
 #endif
 
-        lua_createtable(L, 0, 7);
+        lua_createtable(L, 0, 9);
         lua_createtable(L, 0, 2);
         set_function(L, "encode", &json_encode);
         set_function(L, "decode", &json_decode);
         lua_setfield(L, -2, "json");
+        lua_createtable(L, 0, 2);
+        set_function(L, "encode", &toml_encode);
+        set_function(L, "decode", &toml_decode);
+        lua_setfield(L, -2, "toml");
+        lua_createtable(L, 0, 2);
+        set_function(L, "encode", &yaml_encode);
+        set_function(L, "decode", &yaml_decode);
+        lua_setfield(L, -2, "yaml");
         lua_createtable(L, 0, 2);
         set_function(L, "parse", &xml_parse);
         set_function(L, "encode", &xml_encode);

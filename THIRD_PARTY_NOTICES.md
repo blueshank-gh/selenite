@@ -1,8 +1,7 @@
 # Third-party notices
 
 `selenite` uses the following third-party libraries.\
-The header-only libraries are vendored under `third_party/`.\
-DynSOL is a git submodule.\
+The header-only and source libraries under `third_party/` are git submodules, except llhttp which is vendored.\
 The upstream license text is included with each library.
 
 ## DynSOL (submodule)
@@ -46,6 +45,24 @@ The upstream license text is included with each library.
 - Upstream: https://github.com/nlohmann/json
 - License file: `third_party/nlohmann_json/LICENSE.MIT`
 - Version record: `third_party/nlohmann_json/VERSION`
+
+## toml++
+
+- Version: 3.4.0
+- Commit: `30172438cee64926dc41fdd9c11fb3ba5b2ba9de`
+- License: MIT
+- Copyright: Mark Gillard
+- Upstream: https://github.com/marzer/tomlplusplus
+- License file: `third_party/tomlplusplus/LICENSE`
+
+## fkYAML
+
+- Version: 0.5.0
+- Commit: `5cc0747068b94708aa0986cacd200aa74be4f9e8`
+- License: MIT
+- Copyright: 2023-2026 Kensuke Fukutani
+- Upstream: https://github.com/fktn-k/fkYAML
+- License file: `third_party/fkyaml/LICENSE.txt`
 
 ## libcurl (not vendored)
 
