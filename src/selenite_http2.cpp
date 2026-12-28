@@ -430,15 +430,22 @@ namespace selenite
             bool call_now = false;
             {
                 std::lock_guard<std::mutex> lock(tunnel_mutex);
-                if (!tunnel.load() || tunnel_closed.load() || tunnel_write_ready(bytes))
+                if (!tunnel.load() || tunnel_closed.load())
                 {
                     call_now = true;
                 }
                 else
                 {
-                    tunnel_drain_bytes = bytes;
-                    tunnel_drain_callback = std::move(callback);
                     mark_drain_notify_needed();
+                    if (tunnel_write_ready(bytes))
+                    {
+                        call_now = true;
+                    }
+                    else
+                    {
+                        tunnel_drain_bytes = bytes;
+                        tunnel_drain_callback = std::move(callback);
+                    }
                 }
             }
             if (call_now && callback)

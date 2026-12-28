@@ -549,28 +549,20 @@ namespace selenite
 
         void HttpStream::set_drain_callback(std::function<void()> callback)
         {
-            bool call_now = false;
-            bool stored = false;
             std::function<void()> cb;
             {
                 std::lock_guard<std::mutex> lock(callback_mutex);
+                drain_callback = std::move(callback);
+                drain_callback_set.store(true, std::memory_order_release);
+                mark_drain_notify_needed();
                 if (is_drain_ready())
                 {
-                    call_now = true;
-                    cb = std::move(callback);
-                }
-                else
-                {
-                    drain_callback = std::move(callback);
-                    drain_callback_set.store(true, std::memory_order_release);
-                    stored = true;
+                    cb = std::move(drain_callback);
+                    drain_callback = nullptr;
+                    drain_callback_set.store(false, std::memory_order_release);
                 }
             }
-            if (stored)
-            {
-                mark_drain_notify_needed();
-            }
-            if (call_now && cb)
+            if (cb)
             {
                 cb();
             }
