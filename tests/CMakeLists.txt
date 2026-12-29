@@ -718,6 +718,13 @@ if(SELENITE_TEST_LUA)
             --module $<TARGET_FILE:selenite_vjit>
             --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_echo.lua"
     )
+    add_test(NAME e2e_raw_unix
+        COMMAND selenite_e2e_host
+            --lua "${SELENITE_TEST_LUA}"
+            --module $<TARGET_FILE:selenite_vjit>
+            --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_unix.lua"
+    )
+    set_tests_properties(e2e_raw_unix PROPERTIES TIMEOUT 30)
     add_test(NAME e2e_http
         COMMAND selenite_e2e_host
             --lua "${SELENITE_TEST_LUA}"
@@ -1249,6 +1256,8 @@ if(SELENITE_TEST_LUA)
     endif()
 else()
     add_test(NAME e2e_raw_echo COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_echo.lua")
+    add_test(NAME e2e_raw_unix COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_unix.lua")
+    set_tests_properties(e2e_raw_unix PROPERTIES TIMEOUT 30)
     add_test(NAME e2e_http COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http.lua")
     add_test(NAME e2e_websocket COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_ws.lua")
     add_test(NAME e2e_http_websocket COMMAND selenite_e2e_host --script "${CMAKE_CURRENT_SOURCE_DIR}/e2e_http_ws.lua")
@@ -1415,6 +1424,7 @@ endif()
 
     set(_selenite_e2e_cases
         "raw_echo|e2e_echo.lua|none"
+        "raw_unix|e2e_unix.lua|none"
         "http|e2e_http.lua|none"
         "http_protocol|e2e_http_protocol.lua|none"
         "http_limits|e2e_http_limits.lua|none"

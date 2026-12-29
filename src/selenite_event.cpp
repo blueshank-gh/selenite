@@ -203,7 +203,9 @@ namespace selenite
                         return;
                     }
                     invoke_self(L, handle, handle->on_close_ref, nullptr);
-                    if (handle->kind == handle_kind::tcp_socket && handle->tcp_client && !handle->closed.load())
+                    if (!handle->closed.load()
+                        && ((handle->kind == handle_kind::tcp_socket && handle->tcp_client)
+                            || (handle->kind == handle_kind::unix_socket && handle->unix_client)))
                     {
                         handle->link_status.store(k_handle_link_disconnected);
                         handle->attempt_generation.fetch_add(1, std::memory_order_relaxed);

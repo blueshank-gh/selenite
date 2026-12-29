@@ -113,10 +113,12 @@ namespace selenite
         archive_push_module(L);
         lua_setfield(L, -2, "archive");
 
-        lua_createtable(L, 0, 3);
+        lua_createtable(L, 0, 5);
         set_function(L, "tcp_connect", &raw_tcp_connect);
         set_function(L, "tcp_listen", &raw_tcp_listen);
         set_function(L, "udp_bind", &raw_udp_bind);
+        set_function(L, "unix_connect", &raw_unix_connect);
+        set_function(L, "unix_listen", &raw_unix_listen);
         lua_setfield(L, -2, "raw");
 
         lua_createtable(L, 0, 11);

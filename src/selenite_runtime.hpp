@@ -47,7 +47,9 @@ namespace selenite
     {
         tcp_socket,
         tcp_listener,
-        udp_socket
+        udp_socket,
+        unix_socket,
+        unix_listener
     };
 
     enum class queue_overflow_mode
@@ -140,11 +142,13 @@ namespace selenite
         std::atomic<int> link_status{ k_handle_link_connecting };
         std::atomic<std::uint64_t> attempt_generation{ 0 };
         bool tcp_client = false;
+        bool unix_client = false;
         bool connect_tls = false;
         bool connect_verify_tls = true;
         std::string connect_host;
         int connect_port = 0;
         std::string connect_server_name;
+        std::string unix_connect_path;
         long connect_timeout_ms = 0;
 
         // Owner-thread only. Registry references created with luaL_ref.
@@ -162,6 +166,10 @@ namespace selenite
         asio::ip::tcp::socket tcp_socket;
         asio::ip::tcp::acceptor acceptor;
         asio::ip::udp::socket udp_socket;
+        asio::local::stream_protocol::socket unix_socket;
+        asio::local::stream_protocol::acceptor unix_acceptor;
+        bool unix_bound = false;
+        std::string unix_bound_path;
 #if SELENITE_ENABLE_TLS
         std::shared_ptr<asio::ssl::context> tls_context;
         std::unique_ptr<asio::ssl::stream<asio::ip::tcp::socket>> tls_stream;
@@ -197,6 +205,7 @@ namespace selenite
         void close_transport();
         void cancel_io();
         void start_tcp_connect();
+        void start_unix_connect();
         void async_read_some(asio::mutable_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
         void async_write(asio::const_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler);
         void queue_write(std::string message);
@@ -205,6 +214,7 @@ namespace selenite
         void do_read();
         void start_accept();
         void do_accept();
+        void do_unix_accept();
         void start_receive();
         void do_receive();
     };
@@ -640,4 +650,6 @@ namespace selenite
     int raw_tcp_connect(lua_State* L);
     int raw_tcp_listen(lua_State* L);
     int raw_udp_bind(lua_State* L);
+    int raw_unix_connect(lua_State* L);
+    int raw_unix_listen(lua_State* L);
 } // namespace selenite

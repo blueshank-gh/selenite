@@ -16,11 +16,67 @@
 #include <iterator>
 #include <limits>
 
+#if defined(_WIN32)
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <windows.h>
+#else
+    #include <unistd.h>
+#endif
+
 #include "selenite_runtime_internal.hpp"
 
 namespace selenite
 {
     using namespace runtime_detail;
+
+    namespace
+    {
+        void remove_unix_socket_path(const std::string& path)
+        {
+            if (path.empty() || path[0] == '\0')
+            {
+                return;
+            }
+#if defined(_WIN32)
+            const int length = MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
+            if (length <= 0)
+            {
+                return;
+            }
+            std::wstring wide(static_cast<std::size_t>(length), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), wide.data(), length);
+            DeleteFileW(wide.c_str());
+#else
+            ::unlink(path.c_str());
+#endif
+        }
+
+        void close_listener_acceptor(Handle& h)
+        {
+            asio::error_code ec;
+            if (h.kind == handle_kind::unix_listener)
+            {
+                if (h.unix_acceptor.is_open())
+                {
+                    h.unix_acceptor.close(ec);
+                }
+                h.unix_acceptor.cancel(ec);
+            }
+            else
+            {
+                if (h.acceptor.is_open())
+                {
+                    h.acceptor.close(ec);
+                }
+                h.acceptor.cancel(ec);
+            }
+        }
+    } // namespace
 
     Handle::Handle(asio::io_context& io, handle_kind k)
         : kind(k)
@@ -28,6 +84,8 @@ namespace selenite
         , tcp_socket(io)
         , acceptor(io)
         , udp_socket(io)
+        , unix_socket(io)
+        , unix_acceptor(io)
         , read_timer(io)
         , write_timer(io)
     {
@@ -298,6 +356,20 @@ namespace selenite
         {
             udp_socket.close(ec);
         }
+        if (unix_acceptor.is_open())
+        {
+            unix_acceptor.close(ec);
+        }
+        if (unix_socket.is_open())
+        {
+            unix_socket.close(ec);
+        }
+        if (unix_bound)
+        {
+            unix_bound = false;
+            remove_unix_socket_path(unix_bound_path);
+            unix_bound_path.clear();
+        }
     }
 
     void Handle::cancel_io()
@@ -318,6 +390,14 @@ namespace selenite
         {
             udp_socket.cancel(ec);
         }
+        if (unix_acceptor.is_open())
+        {
+            unix_acceptor.cancel(ec);
+        }
+        if (unix_socket.is_open())
+        {
+            unix_socket.cancel(ec);
+        }
     }
 
     void Handle::async_read_some(asio::mutable_buffer buffer, std::function<void(const asio::error_code&, std::size_t)> handler)
@@ -329,6 +409,11 @@ namespace selenite
             return;
         }
 #endif
+        if (kind == handle_kind::unix_socket)
+        {
+            unix_socket.async_read_some(buffer, std::move(handler));
+            return;
+        }
         tcp_socket.async_read_some(buffer, std::move(handler));
     }
 
@@ -341,6 +426,11 @@ namespace selenite
             return;
         }
 #endif
+        if (kind == handle_kind::unix_socket)
+        {
+            asio::async_write(unix_socket, buffer, std::move(handler));
+            return;
+        }
         asio::async_write(tcp_socket, buffer, std::move(handler));
     }
 
@@ -472,7 +562,7 @@ namespace selenite
         auto accept_phase = std::make_shared<PhaseState>();
         for (auto& h : live)
         {
-            if (!h || h->kind != handle_kind::tcp_listener)
+            if (!h || (h->kind != handle_kind::tcp_listener && h->kind != handle_kind::unix_listener))
             {
                 continue;
             }
@@ -483,12 +573,7 @@ namespace selenite
                     ++accept_phase->remaining;
                 }
                 h->post_transport([h, accept_phase]() {
-                    asio::error_code ec;
-                    if (h->acceptor.is_open())
-                    {
-                        h->acceptor.close(ec);
-                    }
-                    h->acceptor.cancel(ec);
+                    close_listener_acceptor(*h);
                     {
                         std::lock_guard<std::mutex> lock(accept_phase->mutex);
                         if (accept_phase->remaining > 0)
@@ -501,12 +586,7 @@ namespace selenite
             }
             else if (!pool_started)
             {
-                asio::error_code ec;
-                if (h->acceptor.is_open())
-                {
-                    h->acceptor.close(ec);
-                }
-                h->acceptor.cancel(ec);
+                close_listener_acceptor(*h);
             }
         }
         if (inline_io && pool_started)

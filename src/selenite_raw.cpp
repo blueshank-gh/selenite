@@ -170,6 +170,45 @@ namespace selenite
             return !ec;
         }
 
+        bool apply_unix_options(asio::local::stream_protocol::socket& socket, const RawSocketOptions& options, asio::error_code& ec)
+        {
+            if (options.recv_buffer > 0)
+            {
+                socket.set_option(asio::socket_base::receive_buffer_size(options.recv_buffer), ec);
+            }
+            if (!ec && options.send_buffer > 0)
+            {
+                socket.set_option(asio::socket_base::send_buffer_size(options.send_buffer), ec);
+            }
+            return !ec;
+        }
+
+        bool valid_unix_path(const std::string& path)
+        {
+            if (path.empty())
+            {
+                return false;
+            }
+            try
+            {
+                asio::local::stream_protocol::endpoint endpoint(path);
+                (void)endpoint;
+            }
+            catch (const std::exception&)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        std::string make_unix_endpoint_key(const char* kind, const std::string& path)
+        {
+            std::string key(kind != nullptr ? kind : "");
+            key.push_back('|');
+            key.append(path);
+            return key;
+        }
+
         std::shared_ptr<Handle> make_handle_on_shard(Runtime& rt, handle_kind kind, RuntimeIoShard& shard)
         {
             if (rt.closed.load())
@@ -373,7 +412,8 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            if (h->kind != handle_kind::tcp_socket || !h->tcp_client)
+            const bool unix_client = h->kind == handle_kind::unix_socket && h->unix_client;
+            if (!(h->kind == handle_kind::tcp_socket && h->tcp_client) && !unix_client)
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "unsupported");
@@ -393,7 +433,16 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            h->post_transport([h]() { h->start_tcp_connect(); });
+            h->post_transport([h, unix_client]() {
+                if (unix_client)
+                {
+                    h->start_unix_connect();
+                }
+                else
+                {
+                    h->start_tcp_connect();
+                }
+            });
             lua_pushboolean(L, 1);
             return 1;
         }
@@ -406,7 +455,8 @@ namespace selenite
                 lua_pushboolean(L, 0);
                 return 1;
             }
-            if (h->kind != handle_kind::tcp_socket || !h->tcp_client)
+            const bool unix_client = h->kind == handle_kind::unix_socket && h->unix_client;
+            if (!(h->kind == handle_kind::tcp_socket && h->tcp_client) && !unix_client)
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "unsupported");
@@ -438,7 +488,7 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 1;
             }
-            if (h->kind == handle_kind::tcp_listener)
+            if (h->kind == handle_kind::tcp_listener || h->kind == handle_kind::unix_listener)
             {
                 lua_pushstring(L, "listening");
                 return 1;
@@ -448,7 +498,7 @@ namespace selenite
                 lua_pushstring(L, "bound");
                 return 1;
             }
-            if (!h->tcp_client)
+            if (!h->tcp_client && !h->unix_client)
             {
                 lua_pushstring(L, "connected");
                 return 1;
@@ -500,7 +550,7 @@ namespace selenite
         int handle_connections(lua_State* L)
         {
             std::shared_ptr<Handle> h = check_handle(L, 1);
-            if (h->kind != handle_kind::tcp_listener)
+            if (h->kind != handle_kind::tcp_listener && h->kind != handle_kind::unix_listener)
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "not_listener");
@@ -555,13 +605,13 @@ namespace selenite
                 lua_pushstring(L, "closed");
                 return 2;
             }
-            if (h->kind != handle_kind::tcp_socket)
+            if (h->kind != handle_kind::tcp_socket && h->kind != handle_kind::unix_socket)
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "not_tcp");
                 return 2;
             }
-            if (h->tcp_client && h->link_status.load() != k_handle_link_connected)
+            if ((h->tcp_client || h->unix_client) && h->link_status.load() != k_handle_link_connected)
             {
                 lua_pushnil(L);
                 lua_pushstring(L, "not_connected");
@@ -795,6 +845,96 @@ namespace selenite
                         post_connect_event(rt, self);
                     });
             });
+    }
+
+    void Handle::start_unix_connect()
+    {
+        if (closed.load() || !unix_client)
+        {
+            return;
+        }
+        auto self = shared_from_this();
+        std::shared_ptr<Runtime> rt = runtime.lock();
+        if (!rt || rt->closed.load())
+        {
+            link_status.store(k_handle_link_disconnected, std::memory_order_relaxed);
+            return;
+        }
+        const std::uint64_t attempt = attempt_generation.fetch_add(1, std::memory_order_relaxed) + 1;
+        link_status.store(k_handle_link_connecting, std::memory_order_relaxed);
+        asio::error_code cleanup_ec;
+        read_timer.cancel();
+        write_timer.cancel();
+        if (unix_socket.is_open())
+        {
+            unix_socket.close(cleanup_ec);
+        }
+        outbound.reset_generation();
+        read_timed_out.store(false);
+        write_timed_out.store(false);
+
+        RawSocketOptions sockopts = load_raw_options(*this);
+        sockopts.connect_timeout_ms = connect_timeout_ms;
+        std::string path = unix_connect_path;
+
+        asio::local::stream_protocol::endpoint endpoint;
+        try
+        {
+            endpoint = asio::local::stream_protocol::endpoint(path);
+        }
+        catch (const std::exception& e)
+        {
+            link_status.store(k_handle_link_disconnected, std::memory_order_relaxed);
+            post_error_event(rt, self, "connect_error", e.what());
+            return;
+        }
+
+        auto connect_timer = std::make_shared<asio::steady_timer>(transport_io());
+        auto connect_timed_out = std::make_shared<std::atomic<bool>>(false);
+        auto stop_timer = [connect_timer]() { connect_timer->cancel(); };
+        if (sockopts.connect_timeout_ms > 0)
+        {
+            connect_timer->expires_after(std::chrono::milliseconds(sockopts.connect_timeout_ms));
+            connect_timer->async_wait([rt, self, connect_timer, connect_timed_out, attempt](const asio::error_code& ec) {
+                if (ec || self->closed.load() || self->attempt_generation.load(std::memory_order_relaxed) != attempt
+                    || connect_timed_out->exchange(true))
+                {
+                    return;
+                }
+                post_timeout_event(rt, self, "connect timed out");
+                self->link_status.store(k_handle_link_disconnected, std::memory_order_relaxed);
+                self->close_transport();
+            });
+        }
+
+        self->unix_socket.open(asio::local::stream_protocol(), cleanup_ec);
+        if (!cleanup_ec)
+        {
+            apply_unix_options(self->unix_socket, sockopts, cleanup_ec);
+        }
+        if (cleanup_ec)
+        {
+            stop_timer();
+            self->link_status.store(k_handle_link_disconnected, std::memory_order_relaxed);
+            post_error_event(rt, self, "socket_error", cleanup_ec.message());
+            return;
+        }
+
+        self->unix_socket.async_connect(endpoint, [rt, self, connect_timer, connect_timed_out, stop_timer, attempt](const asio::error_code& ec) {
+            stop_timer();
+            if (self->closed.load() || self->attempt_generation.load(std::memory_order_relaxed) != attempt || connect_timed_out->load())
+            {
+                return;
+            }
+            if (ec)
+            {
+                self->link_status.store(k_handle_link_disconnected, std::memory_order_relaxed);
+                post_error_event(rt, self, "connect_error", ec.message());
+                return;
+            }
+            self->link_status.store(k_handle_link_connected, std::memory_order_relaxed);
+            post_connect_event(rt, self);
+        });
     }
 
     void push_handle_userdata(lua_State* L, const std::shared_ptr<Handle>& h, bool weak)
@@ -1182,6 +1322,100 @@ namespace selenite
                     child->tcp_socket = std::move(sock);
                     track_listener_child(self, child);
                     deliver(child);
+                    continue_accept();
+                }));
+    }
+
+    void Handle::do_unix_accept()
+    {
+        auto self = shared_from_this();
+        std::shared_ptr<Runtime> rt = runtime.lock();
+        if (!rt || rt->closed.load() || self->closed.load())
+        {
+            return;
+        }
+        RuntimeIoShard* child_shard = rt->io_pool.choose_shard();
+        if (child_shard == nullptr)
+        {
+            post_error_event(rt, self, "accept_error", "io pool unavailable");
+            return;
+        }
+        asio::io_context& child_io = child_shard->io;
+        RawSocketOptions inherited = load_raw_options(*self);
+        auto continue_accept = [self, rt]() {
+            if (!self->closed.load() && !rt->closed.load())
+            {
+                self->post_transport([self]() {
+                    if (!self->closed.load())
+                    {
+                        self->do_unix_accept();
+                    }
+                });
+            }
+        };
+        unix_acceptor.async_accept(
+            child_io,
+            asio::bind_executor(
+                child_io.get_executor(),
+                [self, rt, child_shard, inherited, continue_accept](const asio::error_code& ec, asio::local::stream_protocol::socket sock) {
+                    std::shared_ptr<Runtime> locked = self->runtime.lock();
+                    if (!locked)
+                    {
+                        asio::error_code ignored;
+                        if (sock.is_open())
+                        {
+                            sock.close(ignored);
+                        }
+                        return;
+                    }
+                    if (ec)
+                    {
+                        if (ec == asio::error::operation_aborted || self->closed.load() || locked->closed.load())
+                        {
+                            return;
+                        }
+                        post_error_event(locked, self, "accept_error", ec.message());
+                        continue_accept();
+                        return;
+                    }
+                    if (self->closed.load() || locked->closed.load())
+                    {
+                        asio::error_code ignored;
+                        if (sock.is_open())
+                        {
+                            sock.close(ignored);
+                        }
+                        return;
+                    }
+                    asio::error_code option_ec;
+                    if (!apply_unix_options(sock, inherited, option_ec))
+                    {
+                        post_error_event(locked, self, "socket_error", option_ec.message());
+                        asio::error_code ignored;
+                        if (sock.is_open())
+                        {
+                            sock.close(ignored);
+                        }
+                        continue_accept();
+                        return;
+                    }
+                    std::shared_ptr<Handle> child = make_handle_on_shard(*locked, handle_kind::unix_socket, *child_shard);
+                    if (!child)
+                    {
+                        asio::error_code ignored;
+                        if (sock.is_open())
+                        {
+                            sock.close(ignored);
+                        }
+                        return;
+                    }
+                    store_raw_options(inherited, *child);
+                    child->unix_socket = std::move(sock);
+                    track_listener_child(self, child);
+                    SocketAcceptEvent event;
+                    event.target = make_event_target(*self);
+                    event.child = make_event_target(*child);
+                    locked->post_event(make_stabilized_event(std::move(event)));
                     continue_accept();
                 }));
     }
@@ -1611,6 +1845,163 @@ namespace selenite
                 return;
             }
             h->do_receive();
+        });
+        return 1;
+    }
+
+    int raw_unix_connect(lua_State* L)
+    {
+        std::size_t pathlen = 0;
+        const char* path = luaL_checklstring(L, 1, &pathlen);
+        int handlers = 2;
+        int options = lua_istable(L, 3) ? 3 : 2;
+        RawSocketOptions sockopts;
+        if (!parse_raw_options(L, options, sockopts))
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "invalid_argument");
+            return 2;
+        }
+        if (table_bool(L, options, "tls", false))
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "unsupported");
+            return 2;
+        }
+        std::string pathstr(path, pathlen);
+        if (!valid_unix_path(pathstr))
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "invalid_argument");
+            return 2;
+        }
+
+        std::shared_ptr<Runtime> rt = get_runtime(L);
+        if (!rt)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "no runtime");
+            return 2;
+        }
+
+        std::shared_ptr<Handle> h = make_handle(*rt, handle_kind::unix_socket);
+        if (!h)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "closed");
+            return 2;
+        }
+        store_raw_options(sockopts, *h);
+        h->on_connect_ref = take_handler(L, handlers, "on_connect");
+        h->on_data_ref = take_handler(L, handlers, "on_data");
+        h->on_close_ref = take_handler(L, handlers, "on_close");
+        h->on_error_ref = take_handler(L, handlers, "on_error");
+        push_handle_userdata(L, h);
+
+        h->unix_client = true;
+        h->unix_connect_path = std::move(pathstr);
+        h->connect_timeout_ms = sockopts.connect_timeout_ms;
+        h->post_transport([h]() { h->start_unix_connect(); });
+        return 1;
+    }
+
+    int raw_unix_listen(lua_State* L)
+    {
+        std::size_t pathlen = 0;
+        const char* path = luaL_checklstring(L, 1, &pathlen);
+        int handlers = 2;
+        int options = lua_istable(L, 3) ? 3 : 2;
+        RawSocketOptions sockopts;
+        if (!parse_raw_options(L, options, sockopts))
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "invalid_argument");
+            return 2;
+        }
+        if (table_bool(L, options, "tls", false))
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "unsupported");
+            return 2;
+        }
+        std::string pathstr(path, pathlen);
+        if (!valid_unix_path(pathstr))
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "invalid_argument");
+            return 2;
+        }
+
+        std::shared_ptr<Runtime> rt = get_runtime(L);
+        if (!rt)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "no runtime");
+            return 2;
+        }
+
+        std::string endpoint = make_unix_endpoint_key("raw_unix", pathstr);
+        if (rt->push_existing_handle_endpoint(L, endpoint))
+        {
+            return 1;
+        }
+
+        std::shared_ptr<Handle> h = make_handle(*rt, handle_kind::unix_listener);
+        if (!h)
+        {
+            lua_pushnil(L);
+            lua_pushstring(L, "closed");
+            return 2;
+        }
+        store_raw_options(sockopts, *h);
+        h->on_accept_ref = take_handler(L, handlers, "on_accept");
+        h->on_close_ref = take_handler(L, handlers, "on_close");
+        h->on_error_ref = take_handler(L, handlers, "on_error");
+        push_handle_userdata(L, h);
+        lua_pushvalue(L, -1);
+        rt->register_handle_endpoint(endpoint, h, luaL_ref(L, LUA_REGISTRYINDEX));
+
+        h->post_transport([rt, h, pathstr = std::move(pathstr), backlog = sockopts.backlog, endpoint = std::move(endpoint)]() {
+            if (h->closed.load())
+            {
+                rt->release_endpoint_async(endpoint, h->id);
+                return;
+            }
+            asio::error_code ec;
+            asio::local::stream_protocol::endpoint local_endpoint;
+            try
+            {
+                local_endpoint = asio::local::stream_protocol::endpoint(pathstr);
+            }
+            catch (const std::exception& e)
+            {
+                rt->release_endpoint_async(endpoint, h->id);
+                post_error_event(rt, h, "bind_error", e.what());
+                return;
+            }
+            h->unix_acceptor.open(asio::local::stream_protocol(), ec);
+            if (!ec)
+            {
+                h->unix_acceptor.bind(local_endpoint, ec);
+                if (!ec)
+                {
+                    h->unix_bound = true;
+                    h->unix_bound_path = pathstr;
+                }
+            }
+            if (!ec)
+            {
+                const int effective_backlog = backlog > 0 ? backlog : asio::socket_base::max_listen_connections;
+                h->unix_acceptor.listen(effective_backlog, ec);
+            }
+            if (ec)
+            {
+                h->close_transport();
+                rt->release_endpoint_async(endpoint, h->id);
+                post_error_event(rt, h, "bind_error", ec.message());
+                return;
+            }
+            h->do_unix_accept();
         });
         return 1;
     }
