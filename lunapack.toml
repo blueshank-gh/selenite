@@ -3,12 +3,19 @@ schema = 1
 [recipe]
 name = "selenite"
 kind = "extension"
-version = "0.8.0-pre"
+version = "0.10.0-pre"
 description = "Selenite networking runtime for Lua (async, HTTP, WebSocket, RPC, Redis, NATS, SQL)"
 license = "Apache-2.0"
 module = "selenite"
 entry_symbol = "luaopen_selenite"
 abi_contract = 1
+
+[docs]
+root = "wiki"
+index = "Home.md"
+sidebar = "_Sidebar.md"
+git = "https://github.com/blueshank-gh/selenite.wiki.git"
+rev = "40136df2b2d873e66a01bbdc4bc12e3ad59cebd0"
 
 [source]
 kind = "repo"

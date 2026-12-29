@@ -37,7 +37,7 @@ local FEATURE_CARDS = {
 	},
 	{
 		icon = "raw",
-		title = "Raw TCP and UDP",
+		title = "Raw TCP, UDP and Unix",
 		text = "Direct asynchronous sockets with the same owner-thread callback model as the higher-level transports.",
 		links = { { label = "Raw sockets", href = "/docs/Raw" } },
 	},
